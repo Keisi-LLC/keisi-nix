@@ -16,7 +16,7 @@
       # ── Reusable NixOS pieces (imported by box configs) ──────────────────
       nixosModules = {
         base = import ./modules/base.nix; # ssh/firewall/deploy-user/gc/sops age; keisi.tailnetOnly, keisi.healthcheck
-        apps = import ./modules/apps.nix; # the managed app runner (app@ + Caddy) + keisi-ship's `ship` user + Mailpit
+        apps = import ./modules/apps.nix; # the managed app runner (app@ + Caddy) + keisi-ship's `ship` user + Mailpit + opt-in PostgreSQL
       };
 
       # `keisi-nix.lib.mkHost { system; hostName; modules; }` → a nixosSystem.

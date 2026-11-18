@@ -9,6 +9,7 @@
 #
 #   shared dev/staging box:  services.keisi = { env = "staging"; wildcardDomain = "keisi.co"; dnsProvider = "digitalocean"; };
 #   dedicated prod box:      services.keisi = { env = "prod"; domains.kirkpatrick = "kirkpatrick.app"; };
+#   …whose app uses PostgreSQL: add postgres.databases = [ "kirkpatrick" ];  (postgres.nix)
 
 let
   inherit (lib) mkOption mkEnableOption types mkIf mkMerge mapAttrs' nameValuePair optionalAttrs optionalString concatStringsSep;
@@ -114,9 +115,11 @@ let
   '';
 in
 {
-  # keisi-ship's `ship` user (off until keisi.shipKeys is set), Mailpit, and
-  # production copies for a staging box (off until keisi.stagingCopy.enable).
-  imports = [ ./ship.nix ./mailpit.nix ./staging-copy.nix ];
+  # keisi-ship's `ship` user (off until keisi.shipKeys is set), Mailpit,
+  # production copies for a staging box (off until keisi.stagingCopy.enable),
+  # and PostgreSQL with its backups for apps listed in
+  # services.keisi.postgres.databases (inert until then).
+  imports = [ ./ship.nix ./mailpit.nix ./staging-copy.nix ./postgres.nix ./postgres-backup.nix ];
 
   options.services.keisi = {
     enable = mkEnableOption "the keisi managed app runner";
