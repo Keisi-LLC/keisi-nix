@@ -126,8 +126,14 @@ in
 
     package = mkOption {
       type = types.package;
-      default = pkgs.callPackage ../pkgs/keisi-deploy.nix { };
-      defaultText = lib.literalExpression "pkgs.callPackage ../pkgs/keisi-deploy.nix { }";
+      default = pkgs.callPackage ../pkgs/keisi-deploy.nix {
+        # pg_dump for the pre-swap snapshot of a PostgreSQL app: the server's
+        # own version, and only on a box that runs PostgreSQL at all — a
+        # SQLite-only box's keisi-deploy gains no dependency.
+        postgresqlPackage =
+          if cfg.postgres.databases != [ ] then config.services.postgresql.finalPackage else null;
+      };
+      defaultText = lib.literalExpression "pkgs.callPackage ../pkgs/keisi-deploy.nix { postgresqlPackage = …; }";
       description = "The keisi-deploy package (replaceable in tests).";
     };
 
