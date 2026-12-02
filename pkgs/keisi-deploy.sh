@@ -59,7 +59,9 @@ if command -v pg_dump >/dev/null 2>&1; then
       # Written under another name and renamed only when complete, so a dump
       # that died halfway never sits in backups/ looking like a good one.
       rm -f "$data/backups"/*.dump.partial
-      if as_postgres pg_dump -Fc -d "$app" >"$dump.partial"; then
+      # A dump is the whole database: readable by its owner only, not by
+      # everything else in the apps group.
+      if (umask 077; as_postgres pg_dump -Fc -d "$app" >"$dump.partial"); then
         mv "$dump.partial" "$dump"
       else
         rm -f "$dump.partial"
