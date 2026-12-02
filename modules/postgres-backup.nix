@@ -332,6 +332,7 @@ in
 
             PGBACKREST_REPO1_S3_KEY=<access key id>
             PGBACKREST_REPO1_S3_KEY_SECRET=<secret access key>
+            PGBACKREST_REPO1_CIPHER_PASS=<long random passphrase>
 
         Plain `NAME=value` lines — no quotes, no `export`. Supply it from
         sops; it must never be in the Nix store. Root-only (0400) is enough:
@@ -499,6 +500,14 @@ in
         # Stated rather than left to OpenSSL's compiled-in default, which on
         # NixOS points into the store.
         storage-ca-file = "/etc/ssl/certs/ca-certificates.crt";
+
+        # Encrypted before it leaves the box: the bucket then holds nothing
+        # readable by whoever holds its token or the storage account. The
+        # passphrase is PGBACKREST_REPO1_CIPHER_PASS in the environment file.
+        # It must be set before the first stanza-create — a repository
+        # cannot be encrypted afterwards — and a copy must exist off the
+        # box, or the backups die with it.
+        cipher-type = "aes-256-cbc";
 
         # Pack small files together: a PostgreSQL data directory is over a
         # thousand of them, and on an object store each is a request.
