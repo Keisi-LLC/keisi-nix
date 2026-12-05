@@ -232,9 +232,11 @@ keisi.healthcheck = { enable = true; urlFile = config.sops.secrets.healthcheck-u
   `restrictedClients` (which get it read-only, without one) gives a password
   for every request there: Caddy `basic_auth` against the bcrypt hash in
   `uiAuth.hashFile` (required; a Caddy-readable file, e.g. a sops secret
-  with `owner = "caddy"` and `reloadUnits = [ "caddy.service" ]`). The UI
+  with `owner = "caddy"` and `restartUnits = [ "caddy.service" ]`). The UI
   is on a unix socket that only Mailpit, Caddy and root can open, never a
-  TCP port, so nothing on the box (the apps included) can go around Caddy.
+  TCP port, and Caddy's admin API moves from localhost:2019 to a unix socket
+  only Caddy and root can use, so nothing on the box (the apps included)
+  can go around Caddy or reconfigure it.
   Recipients matching the
   allowlist are relayed at once, the rest held for a release in the UI. The
   relay host, credential and allowlist are one root-only environment file

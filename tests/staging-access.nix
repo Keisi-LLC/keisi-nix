@@ -180,6 +180,17 @@ pkgs.testers.runNixOSTest {
         for user in ["apps", "someone"]:
             box.fail(f"sudo -u {user} curl -s --max-time 5 --unix-socket {SOCK} http://localhost/api/v1/messages")
         assert box.succeed("stat -c '%U %a' /etc/mailpit-ui-hash").strip() == "caddy 400"
+        # Caddy's admin API: not on TCP, and its socket is Caddy's alone, so
+        # no app can load a config without the password gate
+        box.fail("ss -ltn | grep -E ':2019 '")
+        box.fail("curl -s --max-time 5 http://localhost:2019/config/")
+        assert box.succeed("stat -c '%U %a' /run/caddy").strip() == "caddy 700"
+        box.succeed("curl -sf --unix-socket /run/caddy/admin.sock http://localhost/config/ >/dev/null")  # root
+        for user in ["apps", "someone"]:
+            box.fail(f"sudo -u {user} curl -s --max-time 5 --unix-socket /run/caddy/admin.sock http://localhost/config/")
+        # as an app runs (app@'s sandbox): no way in either
+        box.fail("systemd-run --wait --pipe --quiet -p User=apps -p RestrictAddressFamilies='AF_INET AF_INET6 AF_UNIX' "
+                 "${pkgs.curl}/bin/curl -sf --max-time 5 http://localhost:2019/config/")
 
     with subtest("the LAN reaches nothing"):
         lan.fail("nc -z -w 3 192.168.1.1 22")
@@ -245,6 +256,14 @@ pkgs.testers.runNixOSTest {
         assert code not in (401, 403), code
         # The apps need no password, and get none of this.
         expect(laptop, "citadel", 200, body="app=citadel")
+
+    with subtest("a Caddy reload (through its admin socket) keeps every gate"):
+        box.succeed("systemctl reload caddy.service")
+        expect(laptop, "mail", 401, path="/api/v1/messages")
+        expect(laptop, "mail", 200, path="/api/v1/messages", auth=OK)
+        expect(forge, "mail", 200, path="/api/v1/messages")
+        expect(forge, "mail", 403, path="/api/v1/message/x/release", method="POST")
+        expect(forge, "purse", 403)
 
     with subtest("prodcopy flag files: Forge is refused at once, no reload"):
         box.succeed("touch /var/lib/keisi-staging/prodcopy-sharedgrove")

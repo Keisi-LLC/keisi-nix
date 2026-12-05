@@ -24,6 +24,7 @@ let
   host = name: "${name}.${cfg.wildcardDomain}";
   mailHost = host mp.uiHost;
   restricted = rc.addresses != [ ];
+  caddyAdminSocket = "/run/caddy/admin.sock";
   addrs = concatStringsSep " " rc.addresses;
   allowedHosts = map host rc.apps ++ lib.optional mp.enable mailHost;
   # Set when a production copy is loaded; cleared only by
@@ -411,6 +412,22 @@ in
             reverse_proxy unix//run/apps/${appLabel}/app.sock
           }
         '');
+      };
+    })
+
+    # ── Caddy's admin API off TCP where Caddy is the gate ──────────────────
+    # By default Caddy's admin API listens on localhost:2019, and anything on
+    # the box (every app, as `apps`) could POST a new config there: drop the
+    # restricted-client routes or the Mailpit password. On a box that gates
+    # clients (restrictedClients) or serves Mailpit, it is a unix socket in
+    # Caddy's own 0700 runtime directory instead, mode 0200 (Caddy's
+    # default for a socket): only Caddy (its ExecReload) and root reach it.
+    # Other boxes are left as they were.
+    (mkIf (cfg.wildcardDomain != null && (restricted || mp.enable)) {
+      services.caddy.globalConfig = "admin unix/${caddyAdminSocket}";
+      systemd.services.caddy.serviceConfig = {
+        RuntimeDirectory = "caddy";
+        RuntimeDirectoryMode = "0700";
       };
     })
 

@@ -19,6 +19,8 @@
 # Caddy: its socket is in /run/keisi-mailpit (root:keisi-mailpit-ui, 2770),
 # itself 0660, and only Mailpit and Caddy are in that group. The apps (all
 # the `apps` user, running code that agents write) cannot connect to it.
+# Nor can they reconfigure Caddy: with Mailpit on, Caddy's admin API is a
+# unix socket only Caddy and root can use, not localhost:2019 (apps.nix).
 # Mailpit's own UI auth (--ui-auth-file) is not used: it would ask Forge for
 # a password too, unless Caddy held a working credential to add for it.
 #
@@ -129,7 +131,8 @@ in
           by `caddy hash-password` (one line, `$2a$...`). Required. Read by
           Caddy itself (a `{file.*}` placeholder, when its config loads), so
           the file must be readable by the `caddy` user: a sops secret with
-          `owner = "caddy"`, mode 0400, and `reloadUnits = [ "caddy.service" ]`.
+          `owner = "caddy"`, mode 0400, and `restartUnits = [ "caddy.service" ]`
+          (a reload also works: it forces a re-provision).
           Every client except services.keisi.restrictedClients.addresses must
           give this password for every request to the UI's host name. If the
           file is missing or empty, Caddy refuses its whole config (fails
