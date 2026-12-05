@@ -25,7 +25,7 @@ can pin it. Lives here only as the authoring home.
 | `lib.mkHost { system; hostName; modules; }` | a `nixosSystem` = base + apps + sops |
 | `packages.<sys>.keisi-deploy` | the on-box deploy tool |
 | `checks.<sys>.keisi-ship` | NixOS VM test of the `ship` user (`nix flake check`; needs KVM) |
-| `checks.<sys>.staging-access` | NixOS VM test of a tailnet-only staging box: firewall, `restrictedClients` and the prodcopy flags, Mailpit's relay |
+| `checks.<sys>.staging-access` | NixOS VM test of a tailnet-only staging box: firewall, `restrictedClients` and the prodcopy flags, Mailpit's password and relay |
 | `checks.<sys>.keisi-stage` | NixOS VM test of `keisi.stagingCopy` (needs KVM) |
 | `checks.<sys>.keisi-stage-guard` | `keisi.stagingCopy` refuses to evaluate on a production box (evaluation only) |
 | `templates.app` | `nix flake init -t …#app` — a Go app repo's deploy layer (no per-repo Nix) |
@@ -203,7 +203,11 @@ services.keisi = {
   apps = [ "sharedgrove" "citadel" ];
   # Forge's tailnet addresses: the staging apps and a read-only Mailpit only.
   restrictedClients = { addresses = [ "100.x.y.z/32" "fd7a:…/128" ]; apps = [ "sharedgrove" "citadel" ]; };
-  mailpit = { enable = true; relayEnvironmentFile = config.sops.secrets.mailpit-relay.path; };
+  mailpit = {
+    enable = true;
+    relayEnvironmentFile = config.sops.secrets.mailpit-relay.path;
+    uiAuth.hashFile = config.sops.secrets.mailpit-ui-hash.path; # owner caddy; `caddy hash-password`
+  };
 };
 keisi.healthcheck = { enable = true; urlFile = config.sops.secrets.healthcheck-url.path; };
 ```
@@ -221,9 +225,17 @@ keisi.healthcheck = { enable = true; urlFile = config.sops.secrets.healthcheck-u
   refused until `systemctl start keisi-mailpit-purge` has emptied Mailpit.
   Caddy checks the files on every request; no rebuild or reload. List both
   the IPv4 and IPv6 address of each client (asserted). Everyone else
-  reaching Caddy gets everything.
+  reaching Caddy gets everything, except that the Mailpit UI asks them for
+  a password.
 - **`services.keisi.mailpit`**: SMTP on 127.0.0.1:1025 for every app; the UI
-  at `mail.<wildcardDomain>` through Caddy. Recipients matching the
+  at `mail.<wildcardDomain>` through Caddy. Every client but the
+  `restrictedClients` (which get it read-only, without one) gives a password
+  for every request there: Caddy `basic_auth` against the bcrypt hash in
+  `uiAuth.hashFile` (required; a Caddy-readable file, e.g. a sops secret
+  with `owner = "caddy"` and `reloadUnits = [ "caddy.service" ]`). The UI
+  is on a unix socket that only Mailpit, Caddy and root can open, never a
+  TCP port, so nothing on the box (the apps included) can go around Caddy.
+  Recipients matching the
   allowlist are relayed at once, the rest held for a release in the UI. The
   relay host, credential and allowlist are one root-only environment file
   (format at the top of `modules/mailpit.nix`; single-quote the regex, or

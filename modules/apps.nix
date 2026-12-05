@@ -82,6 +82,27 @@ let
     }
   '';
 
+  # ── Caddy: the Mailpit UI ──────────────────────────────────────────────
+  # Everyone but the restricted clients gives the password, on every path of
+  # the UI's host name (they get GET/HEAD only, above, and no password). The
+  # hash is read by Caddy from the file when its config loads; if the file
+  # is missing or empty the placeholder is empty and Caddy refuses the
+  # config. Both matchers use the same `host`, so no request reaches Mailpit
+  # without passing one of the two gates.
+  mailpitMatchers = ''
+    @mailpit host ${mailHost}
+    @mailpit_password {
+      host ${mailHost}
+      ${optionalString restricted "not remote_ip ${addrs}"}
+    }
+  '';
+  mailpitRoutes = ''
+    basic_auth @mailpit_password bcrypt "Mailpit ${cfg.wildcardDomain}" {
+      ${mp.uiAuth.user} {file.${toString mp.uiAuth.hashFile}}
+    }
+    reverse_proxy @mailpit unix/${mp.uiSocket}
+  '';
+
   restrictedRoutes = ''
     respond @restricted_other "forbidden" 403
     respond @restricted_prodcopy "forbidden: a production copy is loaded" 403
@@ -383,10 +404,10 @@ in
           reverse_proxy unix//run/apps/${appLabel}/app.sock
         '' else ''
           ${optionalString restricted restrictedMatchers}
-          ${optionalString mp.enable "@mailpit host ${mailHost}"}
+          ${optionalString mp.enable mailpitMatchers}
           route {
             ${optionalString restricted restrictedRoutes}
-            ${optionalString mp.enable "reverse_proxy @mailpit 127.0.0.1:${toString mp.uiPort}"}
+            ${optionalString mp.enable mailpitRoutes}
             reverse_proxy unix//run/apps/${appLabel}/app.sock
           }
         '');
@@ -463,7 +484,7 @@ in
               exit 1
             fi
           done
-          ${pkgs.curl}/bin/curl -fsS -X DELETE http://127.0.0.1:${toString mp.uiPort}/api/v1/messages
+          ${pkgs.curl}/bin/curl -fsS --unix-socket ${mp.uiSocket} -X DELETE http://localhost/api/v1/messages
           echo
           rm -f ${mailTaint}
           echo "keisi-mailpit-purge: Mailpit emptied; restricted clients may read it again"

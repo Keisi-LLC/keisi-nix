@@ -7,8 +7,20 @@
 #                    │ every message is kept in the inbox (the web UI)
 #                    ├─ recipients matching the allowlist: relayed at once
 #                    └─ everything else: held until released in the UI
-#   web UI: 127.0.0.1:8025, reached only through Caddy at
-#           https://<uiHost>.<services.keisi.wildcardDomain> (apps.nix)
+#   web UI: the unix socket /run/keisi-mailpit/ui.sock, reached only through
+#           Caddy at https://<uiHost>.<services.keisi.wildcardDomain> (apps.nix)
+#
+# Who may use the web UI (and its API: read, release, send, delete):
+#   - services.keisi.restrictedClients (Forge): no password, GET and HEAD only,
+#     and refused while a production copy is loaded (apps.nix);
+#   - every other client: only with the password (Caddy basic_auth against the
+#     bcrypt hash in uiAuth.hashFile), on every path of the UI's host name.
+# The UI is not on a TCP port at all, so nothing on the box can go around
+# Caddy: its socket is in /run/keisi-mailpit (root:keisi-mailpit-ui, 2770),
+# itself 0660, and only Mailpit and Caddy are in that group. The apps (all
+# the `apps` user, running code that agents write) cannot connect to it.
+# Mailpit's own UI auth (--ui-auth-file) is not used: it would ask Forge for
+# a password too, unless Caddy held a working credential to add for it.
 #
 # Everything about the relay comes from ONE file, relayEnvironmentFile: the
 # relay host and its credential, and the allowlist. It is an environment file
@@ -91,10 +103,39 @@ in
       description = "SMTP port on 127.0.0.1. Apps send here (no TLS; any credentials or none).";
     };
 
-    uiPort = mkOption {
-      type = types.port;
-      default = 8025;
-      description = "Web UI and API port on 127.0.0.1. Reached from outside only through Caddy.";
+    uiSocket = mkOption {
+      type = types.str;
+      default = "/run/keisi-mailpit/ui.sock";
+      readOnly = true;
+      description = ''
+        The web UI and API, on a unix socket (no TCP port) that only Mailpit,
+        Caddy and root can open. Reached from outside only through Caddy.
+      '';
+    };
+
+    uiAuth = {
+      user = mkOption {
+        type = types.str;
+        default = "operator";
+        description = "The user name for the web UI's password (Caddy basic_auth).";
+      };
+
+      hashFile = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "/run/secrets/mailpit-ui-hash";
+        description = ''
+          A file holding the bcrypt hash of the web UI's password, as printed
+          by `caddy hash-password` (one line, `$2a$...`). Required. Read by
+          Caddy itself (a `{file.*}` placeholder, when its config loads), so
+          the file must be readable by the `caddy` user: a sops secret with
+          `owner = "caddy"`, mode 0400, and `reloadUnits = [ "caddy.service" ]`.
+          Every client except services.keisi.restrictedClients.addresses must
+          give this password for every request to the UI's host name. If the
+          file is missing or empty, Caddy refuses its whole config (fails
+          closed).
+        '';
+      };
     };
 
     uiHost = mkOption {
@@ -128,10 +169,37 @@ in
   };
 
   config = mkIf cfg.enable {
-    assertions = [{
-      assertion = !(builtins.elem cfg.uiHost config.services.keisi.apps);
-      message = "services.keisi.mailpit.uiHost (${cfg.uiHost}) is also an app name; pick another name for the Mailpit UI.";
-    }];
+    assertions = [
+      {
+        assertion = !(builtins.elem cfg.uiHost config.services.keisi.apps);
+        message = "services.keisi.mailpit.uiHost (${cfg.uiHost}) is also an app name; pick another name for the Mailpit UI.";
+      }
+      {
+        assertion = cfg.uiAuth.hashFile != null;
+        message = ''
+          services.keisi.mailpit.uiAuth.hashFile is not set. The Mailpit UI
+          releases held mail through the relay credential and shows every
+          message, so every client but services.keisi.restrictedClients must
+          give a password: set it to a Caddy-readable file holding a
+          `caddy hash-password` bcrypt hash.
+        '';
+      }
+      {
+        assertion = builtins.match "[A-Za-z0-9._-]+" cfg.uiAuth.user != null;
+        message = "services.keisi.mailpit.uiAuth.user: letters, digits, '.', '_' and '-' only.";
+      }
+      {
+        assertion = cfg.uiAuth.hashFile == null || builtins.match "/[A-Za-z0-9._/-]+" cfg.uiAuth.hashFile != null;
+        message = "services.keisi.mailpit.uiAuth.hashFile must be an absolute path of letters, digits, '.', '_', '-' and '/' (it goes into a Caddy placeholder).";
+      }
+    ];
+
+    # The UI's socket directory: Mailpit (a DynamicUser) creates the socket in
+    # it through the group; setgid, so the socket gets the group too and
+    # Mailpit's chmod 0660 lets Caddy (and no one else but root) connect.
+    users.groups.keisi-mailpit-ui = { };
+    users.users.caddy.extraGroups = [ "keisi-mailpit-ui" ];
+    systemd.tmpfiles.rules = [ "d ${dirOf cfg.uiSocket} 2770 root keisi-mailpit-ui -" ];
 
     # The nixpkgs module: one unit, mailpit-keisi, DynamicUser, state in
     # /var/lib/mailpit. Each attribute is a command-line flag; flags win over
@@ -139,7 +207,7 @@ in
     services.mailpit.instances.keisi = {
       database = "mailpit.db"; # kept across restarts: held mail survives a reboot
       max = cfg.maxMessages;
-      listen = "127.0.0.1:${toString cfg.uiPort}";
+      listen = "unix:${cfg.uiSocket}:0660"; # Mailpit's own syntax (internal/tools/unixsocket.go)
       smtp = "127.0.0.1:${toString cfg.smtpPort}";
       smtp-auth-accept-any = true;
       smtp-auth-allow-insecure = true;
@@ -153,6 +221,8 @@ in
       serviceConfig = {
         EnvironmentFile = lib.optional (cfg.relayEnvironmentFile != null) cfg.relayEnvironmentFile;
         ExecStartPre = [ envGuard ];
+        SupplementaryGroups = [ "keisi-mailpit-ui" ];
+        ReadWritePaths = [ (dirOf cfg.uiSocket) ];
 
         # Hardening on top of DynamicUser (which already gives a private
         # /tmp, a read-only /usr and /etc, and no new privileges).
