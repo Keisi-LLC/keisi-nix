@@ -1,9 +1,20 @@
-{ lib, writeShellApplication, symlinkJoin, coreutils, util-linux, systemd, sqlite, curl, findutils, gnugrep
+{ lib
+, writeShellApplication
+, symlinkJoin
+, coreutils
+, util-linux
+, systemd
+, sqlite
+, curl
+, findutils
+, gnugrep
 , apps                        # keisi.stagingCopy.apps
 , maxBytes                    # largest upload keisi-stage-load accepts
 , expirySecs                  # how long a production copy stays
 , scrubTimeout                # seconds staging-scrub / staging-seed may take
+, markerDir                   # services.keisi.restrictedClients.prodCopyDir
 , shipLockDir ? ""            # /var/lib/keisi-ship when the ship user is on
+, mailpitPurge ? false        # keisi-mailpit-purge exists (Mailpit + restrictedClients)
 }:
 
 # keisi-stage-load, keisi-stage-reset and keisi-stage-expire: one script
@@ -16,7 +27,7 @@ let
     runtimeInputs = [ coreutils util-linux systemd sqlite curl findutils gnugrep ];
     inheritPath = false;
     text = builtins.replaceStrings
-      [ "@mode@" "@apps@" "@maxBytes@" "@expirySecs@" "@scrubTimeout@" "@stateDir@" "@markerDir@" "@shipLockDir@" ]
+      [ "@mode@" "@apps@" "@maxBytes@" "@expirySecs@" "@scrubTimeout@" "@stateDir@" "@markerDir@" "@shipLockDir@" "@mailpitPurge@" ]
       [
         mode
         (lib.escapeShellArgs apps)
@@ -24,8 +35,9 @@ let
         (toString expirySecs)
         (toString scrubTimeout)
         "/var/lib/keisi-stage" # 0700 root, made by modules/staging-copy.nix
-        "/var/lib/keisi-staging" # root 0755, made by the staging host's Caddy config
+        (lib.escapeShellArg markerDir) # root 0755, made by services.keisi.restrictedClients
         (lib.escapeShellArg shipLockDir)
+        (if mailpitPurge then "1" else "''")
       ]
       (builtins.readFile ./keisi-stage.sh);
   };

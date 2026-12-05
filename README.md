@@ -78,12 +78,17 @@ services.keisi.apps = [ "sharedgrove" "events" ];
 To test a big migration against real data, the operator loads a copy of a
 production SQLite database into a **staging** app on keisi-home, with
 keisi-infra `tools/keisi-stage-copy <app>` (run on the Studio). Off unless
-enabled; for keisi-home only:
+enabled; for a tailnet-only staging box (keisi-home, see
+[below](#a-tailnet-only-staging-box-keisi-home)) only:
 
 ```nix
 keisi.stagingCopy.enable = true;
 keisi.stagingCopy.apps = [ "sharedgrove" "citadel" ];   # each in services.keisi.apps, APP_STAGING=1 in its env file
 ```
+
+The marker it writes is `restrictedClients`' production-copy flag: while it
+exists Caddy refuses Forge that app, and the Mailpit UI until
+`systemctl start keisi-mailpit-purge` (which a reset reminds you of).
 
 ```
 ssh deploy@keisi-home sudo keisi-stage-load <app> <sha256> < <app>.db
@@ -124,11 +129,14 @@ state the app is in).
   take keisi-ship's per-app deploy lock (`/var/lib/keisi-ship/<app>.lock`)
   when `keisi.shipKeys` is set, so no deploy restarts the app half-way.
 
-It **refuses to evaluate** on a box that looks like it runs production apps
-(assertions in `modules/staging-copy.nix`, tested by
-`checks.<sys>.keisi-stage-guard`, which also passes for the planned
-keisi-home config and fails for keisi-ovh's):
+It **refuses to evaluate** unless the box is a tailnet-only staging box, and
+on any box that looks like it runs production apps (assertions in
+`modules/staging-copy.nix`, tested by `checks.<sys>.keisi-stage-guard`; with
+it enabled, keisi-infra's keisi-home evaluates cleanly and keisi-ovh and
+bresson-prod fail all five):
 
+- `keisi.tailnetOnly` off;
+- `services.keisi.restrictedClients` unset (the marker would keep no one out);
 - any `services.keisi.domains` entry (apps on their own public domains);
 - HTTP or HTTPS (80/443, TCP or UDP, ports or ranges) open globally or on any
   interface but `tailscale0` and `lo`, a trusted interface other than those,

@@ -20,11 +20,15 @@ let
       ({ lib, ... }: {
         networking.hostName = "staging";
         keisi.caddyEmail = "test@example.invalid";
-        services.keisi = { enable = true; apps = [ "demo" "private" ]; };
+        keisi.tailnetOnly.enable = true; # 22 and 443 on tailscale0 only
+        services.keisi = {
+          enable = true;
+          wildcardDomain = "staging.example";
+          dnsProvider = "cloudflare";
+          apps = [ "demo" "private" ];
+          restrictedClients = { addresses = [ "100.64.0.2/32" "fd7a:115c:a1e0::2/128" ]; apps = [ "demo" ]; };
+        };
         keisi.stagingCopy = { enable = true; apps = [ "demo" ]; };
-        networking.firewall.allowedTCPPorts = lib.mkForce [ 22 ];
-        networking.firewall.interfaces.tailscale0.allowedTCPPorts = [ 22 443 ];
-        services.caddy.enable = true; # real boxes have it (domains or wildcardDomain)
         boot.loader.grub.enable = false;
         fileSystems."/" = { device = "nodev"; fsType = "tmpfs"; };
       })
@@ -36,11 +40,16 @@ let
   stagingFailed = extra: lib.filter (lib.hasInfix "keisi.stagingCopy") (failed extra);
 
   refused = {
+    "not a tailnet-only box" = { lib, ... }: { keisi.tailnetOnly.enable = lib.mkForce false; };
+    "no restricted clients (the marker would keep no one out)" = { lib, ... }: {
+      services.keisi.restrictedClients = { addresses = lib.mkForce [ ]; apps = lib.mkForce [ ]; };
+    };
     "an app on its own public domain" = { services.keisi.domains.private = "private.example"; };
     "HTTPS open on every interface" = { lib, ... }: { networking.firewall.allowedTCPPorts = lib.mkForce [ 22 443 ]; };
     "HTTP open on every interface" = { lib, ... }: { networking.firewall.allowedTCPPorts = lib.mkForce [ 22 80 ]; };
-    "HTTPS in an open port range" = { networking.firewall.allowedTCPPortRanges = [{ from = 400; to = 500; }]; };
-    "HTTP/3 (UDP 443) open" = { networking.firewall.allowedUDPPorts = [ 443 ]; };
+    # keisi.tailnetOnly forces these lists; a box that forces them too ends up with both.
+    "HTTPS in an open port range" = { lib, ... }: { networking.firewall.allowedTCPPortRanges = lib.mkForce [{ from = 400; to = 500; }]; };
+    "HTTP/3 (UDP 443) open" = { lib, ... }: { networking.firewall.allowedUDPPorts = lib.mkForce [ 443 ]; };
     "HTTPS open on a public interface" = { networking.firewall.interfaces.ens3.allowedTCPPorts = [ 443 ]; };
     "a trusted public interface" = { networking.firewall.trustedInterfaces = [ "ens3" ]; };
     "Litestream replicating a directory above it" = {
@@ -61,13 +70,19 @@ assert lib.assertMsg (goodFailures == [ ])
   "keisi-stage-guard: the good staging box fails assertions: ${lib.concatStringsSep "; " goodFailures}";
 assert lib.assertMsg (notRefused == [ ])
   "keisi-stage-guard: keisi.stagingCopy did not refuse: ${lib.concatStringsSep "; " notRefused}";
-# keisi-home as planned: env = "prod", a *.keisi.dev wildcard, Litestream
-# for its private apps, 443 on tailscale0 only. Not refused.
-assert lib.assertMsg (failed {
-  services.keisi = { env = "prod"; wildcardDomain = "keisi.dev"; dnsProvider = "cloudflare"; };
-  services.litestream = { enable = true; settings.dbs = [{ path = "/var/lib/apps/private/private.db"; }]; };
-  networking.firewall.trustedInterfaces = [ "lo" ];
-} == [ ]) "keisi-stage-guard: the planned keisi-home (prod env, keisi.dev wildcard, Litestream for other apps) was refused";
+# keisi-home as planned (README "A tailnet-only staging box"): env = "prod",
+# a *.staging.keisi.dev wildcard, Mailpit, Litestream for its private apps.
+# Not refused.
+assert lib.assertMsg
+  (failed
+    ({ lib, ... }: {
+      services.keisi = {
+        env = "prod";
+        wildcardDomain = lib.mkForce "staging.keisi.dev";
+        mailpit = { enable = true; relayEnvironmentFile = "/run/secrets/mailpit-relay"; };
+      };
+      services.litestream = { enable = true; settings.dbs = [{ path = "/var/lib/apps/private/private.db"; }]; };
+    }) == [ ]) "keisi-stage-guard: the planned keisi-home (prod env, staging.keisi.dev wildcard, Mailpit, Litestream for other apps) was refused";
 pkgs.runCommand "keisi-stage-guard" { } ''
   echo "keisi.stagingCopy refuses: ${lib.concatStringsSep "; " (builtins.attrNames refused)}" >$out
 ''

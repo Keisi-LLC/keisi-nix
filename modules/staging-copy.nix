@@ -21,10 +21,13 @@
 #   keisi-stage-expire.timer
 #     keisi-stage-reset for each marker whose expiry has passed
 #
-# The marker's contract with the staging host's Caddy config: while
-# /var/lib/keisi-staging/prodcopy-<app> exists, Caddy refuses Forge's tailnet
-# address for <app>. That config creates /var/lib/keisi-staging (root, 0755);
-# keisi-stage-load refuses to run without it. The marker holds two lines,
+# The marker is services.keisi.restrictedClients' production-copy flag
+# (modules/apps.nix): while <prodCopyDir>/prodcopy-<app> exists
+# (/var/lib/keisi-staging), Caddy refuses the restricted clients (Forge) that
+# app, and while any exists, the Mailpit UI, which then stays refused until
+# keisi-mailpit-purge has emptied it. restrictedClients creates the directory
+# (root, 0755), so it is required here; keisi-stage-load also refuses to run
+# without the directory. The marker holds two lines,
 # `loaded=<UTC ISO 8601>` and `expires=<UTC ISO 8601>`, is written before the
 # copy's app starts, and is removed only once the copy (and everything the
 # app wrote from it) is gone.
@@ -41,10 +44,12 @@
 # to be had changes nothing, unless a production copy is loaded: that is
 # deleted all the same and the app left stopped.
 #
-# Refuses to evaluate on a box that looks like it runs production apps
-# (assertions below): an app on its own public domain; HTTP or HTTPS open
-# beyond tailscale0 (globally, on another interface, a trusted interface, or
-# no firewall); or Litestream replicating a staging app's database. A
+# Refuses to evaluate on a box that is not a tailnet-only staging box
+# (keisi.tailnetOnly, restrictedClients) or that looks like it runs
+# production apps (assertions below): an app on its own public domain; HTTP
+# or HTTPS open beyond tailscale0 (globally, on another interface, a trusted
+# interface, or no firewall); or Litestream replicating a staging app's
+# database. A
 # production copy must never be loaded where production lives, and must
 # never be replicated into backups that outlive the reset. These are checks
 # of the NixOS options, not of the network: hand-written firewall rules
@@ -54,6 +59,7 @@ let
   inherit (lib) mkOption mkEnableOption mkIf types;
   cfg = config.keisi.stagingCopy;
   keisiCfg = config.services.keisi;
+  rc = keisiCfg.restrictedClients;
   fw = config.networking.firewall;
 
   keisi-stage = pkgs.callPackage ../pkgs/keisi-stage.nix {
@@ -62,7 +68,9 @@ let
     maxBytes = cfg.maxBytes;
     expirySecs = cfg.expiryDays * 86400;
     scrubTimeout = cfg.scrubTimeoutSec;
+    markerDir = rc.prodCopyDir;
     shipLockDir = lib.optionalString (config.keisi.shipKeys != [ ]) "/var/lib/keisi-ship";
+    mailpitPurge = keisiCfg.mailpit.enable && rc.addresses != [ ];
   };
 
   # The tailnet is the only way in; loopback is harmless.
@@ -82,8 +90,9 @@ let
   # Litestream entries name a database (path) or a directory of them (dir).
   litestreamPaths =
     if config.services.litestream.enable
-    then lib.concatMap (d: lib.filter (p: p != null) [ (d.path or null) (d.dir or null) ])
-      (config.services.litestream.settings.dbs or [ ])
+    then
+      lib.concatMap (d: lib.filter (p: p != null) [ (d.path or null) (d.dir or null) ])
+        (config.services.litestream.settings.dbs or [ ])
     else [ ];
   # p covers app's data if it is inside /var/lib/apps/<app>/ or above it.
   covers = app: p:
@@ -150,6 +159,23 @@ in
       {
         assertion = lib.all (app: builtins.elem app keisiCfg.apps) cfg.apps;
         message = "keisi.stagingCopy.apps must all be in services.keisi.apps.";
+      }
+      # ── Only on a tailnet-only staging box ─────────────────────────────
+      {
+        assertion = config.keisi.tailnetOnly.enable;
+        message = ''
+          keisi.stagingCopy: production copies are for a tailnet-only staging
+          box (keisi.tailnetOnly.enable); refusing.
+        '';
+      }
+      {
+        assertion = rc.addresses != [ ];
+        message = ''
+          keisi.stagingCopy: services.keisi.restrictedClients is not set, so
+          the production-copy marker (${rc.prodCopyDir}/prodcopy-<app>) would
+          keep no one out: Forge would reach the copy like any other client.
+          Set restrictedClients.addresses to Forge's tailnet addresses.
+        '';
       }
       # ── Not on a box that runs production apps ──────────────────────────
       {

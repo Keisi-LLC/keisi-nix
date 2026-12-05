@@ -128,7 +128,8 @@ let
   # An older release: no staging-scrub or staging-seed, ignores what it does
   # not know and exits 0.
   oldApp = pkgs.writeScript "demo-old" (builtins.replaceStrings
-    [ "@unknownExit@" "staging-scrub" "staging-seed" ] [ "0" "old-scrub" "old-seed" ] fakeSource);
+    [ "@unknownExit@" "staging-scrub" "staging-seed" ] [ "0" "old-scrub" "old-seed" ]
+    fakeSource);
 in
 pkgs.testers.runNixOSTest {
   name = "keisi-stage";
@@ -141,10 +142,22 @@ pkgs.testers.runNixOSTest {
     ];
     keisi.caddyEmail = "test@example.invalid";
     keisi.adminKeys = [ keys.snakeOilPublicKey ];
+    # keisi-home's shape (README "A tailnet-only staging box"), with Caddy's
+    # internal CA and no tailnet. The box's own loopback addresses are the
+    # restricted client ("Forge"), so the test can check that Caddy refuses
+    # it the app exactly while keisi-stage-load's marker exists.
+    keisi.tailnetOnly.enable = true;
+    services.tailscale.enable = lib.mkForce false;
     services.keisi = {
       enable = true;
       env = "prod";
+      wildcardDomain = "staging.keisi.test";
+      wildcardTls = "issuer internal";
       apps = [ "demo" "other" ];
+      restrictedClients = {
+        addresses = [ "127.0.0.1/32" "::1/128" ];
+        apps = [ "demo" ];
+      };
     };
     keisi.stagingCopy = {
       enable = true;
@@ -154,11 +167,6 @@ pkgs.testers.runNixOSTest {
     };
     # The ship user, so its per-app deploy lock is there to be taken.
     keisi.shipKeys = [ keys.snakeOilEd25519PublicKey ];
-    # The staging box opens nothing to everyone (443 on tailscale0 only).
-    networking.firewall.allowedTCPPorts = lib.mkForce [ 22 ];
-    services.caddy.enable = true;
-    # Made by the staging host's Caddy config on keisi-home.
-    systemd.tmpfiles.rules = [ "d /var/lib/keisi-staging 0755 root root -" ];
     environment.systemPackages = [ pkgs.python3 ];
     virtualisation.memorySize = 1536;
     # The expiry test moves the clock on by days; keep other timers quiet.
@@ -204,6 +212,15 @@ pkgs.testers.runNixOSTest {
     def marker():
         return box.succeed(f"cat {MARKER}")
 
+    def via_caddy():
+        """What the restricted client ("Forge") gets for demo through Caddy: (status, body)."""
+        out = box.succeed(
+            "curl -sk -o /tmp/body -w '%{http_code}' --max-time 10 "
+            "--resolve demo.staging.keisi.test:443:127.0.0.1 https://demo.staging.keisi.test/state; echo; cat /tmp/body"
+        )
+        code, _, body = out.partition("\n")
+        return int(code), body
+
     def no_leftovers():
         box.succeed("! ls -d /var/lib/keisi-stage/load-* /var/lib/keisi-stage/reset-* 2>/dev/null")
         box.succeed(f"! ls -d {DATA}/.stage-incoming.* 2>/dev/null")
@@ -242,6 +259,10 @@ pkgs.testers.runNixOSTest {
         assert state() == {"db": "seed", "people": 1, "tokens": 0, "outbox": 0}, state()
         box.succeed(f"test ! -e {MARKER}")
         box.succeed("systemctl is-active keisi-stage-expire.timer")
+        box.wait_for_unit("caddy.service")
+        box.wait_until_succeeds("curl -sk -o /dev/null --max-time 5 --resolve demo.staging.keisi.test:443:127.0.0.1 https://demo.staging.keisi.test/state")
+        code, body = via_caddy()
+        assert code == 200 and '"db": "seed"' in body, (code, body)
 
     make_db("/root/p1.db", "prodcopy-1")
 
@@ -303,6 +324,9 @@ pkgs.testers.runNixOSTest {
         # the previous (seed) database is kept aside
         assert box.succeed(f"sqlite3 {DATA}/stage-previous/demo.db 'SELECT name FROM meta'").strip() == "seed"
         assert box.succeed(f"stat -c %U {DATA}/demo.db").strip() == "apps"
+        # Caddy (services.keisi.restrictedClients) refuses Forge the copy
+        code, body = via_caddy()
+        assert code == 403 and "production copy" in body, (code, body)
         no_leftovers()
 
     m1 = marker()
@@ -408,6 +432,9 @@ pkgs.testers.runNixOSTest {
         box.succeed(f"test ! -e {MARKER}")
         nowhere_in_data("prodcopy")
         box.succeed(f"test ! -e {DATA}/backups && test ! -e {DATA}/uploads && test ! -e {DATA}/stage-previous")
+        # and Forge may reach the app again
+        code, body = via_caddy()
+        assert code == 200 and '"db": "seed"' in body, (code, body)
 
     with subtest("an older binary without staging-scrub or staging-seed"):
         deploy("${oldApp}")

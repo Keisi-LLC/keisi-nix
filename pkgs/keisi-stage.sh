@@ -78,6 +78,7 @@ scrub_timeout=@scrubTimeout@
 state_dir=@stateDir@
 marker_dir=@markerDir@
 ship_lock_dir=@shipLockDir@
+mailpit_purge=@mailpitPurge@
 
 trap '' PIPE HUP INT
 umask 077
@@ -564,6 +565,9 @@ reset_app() {
   if [ -e "$marker" ]; then
     rm -f -- "$marker" || { say "WARNING could not remove $marker; app@$app left stopped"; exit 1; }
     say "removed $marker"
+    if [ -n "$mailpit_purge" ]; then
+      say "Mailpit may hold mail the copy sent, and stays closed to Forge until it is emptied: once no production copy is loaded, run systemctl start keisi-mailpit-purge"
+    fi
   fi
 
   if [ -z "$seed" ]; then
