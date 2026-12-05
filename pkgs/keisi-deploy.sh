@@ -61,7 +61,7 @@ if [ -f "$data/$app.db" ]; then
   quiet install -d -o apps -g apps "$data/backups"
   quiet sqlite3 "$data/$app.db" ".backup '$data/backups/$app-$ts.db'" || say "WARNING backup failed; continuing"
   # shellcheck disable=SC2012
-  ls -1t "$data/backups"/*.db 2>/dev/null | tail -n +"$((keep + 1))" | xargs -r rm -f
+  ls -1t "$data/backups"/*.db 2>/dev/null | tail -n +"$((keep + 1))" | xargs -r rm -f || true # no backups yet is not an error (pipefail)
 fi
 
 prev="$(readlink "$base/current" 2>/dev/null || true)"
