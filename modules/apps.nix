@@ -347,6 +347,9 @@ in
             ${if cfg.wildcardTls != null then cfg.wildcardTls else "dns ${cfg.dnsProvider} {env.CADDY_DNS_TOKEN}"}
           }
           ${optionalString cfg.noindex ''header X-Robots-Tag "noindex, nofollow"''}
+        '' + (if !(restricted || mp.enable) then ''
+          reverse_proxy unix//run/apps/${appLabel}/app.sock
+        '' else ''
           ${optionalString restricted restrictedMatchers}
           ${optionalString mp.enable "@mailpit host ${mailHost}"}
           route {
@@ -354,7 +357,7 @@ in
             ${optionalString mp.enable "reverse_proxy @mailpit 127.0.0.1:${toString mp.uiPort}"}
             reverse_proxy unix//run/apps/${appLabel}/app.sock
           }
-        '';
+        '');
       };
     })
 
