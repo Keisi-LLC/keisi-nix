@@ -65,7 +65,8 @@ pkgs.testers.runNixOSTest {
         wildcardTls = "issuer internal";
         apps = [ "sharedgrove" "citadel" "purse" ];
         restrictedClients = {
-          addresses = [ "192.168.2.2/32" ]; # forge (nodes are numbered by name: box 1, forge 2, lan 3, laptop 4)
+          # forge: nodes are numbered by name (box 1, forge 2, lan 3, laptop 4)
+          addresses = [ "192.168.2.2/32" "2001:db8:2::2/128" ];
           apps = [ "sharedgrove" "citadel" ];
         };
         mailpit = {
@@ -80,7 +81,7 @@ pkgs.testers.runNixOSTest {
         MP_SMTP_RELAY_HOST=127.0.0.1
         MP_SMTP_RELAY_PORT=2525
         MP_SMTP_RELAY_AUTH=none
-        MP_SMTP_RELAY_MATCHING=^(allowed@ok\.test|.*@team\.ok\.test)$
+        MP_SMTP_RELAY_MATCHING='^(allowed@ok\.test|.*@team\.ok\.test)$'
       '';
       services.mailpit.instances.upstream = {
         listen = "127.0.0.1:8026";
@@ -111,17 +112,17 @@ pkgs.testers.runNixOSTest {
 
     D = "${domain}"
 
-    def get(node, name, path="/", method="GET"):
+    def get(node, name, path="/", method="GET", addr="192.168.2.1"):
         """HTTP status and body of https://<name>.D<path> from node, via the box's tailscale0."""
         out = node.succeed(
             f"curl -sk -o /tmp/body -w '%{{http_code}}' -X {method} --max-time 10 "
-            f"--connect-to ::192.168.2.1:443 https://{name}.{D}{path}; echo; cat /tmp/body"
+            f"--connect-to ::{addr}:443 https://{name}.{D}{path}; echo; cat /tmp/body"
         )
         code, _, body = out.partition("\n")
         return int(code), body
 
-    def expect(node, name, want, path="/", method="GET", body=None):
-        code, got = get(node, name, path, method)
+    def expect(node, name, want, path="/", method="GET", body=None, addr="192.168.2.1"):
+        code, got = get(node, name, path, method, addr)
         assert code == want, f"{node.name} {method} {name}{path}: got {code}, want {want}: {got!r}"
         if body is not None:
             assert body in got, f"{node.name} {name}{path}: {body!r} not in {got!r}"
@@ -177,6 +178,11 @@ pkgs.testers.runNixOSTest {
         expect(forge, "mail", 403, path="/api/v1/send", method="POST")
         expect(forge, "mail", 403, path="/api/v1/messages", method="DELETE")
         expect(forge, "mail", 403, path="/api/v1/message/x/release", method="POST")
+        expect(forge, "mail", 403, path="/api/events")  # no live event stream
+        # The same over IPv6.
+        expect(forge, "sharedgrove", 200, addr="[2001:db8:2::1]")
+        expect(forge, "purse", 403, addr="[2001:db8:2::1]")
+        expect(laptop, "purse", 200, addr="[2001:db8:2::1]")
         # The laptop may do all of it (a bad request, not a refusal).
         code, _ = get(laptop, "mail", "/api/v1/send", "POST")
         assert code != 403, code
@@ -188,14 +194,25 @@ pkgs.testers.runNixOSTest {
         expect(forge, "mail", 403, path="/api/v1/messages", body="production copy")
         expect(laptop, "sharedgrove", 200, body="app=sharedgrove")
         expect(laptop, "mail", 200, path="/api/v1/messages")
+        box.wait_for_file("/var/lib/keisi-staging/mailpit-tainted")
+        # The purge refuses while a copy is loaded.
+        box.fail("systemctl start keisi-mailpit-purge.service")
         box.succeed("rm /var/lib/keisi-staging/prodcopy-sharedgrove")
         expect(forge, "sharedgrove", 200)
+        # Mailpit may still hold the copy's mail: refused until purged.
+        expect(forge, "mail", 403, path="/api/v1/messages")
+        box.succeed("systemctl start keisi-mailpit-purge.service")
+        box.fail("test -e /var/lib/keisi-staging/mailpit-tainted")
         expect(forge, "mail", 200, path="/api/v1/messages")
+        # A second copy taints it again (the taint unit was stopped by the purge).
         box.succeed("touch /var/lib/keisi-staging/prodcopy-citadel")
         expect(forge, "citadel", 403)
         expect(forge, "sharedgrove", 200)
         expect(forge, "mail", 403, path="/api/v1/messages")
+        box.wait_for_file("/var/lib/keisi-staging/mailpit-tainted")
         box.succeed("rm /var/lib/keisi-staging/prodcopy-citadel")
+        expect(forge, "mail", 403, path="/api/v1/messages")
+        box.succeed("systemctl start keisi-mailpit-purge.service")
         expect(forge, "mail", 200, path="/api/v1/messages")
 
     with subtest("Mailpit: allowlisted recipients relayed, the rest held"):
@@ -203,7 +220,7 @@ pkgs.testers.runNixOSTest {
         # upstream copy shows exactly whom the relay sent it to.
         box.succeed(
             "python3 -c 'import smtplib; s = smtplib.SMTP(\"127.0.0.1\", 1025); "
-            "s.sendmail(\"app@staging.test\", [\"allowed@ok.test\", \"someone@real.example\", \"x@team.ok.test\"], "
+            "s.sendmail(\"app@staging.test\", [\"allowed@ok.test\", \"someone@real.example\", \"x@team.ok.test\", \"allowed@okXtest\"], "
             "\"Subject: mixed\\r\\n\\r\\nbody\\r\\n\"); s.quit()'"
         )
         # Apps that insist on SMTP AUTH (Citadel) are accepted too.

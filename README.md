@@ -119,15 +119,19 @@ keisi.healthcheck = { enable = true; urlFile = config.sops.secrets.healthcheck-u
   be consulted. Tailscale SSH off.
 - **`services.keisi.restrictedClients`**: those source addresses may reach
   `<app>.<wildcardDomain>` for the listed apps and the Mailpit UI (GET/HEAD
-  only), and nothing else. While `/var/lib/keisi-staging/prodcopy-<app>`
-  exists they are refused that app, and while any `prodcopy-*` exists, the
-  Mailpit UI. Caddy checks the files on every request; no rebuild or reload.
-  Everyone else reaching Caddy gets everything.
+  only, no live event stream), and nothing else. While
+  `/var/lib/keisi-staging/prodcopy-<app>` exists they are refused that app,
+  and while any `prodcopy-*` exists, the Mailpit UI, which then stays
+  refused until `systemctl start keisi-mailpit-purge` has emptied Mailpit.
+  Caddy checks the files on every request; no rebuild or reload. List both
+  the IPv4 and IPv6 address of each client (asserted). Everyone else
+  reaching Caddy gets everything.
 - **`services.keisi.mailpit`**: SMTP on 127.0.0.1:1025 for every app; the UI
   at `mail.<wildcardDomain>` through Caddy. Recipients matching the
   allowlist are relayed at once, the rest held for a release in the UI. The
   relay host, credential and allowlist are one root-only environment file
-  (format at the top of `modules/mailpit.nix`).
+  (format at the top of `modules/mailpit.nix`; single-quote the regex, or
+  systemd drops its backslashes).
 - **`keisi.healthcheck`**: a timer that pings a healthchecks.io URL read
   from a file.
 - The wildcard vhost now finds the app label from the domain's length, so

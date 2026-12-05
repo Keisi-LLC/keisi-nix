@@ -19,7 +19,8 @@
 # file (--smtp-relay-config), only a flag or MP_SMTP_RELAY_MATCHING; one env
 # file keeps the credential and the allowlist together.
 #
-# The variables (Mailpit 1.30, cmd/root.go initConfigFromEnv):
+# The variables (Mailpit 1.30.7 in keisi-infra's nixpkgs pin, unchanged in
+# 1.34; cmd/root.go initConfigFromEnv):
 #
 #   MP_SMTP_RELAY_HOST=smtp.resend.com         # or email-smtp.<region>.amazonaws.com
 #   MP_SMTP_RELAY_PORT=587
@@ -28,7 +29,12 @@
 #   MP_SMTP_RELAY_USERNAME=resend              # SES: the SMTP user name
 #   MP_SMTP_RELAY_PASSWORD=<send-only key>     # SES: the SMTP password
 #   MP_SMTP_RELAY_OVERRIDE_FROM=staging@example.com   # optional: a From your relay accepts
-#   MP_SMTP_RELAY_MATCHING=^(you@example\.com|.*@test\.example\.com)$
+#   MP_SMTP_RELAY_MATCHING='^(you@example\.com|.*@test\.example\.com)$'
+#
+# QUOTE the regex in single quotes. systemd reads this file
+# (EnvironmentFile) and drops the backslashes from unquoted values, so
+# `you@example\.com` unquoted arrives as `you@example.com`, whose dot
+# matches any character, and `you\+test@...` loses its `\+`.
 #
 # MP_SMTP_RELAY_MATCHING is a Go regular expression matched against each
 # envelope recipient on its own. A message is relayed to the recipients that
@@ -38,8 +44,8 @@
 # `you@example.com` also matches `you@example.com.attacker.test`. Unset or
 # empty: nothing is relayed on its own; everything waits for a release.
 # Optionally MP_SMTP_RELAY_ALLOWED_RECIPIENTS (a regex) limits who a manual
-# release may go to, and MP_SMTP_RELAY_BLOCKED_RECIPIENTS who it never goes
-# to (both also apply to the automatic relay).
+# release may go to (release only), and MP_SMTP_RELAY_BLOCKED_RECIPIENTS who
+# mail never goes to (release and the automatic relay).
 #
 # Without MP_SMTP_RELAY_HOST there is no relay at all: Mailpit keeps
 # everything and the Release button is gone.

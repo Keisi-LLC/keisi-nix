@@ -10,10 +10,10 @@
 #   networking.firewall.interfaces.tailscale0     = 22, 443
 #
 # Port 80 stays closed: certificates on such a box come from DNS-01 (the
-# wildcard vhost), so nothing needs HTTP-01. Tailscale's own WireGuard port
-# (UDP 41641) stays open, as services.tailscale.openFirewall sets it, so peers
-# can connect directly instead of through a DERP relay; it answers nothing
-# that is not an authenticated WireGuard packet.
+# wildcard vhost), so nothing needs HTTP-01. UDP is forced to Tailscale's
+# own WireGuard port (41641) alone, on every interface, so peers can connect
+# directly instead of through a DERP relay; it answers nothing that is not an
+# authenticated WireGuard packet.
 #
 # tailscaled must not add its own firewall rules. By default
 # (--netfilter-mode=on) it puts a `ts-input` chain in front of the host's
@@ -95,6 +95,9 @@ in
     networking.firewall = {
       allowedTCPPorts = mkForce [ ];
       allowedTCPPortRanges = mkForce [ ];
+      # UDP likewise: only Tailscale's own WireGuard port, on every interface.
+      allowedUDPPorts = mkForce [ config.services.tailscale.port ];
+      allowedUDPPortRanges = mkForce [ ];
       interfaces.tailscale0.allowedTCPPorts = cfg.tcpPorts;
     };
   };
