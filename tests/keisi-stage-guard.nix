@@ -79,7 +79,7 @@ assert lib.assertMsg
       services.keisi = {
         env = "prod";
         wildcardDomain = lib.mkForce "staging.keisi.dev";
-        mailpit = { enable = true; relayEnvironmentFile = "/run/secrets/mailpit-relay"; };
+        mailpit = { enable = true; relayEnvironmentFile = "/run/secrets/mailpit-relay"; uiAuth.hashFile = "/run/secrets/mailpit-ui-hash"; };
       };
       services.litestream = { enable = true; settings.dbs = [{ path = "/var/lib/apps/private/private.db"; }]; };
     }) == [ ]) "keisi-stage-guard: the planned keisi-home (prod env, staging.keisi.dev wildcard, Mailpit, Litestream for other apps) was refused";

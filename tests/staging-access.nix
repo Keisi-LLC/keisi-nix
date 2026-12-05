@@ -6,8 +6,10 @@
 #   restrictedClients           "forge" gets two staging apps and a read-only
 #                               Mailpit UI, and loses them while a prodcopy-*
 #                               flag file exists; "laptop" gets everything
-#   services.keisi.mailpit      allowlisted recipients relayed at once, the
-#                               rest held; the relay env file is checked
+#   services.keisi.mailpit      the UI only with a password, except Forge's
+#                               read-only view, and on no TCP port; allowlisted
+#                               recipients relayed at once, the rest held; the
+#                               relay env file is checked
 #
 #   nix build .#checks.x86_64-linux.staging-access -L
 #
@@ -18,6 +20,12 @@
 
 let
   domain = "staging.keisi.test";
+
+  # The Mailpit UI password, and its hash as `caddy hash-password` prints it.
+  uiPassword = "correct horse battery staple";
+  uiHash = pkgs.runCommand "mailpit-ui-hash" { } ''
+    ${pkgs.caddy}/bin/caddy hash-password --plaintext ${pkgs.lib.escapeShellArg uiPassword} >$out
+  '';
 
   # One HTTP/1.0 answer naming the app, on the app's unix socket.
   appStub = app: {
@@ -72,8 +80,11 @@ pkgs.testers.runNixOSTest {
         mailpit = {
           enable = true;
           relayEnvironmentFile = "/etc/mailpit-relay.env";
+          uiAuth.hashFile = "/etc/mailpit-ui-hash";
         };
       };
+      # As the sops secret would be: Caddy's alone.
+      environment.etc."mailpit-ui-hash" = { source = uiHash; mode = "0400"; user = "caddy"; group = "caddy"; };
 
       # The relay "upstream": a second Mailpit, so the test can see what the
       # first one relayed.
@@ -97,6 +108,7 @@ pkgs.testers.runNixOSTest {
       systemd.services.stub-purse = appStub "purse";
 
       environment.systemPackages = [ pkgs.curl pkgs.jq pkgs.python3 ];
+      users.users.someone = { isNormalUser = true; };
     };
 
     forge = client; # 192.168.2.2
@@ -110,20 +122,27 @@ pkgs.testers.runNixOSTest {
   testScript = ''
     import json
 
-    D = "${domain}"
+    import shlex
 
-    def get(node, name, path="/", method="GET", addr="192.168.2.1"):
+    D = "${domain}"
+    PASSWORD = "${uiPassword}"
+    OK = ("operator", PASSWORD)
+    SOCK = "/run/keisi-mailpit/ui.sock"
+
+    def get(node, name, path="/", method="GET", addr="192.168.2.1", auth=None, host=None):
         """HTTP status and body of https://<name>.D<path> from node, via the box's tailscale0."""
+        creds = f"-u {shlex.quote(auth[0] + ':' + auth[1])} " if auth else ""
+        hdr = f"-H {shlex.quote('Host: ' + host)} " if host else ""
         out = node.succeed(
-            f"curl -sk -o /tmp/body -w '%{{http_code}}' -X {method} --max-time 10 "
+            f"curl -sk -o /tmp/body -w '%{{http_code}}' -X {method} --max-time 10 {creds}{hdr}"
             f"--connect-to ::{addr}:443 https://{name}.{D}{path}; echo; cat /tmp/body"
         )
         code, _, body = out.partition("\n")
         return int(code), body
 
-    def expect(node, name, want, path="/", method="GET", body=None, addr="192.168.2.1"):
-        code, got = get(node, name, path, method, addr)
-        assert code == want, f"{node.name} {method} {name}{path}: got {code}, want {want}: {got!r}"
+    def expect(node, name, want, path="/", method="GET", body=None, addr="192.168.2.1", auth=None, host=None):
+        code, got = get(node, name, path, method, addr, auth, host)
+        assert code == want, f"{node.name} {method} {name}{path} auth={auth and auth[0]}: got {code}, want {want}: {got!r}"
         if body is not None:
             assert body in got, f"{node.name} {name}{path}: {body!r} not in {got!r}"
 
@@ -135,7 +154,6 @@ pkgs.testers.runNixOSTest {
         box.wait_for_unit(f"stub-{app}.service")
     box.wait_for_unit("sshd.service")
     box.wait_for_open_port(443)
-    box.wait_for_open_port(8025)
     box.wait_for_open_port(1025)
     for n in [forge, laptop, lan]:
         n.wait_for_unit("multi-user.target")
@@ -147,10 +165,32 @@ pkgs.testers.runNixOSTest {
         assert "-i tailscale0 -p tcp -m tcp --dport 443 -j nixos-fw-accept" in rules
         assert "--dport 80 " not in rules, "port 80 must not be open"
         assert box.succeed("stat -c '%U %G %a' /var/lib/keisi-staging").strip() == "root root 755"
-        # Mailpit listens on loopback only.
+        # Mailpit's SMTP listens on loopback only, and its UI on no TCP port
+        # at all: a unix socket only Mailpit, Caddy and root can open.
         box.succeed("ss -ltn | grep -q '127.0.0.1:1025 '")
-        box.succeed("ss -ltn | grep -q '127.0.0.1:8025 '")
-        box.fail("ss -ltn | grep -E ':(1025|8025) ' | grep -v 127.0.0.1")
+        box.fail("ss -ltn | grep -E ':(1025) ' | grep -v 127.0.0.1")
+        box.fail("ss -ltn | grep -E ':8025 '")
+        box.fail("curl -s --max-time 5 http://127.0.0.1:8025/api/v1/messages")
+        box.wait_for_file(SOCK)
+        assert box.succeed(f"stat -c '%G %a' {SOCK}").strip() == "keisi-mailpit-ui 660"
+        assert box.succeed("stat -c '%U %G %a' /run/keisi-mailpit").strip() == "root keisi-mailpit-ui 2770"
+        assert box.succeed("getent group keisi-mailpit-ui | cut -d: -f4").strip() == "caddy"
+        box.succeed(f"curl -sf --unix-socket {SOCK} http://localhost/api/v1/messages")  # root
+        box.succeed(f"sudo -u caddy curl -sf --unix-socket {SOCK} http://localhost/api/v1/messages")
+        for user in ["apps", "someone"]:
+            box.fail(f"sudo -u {user} curl -s --max-time 5 --unix-socket {SOCK} http://localhost/api/v1/messages")
+        assert box.succeed("stat -c '%U %a' /etc/mailpit-ui-hash").strip() == "caddy 400"
+        # Caddy's admin API: not on TCP, and its socket is Caddy's alone, so
+        # no app can load a config without the password gate
+        box.fail("ss -ltn | grep -E ':2019 '")
+        box.fail("curl -s --max-time 5 http://localhost:2019/config/")
+        assert box.succeed("stat -c '%U %a' /run/caddy").strip() == "caddy 700"
+        box.succeed("curl -sf --unix-socket /run/caddy/admin.sock http://localhost/config/ >/dev/null")  # root
+        for user in ["apps", "someone"]:
+            box.fail(f"sudo -u {user} curl -s --max-time 5 --unix-socket /run/caddy/admin.sock http://localhost/config/")
+        # as an app runs (app@'s sandbox): no way in either
+        box.fail("systemd-run --wait --pipe --quiet -p User=apps -p RestrictAddressFamilies='AF_INET AF_INET6 AF_UNIX' "
+                 "${pkgs.curl}/bin/curl -sf --max-time 5 http://localhost:2019/config/")
 
     with subtest("the LAN reaches nothing"):
         lan.fail("nc -z -w 3 192.168.1.1 22")
@@ -163,6 +203,7 @@ pkgs.testers.runNixOSTest {
         laptop.fail("nc -z -w 3 192.168.2.1 80")
         laptop.fail("nc -z -w 3 192.168.2.1 1025")
         laptop.fail("nc -z -w 3 192.168.2.1 8025")
+        laptop.fail("nc -z -w 3 192.168.2.1 8026")
 
     with subtest("labels: <app>.staging.keisi.test routes to <app>"):
         expect(laptop, "sharedgrove", 200, body="app=sharedgrove")
@@ -183,9 +224,46 @@ pkgs.testers.runNixOSTest {
         expect(forge, "sharedgrove", 200, addr="[2001:db8:2::1]")
         expect(forge, "purse", 403, addr="[2001:db8:2::1]")
         expect(laptop, "purse", 200, addr="[2001:db8:2::1]")
-        # The laptop may do all of it (a bad request, not a refusal).
-        code, _ = get(laptop, "mail", "/api/v1/send", "POST")
-        assert code != 403, code
+        # Forge needs no password; with one it is still read-only.
+        expect(forge, "mail", 200, path="/")
+        expect(forge, "mail", 200, path="/api/v1/messages", auth=OK)
+        expect(forge, "mail", 403, path="/api/v1/message/x/release", method="POST", auth=OK)
+        expect(forge, "mail", 403, path="/api/v1/send", method="POST", auth=OK)
+        expect(forge, "mail", 200, path="/api/v1/messages", addr="[2001:db8:2::1]")
+        expect(forge, "mail", 403, path="/api/v1/message/x/release", method="POST", addr="[2001:db8:2::1]")
+
+    with subtest("Mailpit UI: everyone but Forge needs the password"):
+        for path, method in [("/", "GET"), ("/api/v1/messages", "GET"), ("/api/v1/info", "GET"),
+                             ("/api/events", "GET"), ("/api/v1/messages", "DELETE"),
+                             ("/api/v1/message/x/release", "POST"), ("/api/v1/send", "POST"),
+                             ("/view/latest.html", "GET"), ("/proxy?url=x", "GET"), ("/%2e%2e/api/v1/messages", "GET")]:
+            expect(laptop, "mail", 401, path=path, method=method)
+            expect(laptop, "mail", 401, path=path, method=method, auth=("operator", "wrong"))
+            expect(laptop, "mail", 401, path=path, method=method, auth=("admin", PASSWORD))
+        # IPv6, and the host name spelt differently, the same
+        expect(laptop, "mail", 401, path="/api/v1/messages", addr="[2001:db8:2::1]")
+        expect(laptop, "mail", 401, path="/api/v1/messages", host=f"MAIL.{D.upper()}")
+        expect(laptop, "mail", 401, path="/api/v1/messages", host=f"mail.{D}:443")
+        # A different name in Host than in SNI is still the Mailpit host
+        expect(laptop, "citadel", 401, path="/api/v1/messages", host=f"mail.{D}")
+        # With it: everything, release and send included (a bad request,
+        # not a refusal).
+        expect(laptop, "mail", 200, path="/api/v1/messages", auth=OK)
+        expect(laptop, "mail", 200, path="/api/v1/messages", auth=OK, addr="[2001:db8:2::1]")
+        code, _ = get(laptop, "mail", "/api/v1/send", "POST", auth=OK)
+        assert code not in (401, 403), code
+        code, _ = get(laptop, "mail", "/api/v1/message/x/release", "POST", auth=OK)
+        assert code not in (401, 403), code
+        # The apps need no password, and get none of this.
+        expect(laptop, "citadel", 200, body="app=citadel")
+
+    with subtest("a Caddy reload (through its admin socket) keeps every gate"):
+        box.succeed("systemctl reload caddy.service")
+        expect(laptop, "mail", 401, path="/api/v1/messages")
+        expect(laptop, "mail", 200, path="/api/v1/messages", auth=OK)
+        expect(forge, "mail", 200, path="/api/v1/messages")
+        expect(forge, "mail", 403, path="/api/v1/message/x/release", method="POST")
+        expect(forge, "purse", 403)
 
     with subtest("prodcopy flag files: Forge is refused at once, no reload"):
         box.succeed("touch /var/lib/keisi-staging/prodcopy-sharedgrove")
@@ -193,7 +271,8 @@ pkgs.testers.runNixOSTest {
         expect(forge, "citadel", 200)
         expect(forge, "mail", 403, path="/api/v1/messages", body="production copy")
         expect(laptop, "sharedgrove", 200, body="app=sharedgrove")
-        expect(laptop, "mail", 200, path="/api/v1/messages")
+        expect(laptop, "mail", 200, path="/api/v1/messages", auth=OK)
+        expect(laptop, "mail", 401, path="/api/v1/messages")
         box.wait_for_file("/var/lib/keisi-staging/mailpit-tainted")
         # The purge refuses while a copy is loaded.
         box.fail("systemctl start keisi-mailpit-purge.service")
@@ -229,7 +308,7 @@ pkgs.testers.runNixOSTest {
             "s.sendmail(\"app@staging.test\", [\"nobody@real.example\"], \"Subject: held\\r\\n\\r\\nbody\\r\\n\"); s.quit()'"
         )
         # Both are kept in the staging inbox.
-        box.wait_until_succeeds("curl -sf http://127.0.0.1:8025/api/v1/messages | jq -e '.total == 2'", timeout=30)
+        box.wait_until_succeeds(f"curl -sf --unix-socket {SOCK} http://localhost/api/v1/messages | jq -e '.total == 2'", timeout=30)
         # Exactly one went upstream, to the two allowlisted recipients only.
         box.wait_until_succeeds("curl -sf http://127.0.0.1:8026/api/v1/messages | jq -e '.total == 1'", timeout=30)
         up = json.loads(box.succeed("curl -sf http://127.0.0.1:8026/api/v1/messages"))["messages"][0]
