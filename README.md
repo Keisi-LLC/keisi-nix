@@ -96,7 +96,9 @@ ssh deploy@keisi-home sudo keisi-stage-load <app> <sha256> < <app>.db
   → marker /var/lib/keisi-staging/prodcopy-<app> (loaded=…, expires=…; Caddy refuses Forge while it exists)
   → mask app@<app> for this boot (nothing restarts it meanwhile), stop it
   → `<live binary> staging-scrub <copy>` as apps in a transient unit: no network, the copy
-    still in the root-only dir (bound in), nothing else writable; then VACUUM, rollback mode
+    still in the root-only dir (bound in), nothing else writable, the app's env file and
+    APP_ENV plus APP_STAGING=1; it must exit 0 AND print `staging-scrub: ok` last on stdout;
+    then VACUUM, rollback mode
   → into place as <app>.db, the previous db kept in stage-previous/ for this one load
   → unmask, start app@<app>, health-gated as keisi-deploy does
 sudo keisi-stage-reset <app>     staging-seed into the root-only dir first → mask, stop
@@ -122,6 +124,22 @@ state the app is in).
   refused before anything is read: an older binary might ignore an unknown
   subcommand and exit 0, leaving the copy unscrubbed. SharedGrove's binary
   lacks them for now, so its loads are refused.
+- **The scrub contract.** `<app> staging-scrub <db-path>` refuses unless
+  `APP_STAGING=1` is in its environment, migrates the copy to the binary's
+  schema first, then scrubs, and on success prints exactly
+  `staging-scrub: ok` as its last line on stdout. The load fails unless it
+  exits 0 **and** that line is last; the app is not started on the copy.
+  So the copy is migrated by the **live** binary: to test a new migration
+  against it, load the copy while the old release is live, then ship the
+  new one.
+- **The scrub's environment.** It (and `staging-seed`) runs with what
+  `app@<app>` runs with: `EnvironmentFile=-/etc/apps/<app>.env`, read by
+  systemd as root (so the file stays root-only, and its values are on no
+  command line and not in `systemctl show`), `APP_ENV` and
+  `APP_TRUSTED_PROXY`; plus `APP_STAGING=1`, `APP_DB=<the copy>` and an
+  `APP_ADDR` inside the sandbox, set through `env(1)` so the env file
+  cannot change them. Still no network; `/var/lib/apps`, `/run/apps` and
+  `/etc/apps` are hidden from it.
 - **A reset with no seed** (no live binary, no `staging-seed`, or it fails)
   changes nothing, unless a production copy is loaded: then the copy is
   deleted all the same, the marker removed and the app left stopped.
