@@ -13,11 +13,33 @@
 let
   inherit (lib) mkOption mkEnableOption types mkIf mkMerge mapAttrs' nameValuePair optionalAttrs optionalString;
   cfg = config.services.keisi;
-  keisi-deploy = pkgs.callPackage ../pkgs/keisi-deploy.nix { };
 in
 {
+  # keisi-ship's `ship` user (off until keisi.shipKeys is set).
+  imports = [ ./ship.nix ];
+
   options.services.keisi = {
     enable = mkEnableOption "the keisi managed app runner";
+
+    package = mkOption {
+      type = types.package;
+      default = pkgs.callPackage ../pkgs/keisi-deploy.nix { };
+      defaultText = lib.literalExpression "pkgs.callPackage ../pkgs/keisi-deploy.nix { }";
+      description = "The keisi-deploy package (replaceable in tests).";
+    };
+
+    apps = mkOption {
+      type = types.listOf (types.strMatching "[a-z][a-z0-9-]{0,31}");
+      default = builtins.attrNames cfg.domains;
+      defaultText = lib.literalExpression "builtins.attrNames config.services.keisi.domains";
+      example = [ "sharedgrove" "events" ];
+      description = ''
+        The apps this box runs. keisi-ship's `ship` key (keisi.shipKeys) can
+        deploy these and no others; the list is fixed when the box is built.
+        Must include every app in `domains` (the default is exactly those).
+        Apps reached only through the wildcard vhost have to be listed here.
+      '';
+    };
 
     env = mkOption {
       type = types.enum [ "staging" "prod" ];
@@ -92,8 +114,13 @@ in
         "d /etc/apps     0750 root apps -"
       ];
 
+      assertions = [{
+        assertion = lib.all (app: builtins.elem app cfg.apps) (builtins.attrNames cfg.domains);
+        message = "services.keisi.apps must include every app in services.keisi.domains.";
+      }];
+
       # `keisi-deploy` on PATH; deploy user runs it via (passwordless) sudo.
-      environment.systemPackages = [ keisi-deploy pkgs.sqlite ];
+      environment.systemPackages = [ cfg.package pkgs.sqlite ];
 
       # Start every deployed app at boot. Template instances (app@<name>)
       # can't be persistently `systemctl enable`d without an [Install]
