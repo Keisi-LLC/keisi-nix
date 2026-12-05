@@ -39,11 +39,15 @@
         };
       };
 
-      # `nix flake check`: VM tests (need KVM) of keisi-ship's `ship` user and
-      # of a tailnet-only staging box (firewall, restricted clients, Mailpit).
+      # `nix flake check`: VM tests (need KVM) of keisi-ship's `ship` user, of
+      # a tailnet-only staging box (firewall, restricted clients, Mailpit) and
+      # of keisi.stagingCopy, and keisi.stagingCopy's refusal to evaluate on a
+      # production box (evaluation only).
       checks = forAllSystems (pkgs: {
         keisi-ship = import ./tests/keisi-ship.nix { inherit pkgs self sops-nix; };
         staging-access = import ./tests/staging-access.nix { inherit pkgs self sops-nix; };
+        keisi-stage = import ./tests/keisi-stage.nix { inherit pkgs self sops-nix; };
+        keisi-stage-guard = import ./tests/keisi-stage-guard.nix { inherit pkgs self sops-nix nixpkgs; };
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixpkgs-fmt);

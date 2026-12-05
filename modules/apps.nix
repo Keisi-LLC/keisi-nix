@@ -92,8 +92,9 @@ let
   '';
 in
 {
-  # keisi-ship's `ship` user (off until keisi.shipKeys is set), and Mailpit.
-  imports = [ ./ship.nix ./mailpit.nix ];
+  # keisi-ship's `ship` user (off until keisi.shipKeys is set), Mailpit, and
+  # production copies for a staging box (off until keisi.stagingCopy.enable).
+  imports = [ ./ship.nix ./mailpit.nix ./staging-copy.nix ];
 
   options.services.keisi = {
     enable = mkEnableOption "the keisi managed app runner";
