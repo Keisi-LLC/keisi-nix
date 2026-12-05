@@ -21,11 +21,13 @@ can pin it. Lives here only as the authoring home.
 | Output | What it is |
 |---|---|
 | `nixosModules.base` | box baseline: ssh hardening, firewall, `deploy` sudoer, gc, sops age identity; `keisi.tailnetOnly` (`modules/tailnet.nix`) and `keisi.healthcheck` (`modules/healthcheck.nix`) |
-| `nixosModules.apps` | `services.keisi` — the templated `app@` unit + Caddy routing + `keisi-deploy`, keisi-ship's `ship` user (`modules/ship.nix`), `restrictedClients`, and Mailpit (`modules/mailpit.nix`) |
+| `nixosModules.apps` | `services.keisi` — the templated `app@` unit + Caddy routing + `keisi-deploy`, keisi-ship's `ship` user (`modules/ship.nix`), `restrictedClients`, Mailpit (`modules/mailpit.nix`), and `keisi.stagingCopy` for a staging box (`modules/staging-copy.nix`) |
 | `lib.mkHost { system; hostName; modules; }` | a `nixosSystem` = base + apps + sops |
 | `packages.<sys>.keisi-deploy` | the on-box deploy tool |
 | `checks.<sys>.keisi-ship` | NixOS VM test of the `ship` user (`nix flake check`; needs KVM) |
 | `checks.<sys>.staging-access` | NixOS VM test of a tailnet-only staging box: firewall, `restrictedClients` and the prodcopy flags, Mailpit's relay |
+| `checks.<sys>.keisi-stage` | NixOS VM test of `keisi.stagingCopy` (needs KVM) |
+| `checks.<sys>.keisi-stage-guard` | `keisi.stagingCopy` refuses to evaluate on a production box (evaluation only) |
 | `templates.app` | `nix flake init -t …#app` — a Go app repo's deploy layer (no per-repo Nix) |
 | `templates.infra` | `…#infra` — the box fleet (shared keisi.co + a prod host example) |
 
@@ -70,6 +72,100 @@ and `keisi.adminKeys` stay as they are, for `nixos-rebuild --target-host`.
 keisi.shipKeys = [ "ssh-ed25519 AAAA... keisi-ship" ];
 services.keisi.apps = [ "sharedgrove" "events" ];
 ```
+
+### Production copies on the staging box (`keisi.stagingCopy`)
+
+To test a big migration against real data, the operator loads a copy of a
+production SQLite database into a **staging** app on keisi-home, with
+keisi-infra `tools/keisi-stage-copy <app>` (run on the Studio). Off unless
+enabled; for a tailnet-only staging box (keisi-home, see
+[below](#a-tailnet-only-staging-box-keisi-home)) only:
+
+```nix
+keisi.stagingCopy.enable = true;
+keisi.stagingCopy.apps = [ "sharedgrove" "citadel" ];   # each in services.keisi.apps, APP_STAGING=1 in its env file
+```
+
+The marker it writes is `restrictedClients`' production-copy flag: while it
+exists Caddy refuses Forge that app, and the Mailpit UI until
+`systemctl start keisi-mailpit-purge` (which a reset reminds you of).
+
+```
+ssh deploy@keisi-home sudo keisi-stage-load <app> <sha256> < <app>.db
+  root-only work dir under /var/lib/keisi-stage: size cap, SHA-256, PRAGMA integrity_check (read-only, -safe)
+  → marker /var/lib/keisi-staging/prodcopy-<app> (loaded=…, expires=…; Caddy refuses Forge while it exists)
+  → mask app@<app> for this boot (nothing restarts it meanwhile), stop it
+  → `<live binary> staging-scrub <copy>` as apps in a transient unit: no network, the copy
+    still in the root-only dir (bound in), nothing else writable, the app's env file and
+    APP_ENV plus APP_STAGING=1; it must exit 0 AND print `staging-scrub: ok` last on stdout;
+    then VACUUM, rollback mode
+  → into place as <app>.db, the previous db kept in stage-previous/ for this one load
+  → unmask, start app@<app>, health-gated as keisi-deploy does
+sudo keisi-stage-reset <app>     staging-seed into the root-only dir first → mask, stop
+                                 → delete everything under /var/lib/apps/<app> → seed in place
+                                 → remove the marker → unmask, start
+keisi-stage-expire.timer         every 10 min (and after a clock jump or boot): reset any app
+                                 whose marker has expired (default 3 days) or cannot be read
+```
+
+Any failure leaves the app stopped or on its previous database, never on an
+unscrubbed copy; `journalctl -t keisi-stage` has every step. Exit statuses: 0
+done, 2 refused, 75 busy (another load, reset or keisi-ship deploy of the
+app), 97 the upload is damaged or unsound, 1 failed (the message says what
+state the app is in).
+
+- **Which apps.** Each must be in `services.keisi.apps` and flagged
+  `APP_STAGING=1` (in `/etc/apps/<app>.env` or on its unit): a reset deletes
+  its whole data directory. A reset of an app with a production-copy marker
+  goes ahead without the flag, so a copy can always be taken away.
+- **The binary.** The live binary is `/opt/apps/<app>/current` (a
+  root-owned release under `/opt/apps/<app>/releases/`). It must contain the
+  text `staging-scrub` (and `staging-seed` for a reset), or the load is
+  refused before anything is read: an older binary might ignore an unknown
+  subcommand and exit 0, leaving the copy unscrubbed. SharedGrove's binary
+  lacks them for now, so its loads are refused.
+- **The scrub contract.** `<app> staging-scrub <db-path>` refuses unless
+  `APP_STAGING=1` is in its environment, migrates the copy to the binary's
+  schema first, then scrubs, and on success prints exactly
+  `staging-scrub: ok` as its last line on stdout. The load fails unless it
+  exits 0 **and** that line is last; the app is not started on the copy.
+  So the copy is migrated by the **live** binary: to test a new migration
+  against it, load the copy while the old release is live, then ship the
+  new one.
+- **The scrub's environment.** It (and `staging-seed`) runs with what
+  `app@<app>` runs with: `EnvironmentFile=-/etc/apps/<app>.env`, read by
+  systemd as root (so the file stays root-only, and its values are on no
+  command line and not in `systemctl show`), `APP_ENV` and
+  `APP_TRUSTED_PROXY`; plus `APP_STAGING=1`, `APP_DB=<the copy>` and an
+  `APP_ADDR` inside the sandbox, set through `env(1)` so the env file
+  cannot change them. Still no network; `/var/lib/apps`, `/run/apps` and
+  `/etc/apps` are hidden from it.
+- **A reset with no seed** (no live binary, no `staging-seed`, or it fails)
+  changes nothing, unless a production copy is loaded: then the copy is
+  deleted all the same, the marker removed and the app left stopped.
+- **Locks.** One load or reset per app at a time; a load and a reset also
+  take keisi-ship's per-app deploy lock (`/var/lib/keisi-ship/<app>.lock`)
+  when `keisi.shipKeys` is set, so no deploy restarts the app half-way.
+
+It **refuses to evaluate** unless the box is a tailnet-only staging box, and
+on any box that looks like it runs production apps (assertions in
+`modules/staging-copy.nix`, tested by `checks.<sys>.keisi-stage-guard`; with
+it enabled, keisi-infra's keisi-home evaluates cleanly and keisi-ovh and
+bresson-prod fail all five):
+
+- `keisi.tailnetOnly` off;
+- `services.keisi.restrictedClients` unset (the marker would keep no one out);
+- any `services.keisi.domains` entry (apps on their own public domains);
+- HTTP or HTTPS (80/443, TCP or UDP, ports or ranges) open globally or on any
+  interface but `tailscale0` and `lo`, a trusted interface other than those,
+  or no firewall;
+- Litestream replicating a staging app's database or a directory holding it
+  (that is where production lives, and the bucket would keep the copy after
+  the reset).
+
+These read the NixOS options only: hand-written firewall rules
+(`extraCommands`, raw nftables) and other backup tools are not seen. See
+`modules/staging-copy.nix` and `pkgs/keisi-stage.sh`.
 
 Boxes themselves change rarely; when they do:
 `nixos-rebuild switch --flake .#keisi --target-host deploy@<ip> --elevate=sudo`.
