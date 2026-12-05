@@ -29,7 +29,7 @@ in
     };
 
     apps = mkOption {
-      type = types.listOf (types.strMatching "[a-z][a-z0-9-]{0,31}");
+      type = types.listOf types.str;
       default = builtins.attrNames cfg.domains;
       defaultText = lib.literalExpression "builtins.attrNames config.services.keisi.domains";
       example = [ "sharedgrove" "events" ];

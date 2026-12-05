@@ -9,7 +9,7 @@
 # Exactly `<app> <64 lowercase hex>` with <app> one of this box's apps
 # (services.keisi.apps, fixed at build time) is passed on to
 # keisi-ship-deploy, as root through one sudoers rule, with stdin untouched.
-# Anything else is refused, with nothing read and nothing run.
+# Anything else is refused (exit 2), with nothing read and nothing run.
 #
 # The values below are filled in by keisi-receive.nix.
 apps=(@apps@)

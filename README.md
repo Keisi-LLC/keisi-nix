@@ -48,14 +48,19 @@ not use an admin key. It logs in as `ship`, a non-wheel user whose keys
 ```
 ssh ship@box '<app> <sha256>' < <app>.bin
   sshd ─ forced command ─► keisi-receive       as ship: exactly "<app> <64 hex>", <app> in services.keisi.apps
-       ─ sudo (one rule) ─► keisi-ship-deploy  as root: reads stdin (512 MiB cap) into a root-only
-                                               temp dir, checks the SHA-256 (97 if wrong), then
+       ─ sudo (one rule) ─► keisi-ship-deploy  as root: one deploy per app at a time (75 if busy);
+                                               reads stdin (512 MiB cap) into a root-only dir under
+                                               /var/lib/keisi-ship, checks the SHA-256 (97 if wrong), then
        ─ systemd-run ────► keisi-deploy <app> <file>, in unit keisi-deploy-<app>
 ```
 
 The key gets no shell, pty, forwarding, scp or sftp (`restrict` plus a
-`Match User ship` ForceCommand). A leaked ship key can deploy a binary of its
-holder's choosing to a listed app, but not get root. `services.keisi.apps`
+`Match User ship` ForceCommand). A leaked ship key can still deploy a binary
+of its holder's choosing to a listed app. That binary runs as `apps`, which
+every app on the box shares, so it can read and change every app's data and
+reach the network; it cannot get root. keisi-deploy does its database
+backup as `apps` (`setpriv`), never as root, so symlinks an app leaves under
+`/var/lib/apps` cannot steer it. `services.keisi.apps`
 lists the apps a box serves (default: the names in `domains`; wildcard-only
 apps must be added). Nothing changes until `keisi.shipKeys` is set; `deploy`
 and `keisi.adminKeys` stay as they are, for `nixos-rebuild --target-host`.

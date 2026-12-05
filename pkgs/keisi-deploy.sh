@@ -55,16 +55,26 @@ quiet install -d "$rel"
 quiet install -m0755 "$src" "$rel/$app"
 rm -f "$src" || true
 
+# as_apps <command…>: run it as the `apps` user, which owns everything under
+# /var/lib/apps. The app itself runs as `apps` and can put anything there —
+# a symlink in place of the database, of backups/, of a backup's name — so
+# root must never open, create, chown or delete anything in that tree: as
+# root, any of those would follow the app's symlinks out of its sandbox.
+as_apps() {
+  setpriv --reuid=apps --regid=apps --clear-groups --inh-caps=-all -- "$@"
+}
+
 # Pre-swap snapshot via the online backup API — NEVER cp a live SQLite file.
-if [ -f "$data/$app.db" ]; then
+if as_apps test -f "$data/$app.db"; then
   say "backing up $data/$app.db"
-  quiet install -d -o apps -g apps "$data/backups"
-  if quiet sqlite3 "$data/$app.db" ".backup '$data/backups/$app-$ts.db'"; then
+  if quiet as_apps mkdir -p "$data/backups" &&
+    quiet as_apps sqlite3 "$data/$app.db" ".backup '$data/backups/$app-$ts.db'"; then
     # Prune only after a good backup, so failures never rotate out good ones.
-    # shellcheck disable=SC2012
-    ls -1t "$data/backups"/*.db 2>/dev/null | tail -n +"$((keep + 1))" | xargs -r rm -f || true
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    as_apps "$BASH" -c 'ls -1t "$1"/*.db 2>/dev/null | tail -n +"$2" | xargs -r rm -f' \
+      prune "$data/backups" "$((keep + 1))" || true
   else
-    rm -f "$data/backups/$app-$ts.db"
+    as_apps rm -f "$data/backups/$app-$ts.db" || true
     say "WARNING backup failed (partial file removed, older backups kept); continuing"
   fi
 fi

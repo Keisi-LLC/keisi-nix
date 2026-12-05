@@ -5,12 +5,15 @@
 #
 #   nix build .#checks.x86_64-linux.keisi-ship -L
 #
-# keisi-deploy is a stub that records how it was run. The real keisi-ship
-# client is tested separately, in keisi-infra (tools/tests/keisi-ship-test.sh).
+# keisi-deploy is a stub that records how it was run; the real one is run
+# directly once, to check it never follows an app's symlinks as root. The
+# real keisi-ship client is tested in keisi-infra (tools/tests/keisi-ship-test.sh).
 
 let
   # Fixed test keys from nixpkgs (published; never used outside tests).
   keys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
+
+  realDeploy = pkgs.callPackage ../pkgs/keisi-deploy.nix { };
 
   stubDeploy = pkgs.writeShellScriptBin "keisi-deploy" ''
     set -eu
@@ -25,6 +28,7 @@ let
     } >"$out/last"
     echo "keisi-deploy: stub deployed $1"
     rm -f "$2"
+    if [ -e "$out/sleep" ]; then sleep "$(cat "$out/sleep")"; fi
     exit "$(cat "$out/rc" 2>/dev/null || echo 0)"
   '';
 in
@@ -77,7 +81,7 @@ pkgs.testers.runNixOSTest {
         return box.execute("test -e /var/lib/keisi-stub/last")[0] == 0
 
     def no_temp_dirs():
-        box.succeed("! ls -d /tmp/keisi-ship.* 2>/dev/null")
+        box.succeed("! ls -d /var/lib/keisi-ship/upload.* /tmp/keisi-ship.* 2>/dev/null")
 
     box.succeed("head -c 300000 /dev/urandom >/root/good.bin")
     good_sha = box.succeed("sha256sum </root/good.bin | cut -d' ' -f1").strip()
@@ -138,8 +142,13 @@ pkgs.testers.runNixOSTest {
         assert status != 0 and "SSH-2.0" not in out, (status, out)
         status, out = box.execute(f"sftp {OPTS} -i /root/ship_key -b /dev/null ship@localhost 2>&1")
         assert status != 0, out
+        status, out = box.execute(f"scp -O {OPTS} -i /root/ship_key /root/good.bin ship@localhost:/tmp/x 2>&1")
+        assert status != 0 and "keisi-receive: refused" in out, out
         status, out = box.execute(f"scp {OPTS} -i /root/ship_key /root/good.bin ship@localhost:/tmp/x 2>&1")
         assert status != 0, out
+        status, out = ssh(f"demo {good_sha}", stdin="/root/good.bin", extra="-T -o ExitOnForwardFailure=yes -R 9999:localhost:22")
+        assert status == 255 and "forwarding failed" in out, (status, out)
+        box.fail("ss -ltn | grep -q ':9999 '")
         box.succeed("test ! -e /tmp/x")
 
     with subtest("the ship key is not an admin key, and admin keys still work"):
@@ -158,8 +167,38 @@ pkgs.testers.runNixOSTest {
         assert last["sha"] == good_sha, last
         assert last["dir"] == "root 700", last
         app, path = last["args"].split(" ")
-        assert app == "demo" and path.startswith("/tmp/keisi-ship.") and path.endswith("/demo.bin"), last
+        assert app == "demo" and path.startswith("/var/lib/keisi-ship/upload.") and path.endswith("/demo.bin"), last
         assert "keisi-deploy-demo.service" in last["cgroup"], last
+        no_temp_dirs()
+
+    with subtest("the client's environment is not passed on"):
+        reset_stub()
+        box.succeed("printf 'touch /tmp/pwned-env\\n' >/tmp/evil-env && chmod 644 /tmp/evil-env")
+        status, out = ssh(f"demo {good_sha}", stdin="/root/good.bin",
+                          extra="-T -o SetEnv='BASH_ENV=/tmp/evil-env ENV=/tmp/evil-env LD_PRELOAD=/tmp/evil-env SSH_ORIGINAL_COMMAND=id'")
+        assert status == 0 and "keisi-deploy: stub deployed demo" in out, (status, out)
+        box.succeed("test ! -e /tmp/pwned-env")
+
+    with subtest("an upload cut short is not deployed"):
+        reset_stub()
+        status, out = box.execute(f"head -c 1000 /root/good.bin | ssh {OPTS} -T -i /root/ship_key -- ship@localhost 'demo {good_sha}' 2>&1")
+        assert status == 97 and "does not match SHA-256" in out, (status, out)
+        assert not stub_ran()
+        no_temp_dirs()
+
+    with subtest("one deploy per app at a time"):
+        reset_stub()
+        box.succeed("echo 8 >/var/lib/keisi-stub/sleep")
+        box.succeed(f"(ssh {OPTS} -T -i /root/ship_key -- ship@localhost 'demo {good_sha}' </root/good.bin >/root/first.out 2>&1; echo $? >/root/first.rc) >/dev/null 2>&1 &")
+        box.wait_until_succeeds("test -e /var/lib/keisi-stub/last")
+        status, out = ssh(f"demo {good_sha}", stdin="/root/good.bin")
+        assert status == 75 and "a deploy of demo is already under way on this box; nothing deployed" in out, (status, out)
+        # another app is not held up
+        box.succeed("rm /var/lib/keisi-stub/sleep")
+        status, out = ssh(f"other {good_sha}", stdin="/root/good.bin")
+        assert status == 0, (status, out)
+        box.wait_until_succeeds("test -s /root/first.rc")
+        assert box.succeed("cat /root/first.rc").strip() == "0", box.succeed("cat /root/first.out")
         no_temp_dirs()
 
     with subtest("keisi-deploy's status comes back"):
@@ -210,5 +249,37 @@ pkgs.testers.runNixOSTest {
             assert status == 2 and "keisi-ship-deploy: refused" in out, (args, status, out)
         assert not stub_ran()
         no_temp_dirs()
+
+    with subtest("keisi-deploy never follows an app's symlinks as root"):
+        # The app (as `apps`) points backups/ at a root-only directory.
+        box.succeed(
+            "install -d -o apps -g apps -m 0750 /var/lib/apps /var/lib/apps/demo /var/lib/apps/other",
+            "sudo -u apps sqlite3 /var/lib/apps/demo/demo.db 'create table t(x)'",
+            "sudo -u apps sqlite3 /var/lib/apps/other/other.db 'create table t(x)'",
+            "install -d -m 0700 /root/target",
+            "for i in 1 2 3 4 5 6 7; do touch -d \"2020-01-0$i\" /root/target/old$i.db; done",
+            "sudo -u apps ln -s /root/target /var/lib/apps/demo/backups",
+            "printf 'not a program' >/root/demo.bin",
+        )
+        status, out = box.execute("${realDeploy}/bin/keisi-deploy demo /root/demo.bin 2>&1")
+        assert "WARNING backup failed" in out, (status, out)
+        assert box.succeed("stat -c '%U %a' /root/target").strip() == "root 700"
+        assert box.succeed("ls /root/target | wc -l").strip() == "7", box.succeed("ls -l /root/target")
+        # A normal backup still works, and is the app's own file.
+        box.succeed("printf 'not a program' >/root/other.bin")
+        status, out = box.execute("${realDeploy}/bin/keisi-deploy other /root/other.bin 2>&1")
+        assert "WARNING backup failed" not in out, (status, out)
+        owner = box.succeed("stat -c %U /var/lib/apps/other/backups/other-*.db").strip()
+        assert owner == "apps", owner
+
+    with subtest("the Match block forces keisi-receive even for a key without restrict"):
+        box.succeed(
+            "cp -rL /etc/ssh/authorized_keys.d /root/akd && chmod 755 /root/akd && chmod 644 /root/akd/*",
+            "rm -rf /etc/ssh/authorized_keys.d && mv /root/akd /etc/ssh/authorized_keys.d",
+            "echo '${keys.snakeOilPublicKey}' >>/etc/ssh/authorized_keys.d/ship",
+        )
+        out = refused("id", key="/root/admin_key")
+        status, out = ssh("id", key="/root/admin_key", extra="-tt")
+        assert status != 0 and "uid=" not in out, (status, out)
   '';
 }

@@ -1,4 +1,4 @@
-{ lib, writeShellApplication, coreutils, systemd
+{ lib, writeShellApplication, coreutils, systemd, util-linux
 , apps            # app names this box serves (services.keisi.apps)
 , keisi-deploy    # the keisi-deploy package
 , maxBytes ? 536870912 # 512 MiB
@@ -9,15 +9,17 @@
 # Everything it runs is a fixed store path: its PATH is not inherited.
 writeShellApplication {
   name = "keisi-ship-deploy";
-  runtimeInputs = [ coreutils systemd ];
+  # util-linux: flock.
+  runtimeInputs = [ coreutils systemd util-linux ];
   inheritPath = false;
   text = builtins.replaceStrings
-    [ "@apps@" "@maxBytes@" "@keisiDeploy@" "@deployPath@" ]
+    [ "@apps@" "@maxBytes@" "@keisiDeploy@" "@deployPath@" "@stateDir@" ]
     [
       (lib.escapeShellArgs apps)
       (toString maxBytes)
       (lib.escapeShellArg "${keisi-deploy}/bin/keisi-deploy")
       "/run/current-system/sw/bin"
+      "/var/lib/keisi-ship" # 0700 root, made by modules/ship.nix
     ]
     (builtins.readFile ./keisi-ship-deploy.sh);
 }

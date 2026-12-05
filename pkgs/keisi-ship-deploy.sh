@@ -9,6 +9,8 @@
 # in between the hash check and the deploy.
 #
 #   exit 97   the upload is damaged, incomplete, empty or too large; nothing deployed
+#   exit 75   a deploy of this app is already under way, or the deploy could
+#             not be prepared; nothing deployed
 #   exit 2    bad arguments; nothing read, nothing deployed
 #   other     keisi-deploy's own status (0: live)
 #
@@ -23,6 +25,7 @@ apps=(@apps@)
 max_bytes=@maxBytes@
 keisi_deploy=@keisiDeploy@
 path_for_deploy=@deployPath@
+state_dir=@stateDir@
 
 # A dropped connection must not stop us between starting the deploy unit and
 # cleaning up after it (keisi-deploy ignores these too).
@@ -46,7 +49,17 @@ for a in "${apps[@]}"; do
 done
 [ -n "$known" ] || refuse "$app is not an app on this box"
 
-d=$(mktemp -d /tmp/keisi-ship.XXXXXXXXXX)
+not_now() {
+  printf 'keisi-ship: %s; nothing deployed\n' "$1" >&2
+  exit 75
+}
+
+# One upload and deploy per app at a time, held from before the upload until
+# keisi-deploy has finished (also when the connection drops mid-deploy).
+exec 9>"$state_dir/$app.lock" || not_now "cannot open the deploy lock for $app"
+flock -n 9 || not_now "a deploy of $app is already under way on this box"
+
+d=$(mktemp -d "$state_dir/upload.XXXXXXXXXX") || not_now "cannot make a temporary directory"
 trap 'rm -rf -- "$d"' EXIT
 bin=$d/$app.bin
 
@@ -56,7 +69,7 @@ damaged() {
 }
 
 # At most max_bytes + 1 bytes, so an oversized upload is seen without storing
-# it, and a stalled one gives up rather than holding the unit name forever.
+# it, and a stalled one gives up rather than holding the lock forever.
 read_rc=0
 timeout 900 head -c "$((max_bytes + 1))" >"$bin" || read_rc=$?
 [ "$read_rc" -eq 0 ] || damaged "the upload did not complete (status $read_rc)"

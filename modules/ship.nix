@@ -18,10 +18,14 @@
 # `Match User ship` block forces the same command whatever key logs in.
 # `ship` is not in wheel; its only sudo rule is keisi-ship-deploy.
 #
-# A leaked ship key can therefore deploy a binary whose SHA-256 the holder
-# chooses — the same as anyone who can get a release built — but not get
-# root, read secrets or run anything else. The `deploy` user and
-# keisi.adminKeys are unchanged: `nixos-rebuild --target-host` still uses them.
+# What a leaked ship key still gives: it can deploy a binary of its holder's
+# choosing to a listed app. That binary runs as `apps`, the user every app on
+# the box shares, so it can read and change every app's data under
+# /var/lib/apps, read what /etc/apps lets the apps group read, and reach the
+# network. It does not get root (keisi-deploy does its database work as
+# `apps`, never as root, so files an app leaves behind cannot steer it), a
+# shell over ssh, or any other command. The `deploy` user and keisi.adminKeys
+# are unchanged: `nixos-rebuild --target-host` still uses them.
 #
 # Off until keisi.shipKeys is set.
 
@@ -70,6 +74,10 @@ in
   config = mkIf (shipKeys != [ ]) {
     assertions = [
       {
+        assertion = config.security.sudo.enable;
+        message = "keisi.shipKeys needs security.sudo.enable: ship reaches keisi-ship-deploy through one sudoers rule.";
+      }
+      {
         assertion = keisiCfg.enable;
         message = "keisi.shipKeys needs services.keisi.enable: the ship user only feeds keisi-deploy.";
       }
@@ -78,8 +86,12 @@ in
         message = "keisi.shipKeys is set but services.keisi.apps is empty, so the ship key could deploy nothing.";
       }
       {
+        assertion = lib.all (app: builtins.match "[a-z][a-z0-9-]{0,31}" app != null) keisiCfg.apps;
+        message = "services.keisi.apps: with keisi.shipKeys set, each app name must be lower-case letters, digits and '-', start with a letter, and be at most 32 characters.";
+      }
+      {
         assertion = lib.all (k: builtins.match keyRe k != null) shipKeys;
-        message = "keisi.shipKeys: each entry must be one plain public key line (`ssh-ed25519 AAAA... comment`), with no options.";
+        message = "keisi.shipKeys: each entry must be one plain ed25519 or ecdsa public key line (`ssh-ed25519 AAAA... comment`), with no options. RSA keys are not accepted.";
       }
     ];
 
@@ -89,18 +101,25 @@ in
       description = "keisi-ship deploys (forced command)";
       home = "/var/empty";
       createHome = false;
-      # A real shell: sshd runs the forced command through it.
-      useDefaultShell = true;
+      # A real shell, pinned: sshd runs the forced command through it.
+      shell = pkgs.bashInteractive;
       openssh.authorizedKeys.keys =
         map (k: ''restrict,command="${receiveBin}" ${k}'') shipKeys;
     };
     users.groups.ship = { };
 
+    # Uploads land here (root only), not in /tmp, which may be RAM. Leftovers
+    # from a crash are cleared after a day.
+    systemd.tmpfiles.rules = [ "d /var/lib/keisi-ship 0700 root root 1d" ];
+
     # Whatever key ship logs in with, and whatever it asks for, it gets
     # keisi-receive and nothing else.
     services.openssh.extraConfig = lib.mkAfter ''
       Match User ship
+        AuthenticationMethods publickey
+        AuthorizedKeysFile /etc/ssh/authorized_keys.d/%u
         ForceCommand ${receiveBin}
+        DisableForwarding yes
         PermitTTY no
         AllowTcpForwarding no
         AllowStreamLocalForwarding no
