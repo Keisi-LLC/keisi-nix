@@ -12,7 +12,9 @@
 #   exit 75   a deploy of this app is already under way, or the deploy could
 #             not be prepared; nothing deployed
 #   exit 2    bad arguments; nothing read, nothing deployed
-#   other     keisi-deploy's own status (0: live)
+#   other     keisi-deploy's own status (0: live), except that 2, 75, 97 and
+#             255 become 1, so those always mean "nothing deployed" (or, for
+#             255, a lost connection) to keisi-ship
 #
 # keisi-deploy runs in its own transient unit, keisi-deploy-<app>, so a
 # dropped connection cannot stop a deploy or a rollback halfway, and a second
@@ -85,4 +87,5 @@ echo 'keisi-ship: upload verified; deploying' >&2
 rc=0
 systemd-run --wait --pipe --collect --service-type=exec --unit="keisi-deploy-$app" \
   --setenv=PATH="$path_for_deploy" "$keisi_deploy" "$app" "$bin" </dev/null || rc=$?
+case $rc in 2 | 75 | 97 | 255) rc=1 ;; esac
 exit "$rc"

@@ -206,6 +206,11 @@ pkgs.testers.runNixOSTest {
         box.succeed("echo 3 >/var/lib/keisi-stub/rc")
         status, out = ssh(f"other {good_sha}", stdin="/root/good.bin")
         assert status == 3 and "keisi-deploy: stub deployed other" in out, (status, out)
+        # ... except the codes keisi-ship reads as "nothing deployed"
+        for code in ["2", "75", "97", "255"]:
+            box.succeed(f"echo {code} >/var/lib/keisi-stub/rc")
+            status, out = ssh(f"other {good_sha}", stdin="/root/good.bin")
+            assert status == 1 and "keisi-deploy: stub deployed other" in out, (code, status, out)
         no_temp_dirs()
 
     with subtest("a damaged upload is not deployed"):
