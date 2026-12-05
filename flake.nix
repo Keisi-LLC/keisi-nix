@@ -15,8 +15,8 @@
     {
       # ── Reusable NixOS pieces (imported by box configs) ──────────────────
       nixosModules = {
-        base = import ./modules/base.nix; # ssh/firewall/deploy-user/gc/sops age
-        apps = import ./modules/apps.nix; # the managed app runner (app@ + Caddy) + keisi-ship's `ship` user
+        base = import ./modules/base.nix; # ssh/firewall/deploy-user/gc/sops age; keisi.tailnetOnly, keisi.healthcheck
+        apps = import ./modules/apps.nix; # the managed app runner (app@ + Caddy) + keisi-ship's `ship` user + Mailpit
       };
 
       # `keisi-nix.lib.mkHost { system; hostName; modules; }` → a nixosSystem.
@@ -39,9 +39,11 @@
         };
       };
 
-      # `nix flake check`: a VM test of keisi-ship's `ship` user (needs KVM).
+      # `nix flake check`: VM tests (need KVM) of keisi-ship's `ship` user and
+      # of a tailnet-only staging box (firewall, restricted clients, Mailpit).
       checks = forAllSystems (pkgs: {
         keisi-ship = import ./tests/keisi-ship.nix { inherit pkgs self sops-nix; };
+        staging-access = import ./tests/staging-access.nix { inherit pkgs self sops-nix; };
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixpkgs-fmt);

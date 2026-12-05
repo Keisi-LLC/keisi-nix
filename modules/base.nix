@@ -8,6 +8,10 @@ let
   inherit (lib) mkOption mkDefault types;
 in
 {
+  # keisi.tailnetOnly (a Tailscale-only box) and keisi.healthcheck; both off
+  # by default.
+  imports = [ ./tailnet.nix ./healthcheck.nix ];
+
   options.keisi = {
     adminKeys = mkOption {
       type = types.listOf types.str;
@@ -48,6 +52,8 @@ in
     security.sudo.wheelNeedsPassword = false;
 
     # ── Firewall: 22/80/443 only (the UFW rule set, declaratively).
+    #    keisi.tailnetOnly (tailnet.nix) replaces this with 22/443 on
+    #    tailscale0 and nothing anywhere else.
     networking.firewall = {
       enable = true;
       allowedTCPPorts = [ 22 80 443 ];

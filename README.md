@@ -20,11 +20,12 @@ can pin it. Lives here only as the authoring home.
 
 | Output | What it is |
 |---|---|
-| `nixosModules.base` | box baseline: ssh hardening, firewall, `deploy` sudoer, gc, sops age identity |
-| `nixosModules.apps` | `services.keisi` — the templated `app@` unit + Caddy routing + `keisi-deploy`, and keisi-ship's `ship` user (`modules/ship.nix`) |
+| `nixosModules.base` | box baseline: ssh hardening, firewall, `deploy` sudoer, gc, sops age identity; `keisi.tailnetOnly` (`modules/tailnet.nix`) and `keisi.healthcheck` (`modules/healthcheck.nix`) |
+| `nixosModules.apps` | `services.keisi` — the templated `app@` unit + Caddy routing + `keisi-deploy`, keisi-ship's `ship` user (`modules/ship.nix`), `restrictedClients`, and Mailpit (`modules/mailpit.nix`) |
 | `lib.mkHost { system; hostName; modules; }` | a `nixosSystem` = base + apps + sops |
 | `packages.<sys>.keisi-deploy` | the on-box deploy tool |
 | `checks.<sys>.keisi-ship` | NixOS VM test of the `ship` user (`nix flake check`; needs KVM) |
+| `checks.<sys>.staging-access` | NixOS VM test of a tailnet-only staging box: firewall, `restrictedClients` and the prodcopy flags, Mailpit's relay |
 | `templates.app` | `nix flake init -t …#app` — a Go app repo's deploy layer (no per-repo Nix) |
 | `templates.infra` | `…#infra` — the box fleet (shared keisi.co + a prod host example) |
 
@@ -95,6 +96,47 @@ services.keisi = { enable = true; env = "staging"; wildcardDomain = "keisi.co"; 
 # dedicated prod: a normal auto-TLS vhost per real domain
 services.keisi = { enable = true; env = "prod"; domains.kirkpatrick = "kirkpatrick.app"; };
 ```
+
+## A tailnet-only staging box (keisi-home)
+
+```nix
+keisi.tailnetOnly = { enable = true; authKeyFile = config.sops.secrets.tailscale-authkey.path; };
+services.keisi = {
+  enable = true; env = "prod";
+  wildcardDomain = "staging.keisi.dev"; dnsProvider = "cloudflare";
+  apps = [ "sharedgrove" "citadel" ];
+  # Forge's tailnet addresses: the staging apps and a read-only Mailpit only.
+  restrictedClients = { addresses = [ "100.x.y.z/32" "fd7a:…/128" ]; apps = [ "sharedgrove" "citadel" ]; };
+  mailpit = { enable = true; relayEnvironmentFile = config.sops.secrets.mailpit-relay.path; };
+};
+keisi.healthcheck = { enable = true; urlFile = config.sops.secrets.healthcheck-url.path; };
+```
+
+- **`keisi.tailnetOnly`**: no TCP port on the box's own network; 22 and 443
+  on `tailscale0` only. tailscaled runs with `--netfilter-mode=nodivert`:
+  in its default mode it puts a chain ahead of the NixOS firewall that
+  accepts everything on `tailscale0`, so the per-interface ports would never
+  be consulted. Tailscale SSH off.
+- **`services.keisi.restrictedClients`**: those source addresses may reach
+  `<app>.<wildcardDomain>` for the listed apps and the Mailpit UI (GET/HEAD
+  only, no live event stream), and nothing else. While
+  `/var/lib/keisi-staging/prodcopy-<app>` exists they are refused that app,
+  and while any `prodcopy-*` exists, the Mailpit UI, which then stays
+  refused until `systemctl start keisi-mailpit-purge` has emptied Mailpit.
+  Caddy checks the files on every request; no rebuild or reload. List both
+  the IPv4 and IPv6 address of each client (asserted). Everyone else
+  reaching Caddy gets everything.
+- **`services.keisi.mailpit`**: SMTP on 127.0.0.1:1025 for every app; the UI
+  at `mail.<wildcardDomain>` through Caddy. Recipients matching the
+  allowlist are relayed at once, the rest held for a release in the UI. The
+  relay host, credential and allowlist are one root-only environment file
+  (format at the top of `modules/mailpit.nix`; single-quote the regex, or
+  systemd drops its backslashes).
+- **`keisi.healthcheck`**: a timer that pings a healthchecks.io URL read
+  from a file.
+- The wildcard vhost now finds the app label from the domain's length, so
+  `*.staging.keisi.dev` routes `sharedgrove.staging.keisi.dev` to
+  `sharedgrove` (it used `labels.2`, right only for two-label domains).
 
 Secrets are sops-nix (see `../ENV-VARS.md`); dev apps usually need none
 (graceful degradation). Local dev is unchanged: `op run --environment <Dev>`.

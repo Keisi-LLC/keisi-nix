@@ -11,12 +11,89 @@
 #   dedicated prod box:      services.keisi = { env = "prod"; domains.kirkpatrick = "kirkpatrick.app"; };
 
 let
-  inherit (lib) mkOption mkEnableOption types mkIf mkMerge mapAttrs' nameValuePair optionalAttrs optionalString;
+  inherit (lib) mkOption mkEnableOption types mkIf mkMerge mapAttrs' nameValuePair optionalAttrs optionalString concatStringsSep;
   cfg = config.services.keisi;
+  rc = cfg.restrictedClients;
+  mp = cfg.mailpit;
+
+  # The label of `<app>.<wildcardDomain>` that names the app: labels count
+  # from the right, starting at 0, so for keisi.co (2 labels) it is
+  # labels.2 and for staging.keisi.dev (3 labels) labels.3.
+  appLabel =
+    "{http.request.host.labels.${toString (builtins.length (lib.splitString "." cfg.wildcardDomain))}}";
+  host = name: "${name}.${cfg.wildcardDomain}";
+  mailHost = host mp.uiHost;
+  restricted = rc.addresses != [ ];
+  addrs = concatStringsSep " " rc.addresses;
+  allowedHosts = map host rc.apps ++ lib.optional mp.enable mailHost;
+  # Set when a production copy is loaded; cleared only by
+  # keisi-mailpit-purge (below), which empties Mailpit first.
+  mailTaint = "${rc.prodCopyDir}/mailpit-tainted";
+
+  # ── Caddy: what restrictedClients may reach (see the option) ────────────
+  # Matchers in one block are ANDed. Everything is decided per request:
+  # the `file` matcher stats the flag file each time, so writing or
+  # removing /var/lib/keisi-staging/prodcopy-<app> takes effect at once,
+  # with no rebuild and no reload. If the directory is missing or cannot be
+  # read, the file matcher does not match and the app is NOT refused, which
+  # is why tmpfiles below keeps it present, root-owned, 0755.
+  restrictedMatchers = ''
+    # Anything but the apps (and the Mailpit UI) they are allowed.
+    @restricted_other {
+      remote_ip ${addrs}
+      ${optionalString (allowedHosts != [ ]) "not host ${concatStringsSep " " allowedHosts}"}
+    }
+    # An app while a production copy of it is loaded.
+    @restricted_prodcopy {
+      remote_ip ${addrs}
+      file {
+        root ${rc.prodCopyDir}
+        try_files /prodcopy-${appLabel}
+      }
+    }
+  '' + optionalString mp.enable ''
+    # The Mailpit UI while ANY production copy is loaded, and afterwards
+    # until Mailpit has been emptied (keisi-mailpit-purge): its inbox then
+    # holds mail addressed to real people. No part of this pattern comes
+    # from the request.
+    @restricted_mail_prodcopy {
+      remote_ip ${addrs}
+      host ${mailHost}
+      file {
+        root ${rc.prodCopyDir}
+        try_files /prodcopy-* /${baseNameOf mailTaint}
+      }
+    }
+    # No live event stream: an open websocket would keep delivering new
+    # mail after a production-copy flag appears (matchers run once, at the
+    # request). The UI still works; it just needs a reload to see new mail.
+    @restricted_mail_events {
+      remote_ip ${addrs}
+      host ${mailHost}
+      path /api/events
+    }
+    # The Mailpit UI is read-only for them: no release (which relays a
+    # message to ANY address through the relay credential), no send API
+    # (whose messages go through the auto-relay), no deletes.
+    @restricted_mail_write {
+      remote_ip ${addrs}
+      host ${mailHost}
+      not method GET HEAD
+    }
+  '';
+
+  restrictedRoutes = ''
+    respond @restricted_other "forbidden" 403
+    respond @restricted_prodcopy "forbidden: a production copy is loaded" 403
+  '' + optionalString mp.enable ''
+    respond @restricted_mail_prodcopy "forbidden: a production copy is loaded, or Mailpit still holds its mail" 403
+    respond @restricted_mail_events "forbidden: no live events" 403
+    respond @restricted_mail_write "forbidden: read-only" 403
+  '';
 in
 {
-  # keisi-ship's `ship` user (off until keisi.shipKeys is set).
-  imports = [ ./ship.nix ];
+  # keisi-ship's `ship` user (off until keisi.shipKeys is set), and Mailpit.
+  imports = [ ./ship.nix ./mailpit.nix ];
 
   options.services.keisi = {
     enable = mkEnableOption "the keisi managed app runner";
@@ -69,6 +146,81 @@ in
       type = types.bool;
       default = true;
       description = "Add X-Robots-Tag noindex on the wildcard (dev) vhost so throwaway apps aren't indexed.";
+    };
+
+    wildcardTls = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      internal = true;
+      description = ''
+        The body of the wildcard vhost's `tls` block. Null (the default):
+        `dns <dnsProvider> {env.CADDY_DNS_TOKEN}`. Tests set `issuer internal`.
+      '';
+    };
+
+    restrictedClients = {
+      addresses = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "100.119.30.95/32" "fd7a:115c:a1e0::6b01:1eba/128" ];
+        description = ''
+          Source addresses (IPs or CIDRs; Caddy `remote_ip`, the address of
+          the connection itself, never a header) that get only part of the
+          wildcard vhost:
+
+          - `<app>.<wildcardDomain>` for the apps in `restrictedClients.apps`,
+            except while `<prodCopyDir>/prodcopy-<app>` exists;
+          - the Mailpit UI (`services.keisi.mailpit`), GET and HEAD only and
+            without its live event stream, except while any
+            `<prodCopyDir>/prodcopy-*` exists and afterwards until
+            `systemctl start keisi-mailpit-purge` has emptied Mailpit;
+          - nothing else: every other name is refused (403).
+
+          List EVERY address of each client: a tailnet node has an IPv4
+          (100.x) and an IPv6 (fd7a:...) address, and an unlisted one is
+          an unrestricted client. With any address set, both families are
+          required.
+
+          Every other source reaching Caddy may reach everything. On
+          keisi-home these are Forge's tailnet addresses: agents can test the
+          staging apps but not the real-data apps or a loaded production copy.
+
+          Only the wildcard vhost is gated, so this cannot be combined with
+          `domains`; a hand-written services.caddy.virtualHosts entry is not
+          gated either.
+        '';
+      };
+
+      apps = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "sharedgrove" "citadel" ];
+        description = "Apps (from services.keisi.apps) that restrictedClients.addresses may reach.";
+      };
+
+      prodCopyDir = mkOption {
+        type = types.str;
+        default = "/var/lib/keisi-staging";
+        readOnly = true;
+        description = ''
+          While `<prodCopyDir>/prodcopy-<app>` exists, restrictedClients are
+          refused `<app>.<wildcardDomain>`, and while any `prodcopy-*` file
+          exists, the Mailpit UI. Checked on every request. Whatever loads a
+          production copy writes the file first and removes it after the
+          seed is back. The directory is kept root-owned, 0755.
+
+          Checked per request, so a connection opened before the flag
+          appears is not cut by it. For an app that is fine: loading a copy
+          means restarting the app, which ends its connections. Mailpit's
+          event stream is refused to restrictedClients for this reason.
+
+          With Mailpit on, the first prodcopy-* flag also sets
+          `<prodCopyDir>/mailpit-tainted` (a path unit), and restricted
+          clients stay refused the Mailpit UI until
+          `systemctl start keisi-mailpit-purge` deletes every message and
+          clears it. The purge refuses while any prodcopy-* flag exists.
+        '';
+      };
     };
 
     domains = mkOption {
@@ -216,17 +368,104 @@ in
     # ── Shared box: one wildcard vhost routes every subdomain by socket ────
     (mkIf (cfg.wildcardDomain != null) {
       assertions = [{
-        assertion = cfg.dnsProvider != null;
+        assertion = cfg.dnsProvider != null || cfg.wildcardTls != null;
         message = "services.keisi.wildcardDomain requires dnsProvider (Caddy DNS-01 wildcard cert).";
       }];
       services.caddy = {
         enable = true;
         virtualHosts."*.${cfg.wildcardDomain}".extraConfig = ''
           tls {
-            dns ${cfg.dnsProvider} {env.CADDY_DNS_TOKEN}
+            ${if cfg.wildcardTls != null then cfg.wildcardTls else "dns ${cfg.dnsProvider} {env.CADDY_DNS_TOKEN}"}
           }
           ${optionalString cfg.noindex ''header X-Robots-Tag "noindex, nofollow"''}
-          reverse_proxy unix//run/apps/{http.request.host.labels.2}/app.sock
+        '' + (if !(restricted || mp.enable) then ''
+          reverse_proxy unix//run/apps/${appLabel}/app.sock
+        '' else ''
+          ${optionalString restricted restrictedMatchers}
+          ${optionalString mp.enable "@mailpit host ${mailHost}"}
+          route {
+            ${optionalString restricted restrictedRoutes}
+            ${optionalString mp.enable "reverse_proxy @mailpit 127.0.0.1:${toString mp.uiPort}"}
+            reverse_proxy unix//run/apps/${appLabel}/app.sock
+          }
+        '');
+      };
+    })
+
+    (mkIf (rc.addresses != [ ] || rc.apps != [ ]) {
+      assertions = [
+        {
+          assertion = cfg.wildcardDomain != null;
+          message = "services.keisi.restrictedClients gates the wildcard vhost; set services.keisi.wildcardDomain.";
+        }
+        {
+          assertion = cfg.domains == { };
+          message = "services.keisi.restrictedClients gates only the wildcard vhost, so it cannot be combined with services.keisi.domains (those vhosts would let restricted clients through).";
+        }
+        {
+          assertion = lib.all (app: builtins.elem app cfg.apps) rc.apps;
+          message = "services.keisi.restrictedClients.apps must be apps in services.keisi.apps.";
+        }
+        {
+          assertion = rc.addresses != [ ];
+          message = "services.keisi.restrictedClients.apps is set but restrictedClients.addresses is empty, so it restricts no one.";
+        }
+        {
+          assertion = lib.any (lib.hasInfix ":") rc.addresses && lib.any (a: !lib.hasInfix ":" a) rc.addresses;
+          message = "services.keisi.restrictedClients.addresses must list both IPv4 and IPv6 addresses: a client reaching the box over the family you left out would be unrestricted.";
+        }
+      ];
+      # The production-copy flag files live here (written by the operator's
+      # production-copy script, not by Nix). Root-owned and world-readable
+      # so Caddy can stat what is in it and nothing but root can write it.
+      systemd.tmpfiles.rules = [ "d ${rc.prodCopyDir} 0755 root root -" ];
+    })
+
+    (mkIf mp.enable {
+      assertions = [{
+        assertion = cfg.wildcardDomain != null;
+        message = "services.keisi.mailpit serves its UI under services.keisi.wildcardDomain; set it.";
+      }];
+    })
+
+    # ── Mail from a production copy stays away from restricted clients ────
+    # Mailpit keeps its messages, so mail a production copy sent would be
+    # readable again the moment the flag goes. The first prodcopy-* flag
+    # marks Mailpit tainted; only a purge (every message deleted) clears it.
+    (mkIf (mp.enable && restricted) {
+      systemd.paths.keisi-mailpit-taint = {
+        description = "mark Mailpit tainted when a production copy is loaded";
+        wantedBy = [ "paths.target" ];
+        pathConfig.PathExistsGlob = "${rc.prodCopyDir}/prodcopy-*";
+      };
+      systemd.services.keisi-mailpit-taint = {
+        description = "mark Mailpit as holding production-copy mail";
+        serviceConfig = {
+          Type = "oneshot";
+          # Stays active, so the path unit does not re-trigger it in a loop;
+          # keisi-mailpit-purge stops it.
+          RemainAfterExit = true;
+          ExecStart = "${pkgs.coreutils}/bin/touch ${mailTaint}";
+        };
+      };
+      systemd.services.keisi-mailpit-purge = {
+        description = "delete every Mailpit message and clear the production-copy taint";
+        conflicts = [ "keisi-mailpit-taint.service" ];
+        after = [ "mailpit-keisi.service" ];
+        requires = [ "mailpit-keisi.service" ];
+        serviceConfig.Type = "oneshot";
+        script = ''
+          set -eu
+          for f in ${rc.prodCopyDir}/prodcopy-*; do
+            if [ -e "$f" ]; then
+              echo "keisi-mailpit-purge: $f exists; remove every prodcopy flag first" >&2
+              exit 1
+            fi
+          done
+          ${pkgs.curl}/bin/curl -fsS -X DELETE http://127.0.0.1:${toString mp.uiPort}/api/v1/messages
+          echo
+          rm -f ${mailTaint}
+          echo "keisi-mailpit-purge: Mailpit emptied; restricted clients may read it again"
         '';
       };
     })
