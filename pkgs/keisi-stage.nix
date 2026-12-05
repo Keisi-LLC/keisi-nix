@@ -10,6 +10,7 @@
 , gnugrep
 , apps                        # keisi.stagingCopy.apps
 , maxBytes                    # largest upload keisi-stage-load accepts
+, appEnv                      # services.keisi.env: APP_ENV on app@ units
 , expirySecs                  # how long a production copy stays
 , scrubTimeout                # seconds staging-scrub / staging-seed may take
 , markerDir                   # services.keisi.restrictedClients.prodCopyDir
@@ -27,11 +28,12 @@ let
     runtimeInputs = [ coreutils util-linux systemd sqlite curl findutils gnugrep ];
     inheritPath = false;
     text = builtins.replaceStrings
-      [ "@mode@" "@apps@" "@maxBytes@" "@expirySecs@" "@scrubTimeout@" "@stateDir@" "@markerDir@" "@shipLockDir@" "@mailpitPurge@" ]
+      [ "@mode@" "@apps@" "@maxBytes@" "@appEnv@" "@expirySecs@" "@scrubTimeout@" "@stateDir@" "@markerDir@" "@shipLockDir@" "@mailpitPurge@" ]
       [
         mode
         (lib.escapeShellArgs apps)
         (toString maxBytes)
+        (lib.escapeShellArg appEnv)
         (toString expirySecs)
         (toString scrubTimeout)
         "/var/lib/keisi-stage" # 0700 root, made by modules/staging-copy.nix

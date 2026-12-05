@@ -24,10 +24,12 @@
 #   5. Masks app@<app> for now (--runtime) and stops it, so nothing (a deploy,
 #      a secret's restartUnits) can start it until step 8.
 #   6. Runs `<live binary> staging-scrub <copy>` as `apps` in a transient unit
-#      with no network and only the copy writable. The copy stays in the
-#      root-only directory (bound into the unit), out of reach of every other
-#      app, which all run as `apps` too. Then VACUUMs it, so the deleted rows
-#      are not left in free pages.
+#      with no network and only the copy writable, in the app's own
+#      configuration (see "The scrub's environment" below). The copy stays in
+#      the root-only directory (bound into the unit), out of reach of every
+#      other app, which all run as `apps` too. The scrub counts only if it
+#      exits 0 AND its last line on stdout is exactly `staging-scrub: ok`.
+#      Then VACUUMs it, so the deleted rows are not left in free pages.
 #   7. Copies it, as `apps`, into /var/lib/apps/<app>/ and renames it to
 #      <app>.db, keeping the previous database (and its -wal/-shm) in
 #      stage-previous/ for this one load.
@@ -37,8 +39,29 @@
 #   On a failure before 7 the copy is deleted and the app is started again on
 #   its previous database. On a failure at 8 the app is stopped, the copy is
 #   deleted and the previous database is put back. The app never runs on a
-#   copy that staging-scrub has not finished with: the unscrubbed copy never
+#   copy that staging-scrub has not acknowledged: the unscrubbed copy never
 #   leaves the root-only directory.
+#
+# The scrub's environment. The contract (each app's `staging-scrub`):
+#   (a) it refuses unless APP_STAGING=1 is in its environment;
+#   (b) it migrates the database to the binary's schema first, then scrubs;
+#   (c) on success its last line on stdout is exactly `staging-scrub: ok`.
+# Migrating may need the app's normal configuration, so staging-scrub (and
+# staging-seed) run with what app@<app> runs with, and nothing more:
+#   - EnvironmentFile=-/etc/apps/<app>.env, as on app@<app>. systemd reads it
+#     as root when the unit starts, so the file stays root-only; its contents
+#     are never on a command line, in this script, or in `systemctl show`
+#     (which shows only the path). The process that receives them is the
+#     app's own live binary, which gets the same file every time it runs as
+#     app@<app>, here with no network at all.
+#   - APP_ENV (services.keisi.env) and APP_TRUSTED_PROXY, as on app@<app>
+#     (the env file may override them, as it may there).
+#   - APP_STAGING=1, APP_DB (the copy) and APP_ADDR (a socket path inside
+#     the sandbox), set on the command line through env(1), so neither the
+#     env file nor anything else can change them: APP_STAGING=1 must be what
+#     the scrub sees, and APP_DB must not point at the live database.
+# /var/lib/apps, /run/apps and /etc/apps are hidden from the unit: the scrub
+# needs none of them, and every app shares the `apps` user.
 #
 # keisi-stage-reset: makes a seed first (`<live binary> staging-seed`, in a
 # root-only directory as for the scrub), then masks and stops the app,
@@ -73,6 +96,7 @@
 mode=@mode@
 apps=(@apps@)
 max_bytes=@maxBytes@
+app_env=@appEnv@
 expiry_secs=@expirySecs@
 scrub_timeout=@scrubTimeout@
 state_dir=@stateDir@
@@ -155,13 +179,19 @@ provides() {
   grep -a -q -F -e "$2" -- "$1"
 }
 
-# staging_flagged: APP_STAGING=1 in /etc/apps/<app>.env or on app@<app>.
+# staging_flagged: app@<app> runs with APP_STAGING=1. As systemd decides it:
+# the last APP_STAGING= line of /etc/apps/<app>.env, which wins over the
+# unit's own Environment=; without one, the unit's.
 staging_flagged() {
-  local f=/etc/apps/$app.env line w env
+  local f=/etc/apps/$app.env line w env val=''
   if [ -f "$f" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
-      case $line in APP_STAGING=1 | 'APP_STAGING="1"' | "APP_STAGING='1'") return 0 ;; esac
+      line=${line#"${line%%[![:space:]]*}"}
+      case $line in APP_STAGING=*) val=${line#APP_STAGING=} ;; esac
     done <"$f"
+  fi
+  if [ -n "$val" ]; then
+    case $val in 1 | '"1"' | "'1'") return 0 ;; *) return 1 ;; esac
   fi
   env=$(systemctl show --property=Environment --value "app@$app.service" 2>/dev/null) || return 1
   for w in $env; do
@@ -212,18 +242,26 @@ workdir() {
   printf '%s\n' "$d"
 }
 
-# sandboxed <name> <work dir> <command…>: run it as apps in a transient unit
-# with no network, a read-only system, the work dir's w/ bound at $inner (and
-# nothing else writable), for at most scrub_timeout seconds. No environment
-# file, no secrets. Its exit status comes back.
+# sandboxed <name> <work dir> [-p <property>…] -- <command…>: run it as apps
+# in a transient unit with no network, a read-only system, the work dir's w/
+# bound at $inner (and nothing else writable), /var/lib/apps, /run/apps and
+# /etc/apps hidden, for at most scrub_timeout seconds. Its exit status comes
+# back; its stdout and stderr are this script's.
 sandboxed() {
   local name=$1 dir=$2
   shift 2
+  local props=()
+  while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
+    props+=("$1")
+    shift
+  done
+  shift
   systemd-run --wait --pipe --collect --quiet --service-type=exec \
     --unit="keisi-stage-$name-$app" \
     -p User=apps -p Group=apps -p UMask=0077 \
     -p PrivateTmp=yes -p BindPaths="$dir/w:$inner" -p WorkingDirectory="$inner" \
-    -p Environment=APP_STAGING=1 \
+    -p InaccessiblePaths="-/var/lib/apps -/run/apps -/etc/apps" \
+    "${props[@]}" \
     -p PrivateNetwork=yes -p RestrictAddressFamilies=AF_UNIX \
     -p ProtectSystem=strict -p ProtectHome=yes -p PrivateDevices=yes \
     -p NoNewPrivileges=yes -p CapabilityBoundingSet= -p SystemCallFilter=@system-service \
@@ -238,7 +276,40 @@ sandboxed() {
 settle() {
   local dir=$1
   shift
-  sandboxed sqlite "$dir" "$(command -v sqlite3)" -batch -bail "$inner/$app.db" "$@" 2>&1
+  sandboxed sqlite "$dir" -- "$(command -v sqlite3)" -batch -bail "$inner/$app.db" "$@" 2>&1
+}
+
+# app_run <work dir> <subcommand>: `<live binary> <subcommand> <copy>` in the
+# sandbox, with the app's own configuration (see "The scrub's environment"
+# at the top). Uses $bin.
+app_run() {
+  local dir=$1 sub=$2
+  sandboxed "${sub#staging-}" "$dir" \
+    -p EnvironmentFile="-/etc/apps/$app.env" \
+    -p Environment="APP_ENV=$app_env APP_TRUSTED_PROXY=true" \
+    -- "$(command -v env)" APP_STAGING=1 APP_DB="$inner/$app.db" APP_ADDR="$inner/app.sock" \
+    "$bin" "$sub" "$inner/$app.db"
+}
+
+# scrubbed <work dir>: staging-scrub on w/<app>.db. True only if it exits 0
+# and the last line it writes to stdout is exactly `staging-scrub: ok`. Says
+# what it wrote (the last 4000 bytes of each stream).
+scrubbed() {
+  local dir=$1 rc=0 out err last
+  app_run "$dir" staging-scrub >"$dir/scrub.out" 2>"$dir/scrub.err" || rc=$?
+  err=$(tail -c 4000 -- "$dir/scrub.err" 2>/dev/null) || err=''
+  out=$(tail -c 4000 -- "$dir/scrub.out" 2>/dev/null) || out=''
+  [ -z "$err" ] || say "staging-scrub stderr: $err"
+  [ -z "$out" ] || say "staging-scrub stdout: $out"
+  if [ "$rc" -ne 0 ]; then
+    say "staging-scrub exited with status $rc"
+    return 1
+  fi
+  last=$(tail -n 1 -- "$dir/scrub.out" 2>/dev/null) || last=''
+  if [ "$last" != 'staging-scrub: ok' ]; then
+    say "staging-scrub exited 0, but its last line on stdout is not 'staging-scrub: ok', so it did not acknowledge a scrub"
+    return 1
+  fi
 }
 
 masked=''
@@ -453,8 +524,7 @@ load() {
   install -o apps -g apps -m 0600 -- "$up" "$d/w/$app.db" || abort_before_place "cannot hand the copy to the scrub"
   rm -f -- "$up"
   say "running $bin staging-scrub (as apps, no network, at most ${scrub_timeout}s)"
-  quiet sandboxed scrub "$d" "$bin" staging-scrub "$inner/$app.db" ||
-    abort_before_place "staging-scrub failed; the copy is deleted"
+  scrubbed "$d" || abort_before_place "staging-scrub failed; the copy is deleted"
   local out
   out=$(settle "$d" 'PRAGMA journal_mode=DELETE;' 'VACUUM;' 'PRAGMA integrity_check;') || out="failed: $out"
   if [ "$out" != "$(printf 'delete\nok')" ]; then
@@ -529,7 +599,7 @@ reset_app() {
     say "$app has no live release under /opt/apps/$app, so no seed"
   elif ! provides "$bin" staging-seed; then
     say "$app's live binary ($bin) does not provide staging-seed"
-  elif ! quiet sandboxed seed "$d" "$bin" staging-seed "$inner/$app.db"; then
+  elif ! quiet app_run "$d" staging-seed; then
     say "staging-seed failed"
   elif [ ! -f "$d/w/$app.db" ] || [ "$(settle "$d" 'PRAGMA journal_mode=DELETE;' 'PRAGMA integrity_check;')" != "$(printf 'delete\nok')" ]; then
     say "staging-seed made no sound database at the path it was given"

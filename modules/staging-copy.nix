@@ -33,14 +33,22 @@
 # app wrote from it) is gone.
 #
 # Each staging app's binary provides, as part of the same contract:
-#   <app> staging-scrub <db-path>   delete pending sign-in tokens, sessions,
-#                                   queued outgoing mail…; idempotent;
-#                                   non-zero exit on failure
+#   <app> staging-scrub <db-path>   refuse unless APP_STAGING=1 is in the
+#                                   environment; migrate the database to the
+#                                   binary's schema, then delete pending
+#                                   sign-in tokens, sessions, queued outgoing
+#                                   mail…; idempotent; non-zero exit on
+#                                   failure; on success, the last line on
+#                                   stdout is exactly `staging-scrub: ok`
 #   <app> staging-seed <db-path>    create a fresh seed database; fails if the
 #                                   file exists
 # A live binary that does not contain the text `staging-scrub` is refused
 # before anything is read (an older binary might ignore the argument and
-# exit 0); one whose staging-scrub fails fails the load. A reset with no seed
+# exit 0); one whose staging-scrub exits non-zero, or exits 0 without
+# `staging-scrub: ok` as its last stdout line, fails the load. Both
+# subcommands run with app@<app>'s configuration (its env file, read by
+# systemd as root, APP_ENV) plus APP_STAGING=1, with no network
+# (pkgs/keisi-stage.sh, "The scrub's environment"). A reset with no seed
 # to be had changes nothing, unless a production copy is loaded: that is
 # deleted all the same and the app left stopped.
 #
@@ -66,6 +74,7 @@ let
     systemd = config.systemd.package;
     apps = cfg.apps;
     maxBytes = cfg.maxBytes;
+    appEnv = keisiCfg.env;
     expirySecs = cfg.expiryDays * 86400;
     scrubTimeout = cfg.scrubTimeoutSec;
     markerDir = rc.prodCopyDir;

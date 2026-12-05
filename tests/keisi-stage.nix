@@ -8,9 +8,11 @@
 # The app is a fake (Python) installed by the real keisi-deploy. It serves
 # /healthz and /state (which database it is on: its meta name and how many
 # people, tokens and outbox rows it holds) on its socket, and implements
-# `staging-scrub` (deletes tokens and outbox, records how it was run) and
-# `staging-seed`. Files under /etc/keisi-test make it misbehave. The client
-# side (tools/keisi-stage-copy) is tested in keisi-infra.
+# `staging-seed` and `staging-scrub` as the contract says: refuse unless
+# APP_STAGING=1, migrate (which needs DEMO_SETTING from the app's env file),
+# delete tokens and outbox, record how it was run, and print
+# `staging-scrub: ok` last. Files under /etc/keisi-test make it misbehave.
+# The client side (tools/keisi-stage-copy) is tested in keisi-infra.
 
 let
   keys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
@@ -37,21 +39,49 @@ let
     """
 
     def scrub(path):
+        # (a) refuse unless APP_STAGING=1. "ignore-app-staging" makes it
+        # behave as if it were not set, exiting with that status.
+        refuse_rc = ctl("ignore-app-staging")
+        staging = "" if refuse_rc is not None else os.environ.get("APP_STAGING", "")
+        if staging != "1":
+            print("demo: staging-scrub: refusing, APP_STAGING is not 1", file=sys.stderr)
+            sys.exit(int(refuse_rc or 3))
         if ctl("scrub-fail"):
             print("demo: staging-scrub failed (test)", file=sys.stderr)
             sys.exit(1)
+        # (b) migrate first, which needs the app's configuration
+        setting = os.environ.get("DEMO_SETTING")
+        if not setting:
+            print("demo: staging-scrub: migrations need DEMO_SETTING", file=sys.stderr)
+            sys.exit(4)
         con = sqlite3.connect(path)
+        con.execute("CREATE TABLE IF NOT EXISTS migrated(setting TEXT)")
+        con.execute("INSERT INTO migrated VALUES (?)", (setting,))
         con.execute("DELETE FROM tokens")
         con.execute("DELETE FROM outbox")
         unit = "/run/systemd/system/app@demo.service"
         masked = os.path.islink(unit) and os.readlink(unit) == "/dev/null"
-        con.execute("CREATE TABLE IF NOT EXISTS scrubbed(uid INTEGER, nets TEXT, staging TEXT, path TEXT, masked INTEGER, marker INTEGER)")
-        con.execute("INSERT INTO scrubbed VALUES (?, ?, ?, ?, ?, ?)", (
+        hidden = ",".join(d for d in ["/var/lib/apps", "/run/apps", "/etc/apps"] if not os.access(d, os.R_OK))
+        con.execute("CREATE TABLE IF NOT EXISTS scrubbed(uid INTEGER, nets TEXT, staging TEXT, env TEXT, db TEXT, path TEXT, masked INTEGER, marker INTEGER, hidden TEXT)")
+        con.execute("INSERT INTO scrubbed VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (
             os.getuid(), ",".join(sorted(os.listdir("/sys/class/net"))),
-            os.environ.get("APP_STAGING", ""), path, int(masked), int(os.path.exists(MARKER))))
+            staging, os.environ.get("APP_ENV", ""), os.environ.get("APP_DB", ""), path,
+            int(masked), int(os.path.exists(MARKER)), hidden))
         con.commit()
         con.close()
+        # (c) the acknowledgement, last on stdout; "scrub-ack" breaks it
+        ack = ctl("scrub-ack")
         print("demo: scrubbed")
+        if ack is None:
+            print("staging-scrub: ok")
+        elif ack == "not-last":
+            print("staging-scrub: ok")
+            print("demo: one more thing")
+        elif ack == "stderr":
+            print("staging-scrub: ok", file=sys.stderr)
+        elif ack == "trailing-space":
+            print("staging-scrub: ok ")
+        # "none": no acknowledgement at all
 
     def seed(path):
         if os.path.exists(path):
@@ -251,7 +281,10 @@ pkgs.testers.runNixOSTest {
             box.succeed(f"echo {value} >/etc/keisi-test/{name}")
 
     box.succeed("mkdir -p /etc/keisi-test")
-    box.succeed("install -m 0400 /dev/null /etc/apps/demo.env && echo APP_STAGING=1 >/etc/apps/demo.env")
+    ENV_FILE = "APP_STAGING=1\nDEMO_SETTING=from-env-file\n"
+    def env_file(text):
+        box.succeed(f"install -m 0400 /dev/null /etc/apps/demo.env && printf %s {shlex.quote(text)} >/etc/apps/demo.env")
+    env_file(ENV_FILE)
 
     with subtest("set up: the fake app, deployed by keisi-deploy, then reset to its seed"):
         deploy("${fakeApp}")
@@ -288,6 +321,11 @@ pkgs.testers.runNixOSTest {
         status, out = box.execute("keisi-stage-reset demo 2>&1")
         assert status == 2 and "not flagged APP_STAGING=1" in out, (status, out)
         box.succeed("mv /root/demo.env /etc/apps/demo.env")
+        # the last APP_STAGING= in the env file decides, as for systemd
+        env_file(ENV_FILE + "APP_STAGING=0\n")
+        status, out = load("/root/p1.db")
+        assert status == 2 and "not flagged APP_STAGING=1" in out, (status, out)
+        env_file(ENV_FILE)
         # without the marker directory Caddy cannot be refusing Forge
         box.succeed("mv /var/lib/keisi-staging /root/keisi-staging")
         status, out = load("/root/p1.db")
@@ -312,11 +350,20 @@ pkgs.testers.runNixOSTest {
         expires = datetime.strptime(m["expires"], "%Y-%m-%dT%H:%M:%SZ")
         assert (expires - loaded).total_seconds() == 3 * 86400, m
         assert box.succeed(f"stat -c '%U %a' {MARKER}").strip() == "root 644"
-        # scrubbed as apps, with no network but loopback, flagged staging
-        # in its own unit, with the app masked and the marker already there,
-        # the copy still in the root-only directory (bound in, not under /var/lib/apps)
-        row = box.succeed(f"sqlite3 -separator ' ' {DATA}/demo.db 'SELECT uid, nets, staging, path, masked, marker FROM scrubbed'").strip()
-        assert row == f"{APPS_UID} lo 1 /tmp/keisi-stage/demo.db 1 1", row
+        # scrubbed as apps, with no network but loopback, APP_STAGING=1,
+        # the app's APP_ENV, APP_DB pointing at the copy, the app masked and
+        # the marker already there, the copy still in the root-only
+        # directory (bound in, not under /var/lib/apps), the other apps'
+        # data, sockets and env files out of sight
+        row = box.succeed(f"sqlite3 -separator ' ' {DATA}/demo.db 'SELECT uid, nets, staging, env, db, path, masked, marker, hidden FROM scrubbed'").strip()
+        assert row == f"{APPS_UID} lo 1 prod /tmp/keisi-stage/demo.db /tmp/keisi-stage/demo.db 1 1 /var/lib/apps,/run/apps,/etc/apps", row
+        # migrated first, with the setting from /etc/apps/demo.env (read by
+        # systemd, not by the scrub, which cannot see /etc/apps)
+        assert box.succeed(f"sqlite3 {DATA}/demo.db 'SELECT setting FROM migrated'").strip() == "from-env-file"
+        assert "staging-scrub stdout: demo: scrubbed" in out, out
+        # the env file's values are not in anything systemd shows
+        nowhere = box.succeed("journalctl -o cat --no-pager | grep -c from-env-file || true").strip()
+        assert nowhere == "0", nowhere
         # the deleted rows are not left behind in free pages
         nowhere_in_data("SECRET-TOKEN-prodcopy-1")
         nowhere_in_data("PENDING-MAIL-prodcopy-1")
@@ -397,6 +444,44 @@ pkgs.testers.runNixOSTest {
         assert marker() == m1
         no_leftovers()
         ctl("scrub-fail")
+
+    with subtest("a scrub that does not acknowledge: the app never starts on the copy"):
+        for ack in ["none", "not-last", "stderr", "trailing-space"]:
+            ctl("scrub-ack", ack)
+            status, out = load("/root/p2.db")
+            assert status == 1 and "did not acknowledge a scrub" in out, (ack, status, out)
+            assert "running on its previous database" in out, (ack, out)
+            assert state()["db"] == "prodcopy-1", state()
+            never_booted_on("prodcopy-2")
+            nowhere_in_data("prodcopy-2")
+            assert marker() == m1
+            no_leftovers()
+        ctl("scrub-ack")
+
+    with subtest("a scrub that refuses without APP_STAGING: the app never starts on the copy"):
+        # refuses properly (non-zero), or sloppily (exit 0, no acknowledgement)
+        for rc, why in [("3", "exited with status 3"), ("0", "did not acknowledge a scrub")]:
+            ctl("ignore-app-staging", rc)
+            status, out = load("/root/p2.db")
+            assert status == 1 and why in out and "APP_STAGING is not 1" in out, (rc, status, out)
+            assert "running on its previous database" in out, (rc, out)
+            assert state()["db"] == "prodcopy-1", state()
+            never_booted_on("prodcopy-2")
+            nowhere_in_data("prodcopy-2")
+            assert marker() == m1
+            no_leftovers()
+        ctl("ignore-app-staging")
+
+    with subtest("a scrub without the app's configuration cannot migrate: fails"):
+        env_file("APP_STAGING=1\n")
+        status, out = load("/root/p2.db")
+        assert status == 1 and "migrations need DEMO_SETTING" in out, (status, out)
+        assert state()["db"] == "prodcopy-1", state()
+        never_booted_on("prodcopy-2")
+        nowhere_in_data("prodcopy-2")
+        assert marker() == m1
+        no_leftovers()
+        env_file(ENV_FILE)
 
     with subtest("a binary without staging-scrub: refused"):
         for mode in ["usage", "hang"]:
