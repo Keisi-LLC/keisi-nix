@@ -8,6 +8,7 @@
 , curl
 , findutils
 , gnugrep
+, diffutils
 , apps                        # keisi.stagingCopy.apps
 , maxBytes                    # largest upload keisi-stage-load accepts
 , appEnv                      # services.keisi.env: APP_ENV on app@ units
@@ -24,8 +25,8 @@
 let
   command = mode: writeShellApplication {
     name = "keisi-stage-${mode}";
-    # util-linux: setpriv, flock, logger. findutils: find. gnugrep: grep.
-    runtimeInputs = [ coreutils util-linux systemd sqlite curl findutils gnugrep ];
+    # util-linux: setpriv, flock, logger. findutils: find. gnugrep: grep. diffutils: cmp.
+    runtimeInputs = [ coreutils util-linux systemd sqlite curl findutils gnugrep diffutils ];
     inheritPath = false;
     text = builtins.replaceStrings
       [ "@mode@" "@apps@" "@maxBytes@" "@appEnv@" "@expirySecs@" "@scrubTimeout@" "@stateDir@" "@markerDir@" "@shipLockDir@" "@mailpitPurge@" ]

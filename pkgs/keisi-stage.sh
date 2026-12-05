@@ -179,20 +179,25 @@ provides() {
   grep -a -q -F -e "$2" -- "$1"
 }
 
-# staging_flagged: app@<app> runs with APP_STAGING=1. As systemd decides it:
-# the last APP_STAGING= line of /etc/apps/<app>.env, which wins over the
-# unit's own Environment=; without one, the unit's.
+# staging_flagged: app@<app> runs with APP_STAGING=1. An APP_STAGING line in
+# /etc/apps/<app>.env wins over the unit's own Environment= (as in systemd),
+# so if the file has any, EVERY one must be exactly APP_STAGING=1 (or "1" or
+# '1'), with nothing that systemd would read differently: spaces around the
+# name or `=`, an empty value, or a line continued with a trailing backslash
+# anywhere in the file all count as not flagged. Without one, the unit's.
 staging_flagged() {
-  local f=/etc/apps/$app.env line w env val=''
+  local f=/etc/apps/$app.env line w env seen='' cont=''
   if [ -f "$f" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
-      line=${line#"${line%%[![:space:]]*}"}
-      case $line in APP_STAGING=*) val=${line#APP_STAGING=} ;; esac
+      case $line in *\\) cont=1 ;; esac
+      if [[ $line =~ ^[[:space:]]*APP_STAGING[[:space:]]*= ]]; then
+        seen=1
+        case $line in APP_STAGING=1 | 'APP_STAGING="1"' | "APP_STAGING='1'") ;; *) return 1 ;; esac
+      fi
     done <"$f"
   fi
-  if [ -n "$val" ]; then
-    case $val in 1 | '"1"' | "'1'") return 0 ;; *) return 1 ;; esac
-  fi
+  [ -z "$cont" ] || return 1
+  [ -z "$seen" ] || return 0
   env=$(systemctl show --property=Environment --value "app@$app.service" 2>/dev/null) || return 1
   for w in $env; do
     [ "$w" != APP_STAGING=1 ] || return 0
@@ -292,21 +297,30 @@ app_run() {
 }
 
 # scrubbed <work dir>: staging-scrub on w/<app>.db. True only if it exits 0
-# and the last line it writes to stdout is exactly `staging-scrub: ok`. Says
-# what it wrote (the last 4000 bytes of each stream).
+# and the last line it writes to stdout is exactly `staging-scrub: ok`
+# (compared byte for byte, so a NUL or CR fails it). Each stream is kept to
+# its first MiB (more fails the ack: it is then not the last line). Says
+# what it wrote (the last 4000 bytes of each).
 scrubbed() {
-  local dir=$1 rc=0 out err last
-  app_run "$dir" staging-scrub >"$dir/scrub.out" 2>"$dir/scrub.err" || rc=$?
-  err=$(tail -c 4000 -- "$dir/scrub.err" 2>/dev/null) || err=''
-  out=$(tail -c 4000 -- "$dir/scrub.out" 2>/dev/null) || out=''
+  local dir=$1 rc=0 out err cap=1048576
+  # stderr through one head, stdout through the other; both have finished
+  # when the pipeline returns. pipefail: the scrub's own status comes back.
+  if { app_run "$dir" staging-scrub 2>&1 1>&3 3>&- | head -c "$cap" >"$dir/scrub.err"; } 3>&1 |
+    head -c "$cap" >"$dir/scrub.out"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  err=$(tail -c 4000 -- "$dir/scrub.err" 2>/dev/null | tr -d '\000') || err=''
+  out=$(tail -c 4000 -- "$dir/scrub.out" 2>/dev/null | tr -d '\000') || out=''
   [ -z "$err" ] || say "staging-scrub stderr: $err"
   [ -z "$out" ] || say "staging-scrub stdout: $out"
   if [ "$rc" -ne 0 ]; then
     say "staging-scrub exited with status $rc"
     return 1
   fi
-  last=$(tail -n 1 -- "$dir/scrub.out" 2>/dev/null) || last=''
-  if [ "$last" != 'staging-scrub: ok' ]; then
+  if ! cmp -s <(tail -n 1 -- "$dir/scrub.out") <(printf 'staging-scrub: ok\n') &&
+    ! cmp -s <(tail -n 1 -- "$dir/scrub.out") <(printf 'staging-scrub: ok'); then
     say "staging-scrub exited 0, but its last line on stdout is not 'staging-scrub: ok', so it did not acknowledge a scrub"
     return 1
   fi
@@ -441,6 +455,13 @@ restore_previous() {
   ' restore "$data" "$app" "$aside"
 }
 
+# mailpit_reminder: after a marker is removed.
+mailpit_reminder() {
+  if [ -n "$mailpit_purge" ]; then
+    say "Mailpit may hold mail the copy sent, and stays closed to Forge until it is emptied: once no production copy is loaded, run systemctl start keisi-mailpit-purge"
+  fi
+}
+
 # ---- load ----------------------------------------------------------------------
 
 # undo_marker: the marker as it was before this load. Only once no copy from
@@ -467,6 +488,7 @@ abort_before_place() {
     say "WARNING could not delete the copy; the marker stays until keisi-stage-reset $app"
   else
     undo_marker || say "WARNING could not put the marker $marker back as it was"
+    mailpit_reminder
   fi
   if start_healthy; then
     say "app@$app is running on its previous database; nothing loaded"
@@ -514,6 +536,11 @@ load() {
     old_marker=$(cat -- "$marker") || old_marker=''
   fi
   write_marker || { rm -f -- "$marker_dir/.prodcopy-$app.new"; say "cannot write $marker; nothing changed"; exit 1; }
+  # Mailpit is tainted from now on (the path unit does it too; this does not
+  # depend on it): Forge is refused its UI until keisi-mailpit-purge.
+  if [ -n "$mailpit_purge" ]; then
+    touch -- "$marker_dir/mailpit-tainted" || say "WARNING could not write $marker_dir/mailpit-tainted"
+  fi
   say "marker $marker: $(tr '\n' ' ' <"$marker")"
 
   # ---- 5. mask and stop the app
@@ -635,9 +662,7 @@ reset_app() {
   if [ -e "$marker" ]; then
     rm -f -- "$marker" || { say "WARNING could not remove $marker; app@$app left stopped"; exit 1; }
     say "removed $marker"
-    if [ -n "$mailpit_purge" ]; then
-      say "Mailpit may hold mail the copy sent, and stays closed to Forge until it is emptied: once no production copy is loaded, run systemctl start keisi-mailpit-purge"
-    fi
+    mailpit_reminder
   fi
 
   if [ -z "$seed" ]; then

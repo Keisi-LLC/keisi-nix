@@ -81,6 +81,11 @@ let
             print("staging-scrub: ok", file=sys.stderr)
         elif ack == "trailing-space":
             print("staging-scrub: ok ")
+        elif ack == "nul":
+            print("staging-scrub: ok\0")
+        elif ack == "huge":
+            sys.stdout.write("x" * (2 * 1024 * 1024) + "\n")
+            print("staging-scrub: ok")
         # "none": no acknowledgement at all
 
     def seed(path):
@@ -321,10 +326,12 @@ pkgs.testers.runNixOSTest {
         status, out = box.execute("keisi-stage-reset demo 2>&1")
         assert status == 2 and "not flagged APP_STAGING=1" in out, (status, out)
         box.succeed("mv /root/demo.env /etc/apps/demo.env")
-        # the last APP_STAGING= in the env file decides, as for systemd
-        env_file(ENV_FILE + "APP_STAGING=0\n")
-        status, out = load("/root/p1.db")
-        assert status == 2 and "not flagged APP_STAGING=1" in out, (status, out)
+        # any APP_STAGING line in the env file that systemd could read as
+        # something other than 1 (it wins over the unit), or a continued line
+        for extra in ["APP_STAGING=0\n", " APP_STAGING = 0\n", "APP_STAGING=\n", "X=a \\\n"]:
+            env_file(ENV_FILE + extra)
+            status, out = load("/root/p1.db")
+            assert status == 2 and "not flagged APP_STAGING=1" in out, (extra, status, out)
         env_file(ENV_FILE)
         # without the marker directory Caddy cannot be refusing Forge
         box.succeed("mv /var/lib/keisi-staging /root/keisi-staging")
@@ -446,10 +453,12 @@ pkgs.testers.runNixOSTest {
         ctl("scrub-fail")
 
     with subtest("a scrub that does not acknowledge: the app never starts on the copy"):
-        for ack in ["none", "not-last", "stderr", "trailing-space"]:
+        for ack in ["none", "not-last", "stderr", "trailing-space", "nul", "huge"]:
             ctl("scrub-ack", ack)
             status, out = load("/root/p2.db")
-            assert status == 1 and "did not acknowledge a scrub" in out, (ack, status, out)
+            # "huge": its stdout is cut at 1 MiB, so the scrub dies of
+            # SIGPIPE or the ack is not last; either way, not loaded
+            assert status == 1 and ("did not acknowledge a scrub" in out or (ack == "huge" and "exited with status" in out)), (ack, status, out)
             assert "running on its previous database" in out, (ack, out)
             assert state()["db"] == "prodcopy-1", state()
             never_booted_on("prodcopy-2")
