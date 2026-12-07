@@ -521,7 +521,8 @@ pkgs.testers.runNixOSTest {
         box.succeed(f"sudo -u apps mkdir -p {DATA}/backups {DATA}/uploads")
         box.succeed(f"sudo -u apps cp {DATA}/demo.db {DATA}/backups/demo-20261205.db")
         box.succeed(f"sudo -u apps sh -c 'echo prodcopy-1 >{DATA}/uploads/photo'")
-        box.succeed("keisi-stage-reset demo")
+        # from a directory apps cannot enter, as over ssh from deploy's home
+        box.succeed("install -d -m 0700 /root/private && cd /root/private && keisi-stage-reset demo")
         assert state() == {"db": "seed", "people": 1, "tokens": 0, "outbox": 0}, state()
         box.succeed(f"test ! -e {MARKER}")
         nowhere_in_data("prodcopy")

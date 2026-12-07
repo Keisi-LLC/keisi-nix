@@ -106,6 +106,11 @@ mailpit_purge=@mailpitPurge@
 
 trap '' PIPE HUP INT
 umask 077
+# Run from /, not the caller's directory: commands run as `apps` (as_apps)
+# inherit it, and over ssh it is the deploy user's home, which apps cannot
+# enter. find then exits non-zero after doing its work ("Failed to restore
+# initial working directory"), and a reset stopped with the app down.
+cd / || exit 1
 LC_ALL=C
 export LC_ALL
 
