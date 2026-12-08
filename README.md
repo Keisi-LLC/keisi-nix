@@ -28,7 +28,7 @@ can pin it. Lives here only as the authoring home.
 | `checks.<sys>.staging-access` | NixOS VM test of a tailnet-only staging box: firewall, `restrictedClients` and the prodcopy flags, Mailpit's password and relay |
 | `checks.<sys>.keisi-stage` | NixOS VM test of `keisi.stagingCopy` (needs KVM) |
 | `checks.<sys>.keisi-stage-guard` | `keisi.stagingCopy` refuses to evaluate on a production box (evaluation only) |
-| `checks.<sys>.rustfs` | NixOS VM test of `services.keisi.rustfs` and `services.keisi.listeners`: RustFS on loopback with keys made on the box, each app's bucket and env file, S3 and STS through Caddy, the second listener refused to restricted clients, and apps using neither left on the plain template (needs KVM) |
+| `checks.<sys>.rustfs` | NixOS VM test of `services.keisi.rustfs` and `services.keisi.listeners`: RustFS on loopback with keys made on the box, each app's bucket, bucket-scoped user and env file, a real `app@` start reading it, S3 and STS through Caddy (the user's and the session policy enforced, no anonymous access, no admin API), a dropped app disabled, RustFS down and a reboot, the second listener refused to restricted clients (IPv4, IPv6, uppercase Host), and apps using neither left on the plain template (needs KVM) |
 | `checks.<sys>.postgres` | NixOS VM test of `services.keisi.postgres` beside a SQLite app, `keisi-deploy`'s pre-swap `pg_dump`, and the backups against a MinIO node: first-boot stanza, full backup and dump, encrypted WAL archiving, and the check passing when healthy and failing on a down bucket or a stale backup (needs KVM) |
 | `templates.app` | `nix flake init -t …#app` — a Go app repo's deploy layer (no per-repo Nix) |
 | `templates.infra` | `…#infra` — the box fleet (shared keisi.co + a prod host example) |
@@ -291,13 +291,26 @@ gives each account a key of its own that way.
 
 - **Keys.** The root key pair is made on the box at first start
   (`/var/lib/keisi-rustfs/root-*-key`, 0600 in a 0700 directory) and is never
-  in a repository or sops. Data is in `/var/lib/keisi-rustfs/data`.
+  in a repository or sops. Only `keisi-rustfs-apps` uses it; no app gets it.
+  Data is in `/var/lib/keisi-rustfs/data`.
 - **Apps.** For each app in `apps`, `keisi-rustfs-apps` (at boot and on
-  switch) makes its bucket and writes `/run/keisi-rustfs/<app>.env` (root,
-  0400): the endpoint, region, bucket and the key pair. `app@<app>` loads it
-  after `/etc/apps/<app>.env`, so those values win over the same names there.
-  Every app gets the root pair: they all run as `apps` and can read each
-  other's data anyway. Bucket-scoped keys per app belong with per-app users.
+  switch) makes its bucket and a RustFS user, `keisi-app-<app>`, whose policy
+  allows that bucket and nothing else: no other bucket, no new bucket, no
+  admin API. The user's secret is made once
+  (`/var/lib/keisi-rustfs-apps/<app>.secret`, root, 0600). It then writes
+  `/run/keisi-rustfs/<app>.env` (root, 0400): the endpoint, region, bucket and
+  that user's key pair. `app@<app>` loads it after `/etc/apps/<app>.env`, so
+  those values win over the same names there.
+- **STS.** The app's user is its `AssumeRole` parent, so temporary keys are
+  that user's policy narrowed by the session policy: at most the app's
+  bucket, even if the app sends no session policy. That caps what keys and
+  links that leave the box can open. Between apps on the box it is not
+  separation: they all run as `apps`. That waits for per-app users.
+- **Dropping an app** from `apps` removes its env file and disables its user
+  at the next switch or boot; its bucket and data stay.
+- **RustFS down.** `keisi-rustfs-apps` waits a minute for RustFS, then fails
+  with a message. `app@<app>` wants it but does not require it, so app
+  starts finish: with the env file from before, or failing without one.
 - **Who reaches it.** `restrictedClients` reach `s3.<wildcardDomain>` unless
   `restrictedClientsMayReach = false`: what they can open there is decided
   by keys and presigned links, which only the apps hand out.

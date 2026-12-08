@@ -24,25 +24,44 @@
 #     };
 #   };
 #
-# Credentials: RustFS's root key pair is made on the box at its first start
-# (/var/lib/keisi-rustfs/root-*-key, 0600, its own user) and is never in a
-# repository or a sops file. For each app in `apps`, keisi-rustfs-apps makes
-# its bucket and writes /run/keisi-rustfs/<app>.env (0400 root) with the
-# endpoint, region, bucket and that key pair; app@<app> loads it after its
-# own /etc/apps/<app>.env, so these five values win over the same names
-# there. Every app gets the root pair: on a box where every app runs as the
-# shared `apps` user, each can already read the others' data, so per-app
-# keys would add a step and no separation. Give each app a user and a
-# bucket-scoped key of its own when apps get users of their own (before any
-# production use; this module is for dev servers).
+# Credentials. RustFS's root key pair is made on the box at its first start
+# (/var/lib/keisi-rustfs/root-*-key, 0600, its own user), is never in a
+# repository or a sops file, and is used by keisi-rustfs-apps alone: no app
+# gets it. For each app in `apps`, keisi-rustfs-apps makes
+#
+#   - its bucket;
+#   - a RustFS user, keisi-app-<app>, whose policy (keisi-app-<app>) allows
+#     s3:* on that bucket and nothing else: no other bucket, no new bucket,
+#     no admin API. Its secret is made once and kept in
+#     /var/lib/keisi-rustfs-apps/<app>.secret (root, 0600);
+#   - /run/keisi-rustfs/<app>.env (root, 0400): endpoint, region, bucket and
+#     that user's key pair. app@<app> loads it after its own
+#     /etc/apps/<app>.env, so these values win over the same names there.
+#
+# The user is also the app's STS parent: temporary credentials from
+# AssumeRole are that user's policy narrowed by the session policy, so they
+# reach the app's bucket at most, even when the app sends no session policy.
+# That is the ceiling on credentials that leave the box (presigned links,
+# per-account keys handed to phones; Forge may reach s3.<domain>).
+#
+# On the box itself this is not separation: every app runs as the shared
+# `apps` user and can read every other app's env file through systemd's
+# environment of its process. Real separation between apps waits for apps
+# to get users of their own (before any production use; this module is for
+# dev servers).
+#
+# An app dropped from `apps` loses its env file and its user is disabled at
+# the next run (switch or boot); its bucket and data stay.
 
 let
-  inherit (lib) mkOption mkEnableOption mkIf types concatStringsSep mapAttrsToList optionalString;
+  inherit (lib) mkOption mkEnableOption mkIf types concatStringsSep mapAttrsToList optionalString escapeShellArg;
   keisi = config.services.keisi;
   cfg = keisi.rustfs;
 
   stateDir = "/var/lib/keisi-rustfs";
+  secretsDir = "/var/lib/keisi-rustfs-apps";
   envDir = "/run/keisi-rustfs";
+  userOf = app: "keisi-app-${app}";
   endpoint = "https://${cfg.subdomain}.${keisi.wildcardDomain}";
   local = "http://127.0.0.1:${toString cfg.port}";
 
@@ -69,17 +88,32 @@ let
     };
   };
 
+  # `gen <file> <length> <characters>`: a random string of exactly that
+  # length into <file>.new, checked, then moved into place. Plenty of input
+  # (base64 of 256 bytes keeps about 330 letters and digits).
+  genFn = ''
+    gen() {
+      ${pkgs.coreutils}/bin/head -c 256 /dev/urandom | ${pkgs.coreutils}/bin/base64 -w0 \
+        | ${pkgs.coreutils}/bin/tr -dc "$3" | ${pkgs.coreutils}/bin/head -c "$2" > "$1.new"
+      if [ "$(${pkgs.coreutils}/bin/wc -c < "$1.new")" -ne "$2" ]; then
+        echo "$1: could not make a $2-character key" >&2
+        rm -f "$1.new"
+        return 1
+      fi
+      mv -f "$1.new" "$1"
+    }
+  '';
+
   # The root key pair, made once. Runs as the service user, so the files are
   # its own and 0600; RustFS reads them itself.
   makeKeys = pkgs.writeShellScript "keisi-rustfs-keys" ''
     set -eu
     umask 077
+    ${genFn}
     mkdir -p ${stateDir}/data
     if ! [ -s ${stateDir}/root-access-key ] || ! [ -s ${stateDir}/root-secret-key ]; then
-      ${pkgs.coreutils}/bin/head -c 64 /dev/urandom | ${pkgs.coreutils}/bin/base32 -w0 | ${pkgs.coreutils}/bin/tr -dc 'A-Z0-9' | ${pkgs.coreutils}/bin/head -c 20 > ${stateDir}/root-access-key.new
-      ${pkgs.coreutils}/bin/head -c 64 /dev/urandom | ${pkgs.coreutils}/bin/base64 -w0 | ${pkgs.coreutils}/bin/tr -dc 'A-Za-z0-9' | ${pkgs.coreutils}/bin/head -c 40 > ${stateDir}/root-secret-key.new
-      mv ${stateDir}/root-secret-key.new ${stateDir}/root-secret-key
-      mv ${stateDir}/root-access-key.new ${stateDir}/root-access-key
+      gen ${stateDir}/root-secret-key 40 'A-Za-z0-9'
+      gen ${stateDir}/root-access-key 20 'A-Z0-9'
     fi
   '';
 
@@ -89,38 +123,82 @@ let
       (optionalString (n.endpoint != null) "${n.endpoint}=${endpoint}")
       (optionalString (n.region != null) "${n.region}=${cfg.region}")
       (optionalString (n.bucket != null) "${n.bucket}=${a.bucket}")
-      "${n.accessKey}=$access"
-      "${n.secretKey}=$secret"
+      "${n.accessKey}=${userOf app}"
+      "${n.secretKey}=$app_secret"
     ]);
 
-  # Each app's bucket (PUT is idempotent for its owner: 200 or 409) and env
-  # file. Root reads the root pair; the env files are root's, 0400, read by
-  # systemd before it starts the app as `apps`.
+  # The app's policy: its bucket and what is in it, nothing else.
+  policyFile = app: a: pkgs.writeText "keisi-app-${app}-policy.json" (builtins.toJSON {
+    Version = "2012-10-17";
+    Statement = [{
+      Effect = "Allow";
+      Action = [ "s3:*" ];
+      Resource = [ "arn:aws:s3:::${a.bucket}" "arn:aws:s3:::${a.bucket}/*" ];
+    }];
+  });
+
+  # Each app's bucket, user, policy and env file. Every step is idempotent,
+  # so it runs again on each switch and at every boot (/run is empty then).
+  # Runs as root: it reads the root pair, which no app has. The root pair
+  # reaches mc through MC_HOST_local, in this process's environment (root's
+  # alone), and app secrets through stdin: neither is on a command line.
+  wanted = builtins.attrNames cfg.apps;
   provision = pkgs.writeShellScript "keisi-rustfs-apps" ''
     set -eu
     umask 077
-    access="$(cat ${stateDir}/root-access-key)"
-    secret="$(cat ${stateDir}/root-secret-key)"
-    bucket() {
-      for _ in $(seq 1 60); do
-        code="$(${pkgs.curl}/bin/curl -s -o /dev/null -w '%{http_code}' -X PUT \
-          --aws-sigv4 "aws:amz:${cfg.region}:s3" --user "$access:$secret" \
-          "${local}/$1" || true)"
-        case "$code" in 200|409) return 0 ;; esac
-        sleep 1
-      done
-      echo "keisi-rustfs-apps: the bucket $1 could not be created (last answer: $code)" >&2
-      return 1
-    }
+    PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.curl pkgs.jq pkgs.minio-client ]}
+    ${genFn}
+
+    MC_CONFIG_DIR="$(mktemp -d)"
+    HOME="$MC_CONFIG_DIR" # mc wants one even with MC_CONFIG_DIR
+    export MC_CONFIG_DIR HOME
+    MC_HOST_local="http://$(cat ${stateDir}/root-access-key):$(cat ${stateDir}/root-secret-key)@127.0.0.1:${toString cfg.port}"
+    export MC_HOST_local
+
+    # RustFS may still be starting (or restarting). Give it a minute, then
+    # fail with a message: app@<app> wants this unit but does not require
+    # it, so a RustFS that never comes up fails this unit, not every app
+    # start that waits on it.
+    ready= last=
+    for _ in $(seq 1 60); do
+      if last="$(mc admin user list local 2>&1 >/dev/null)"; then ready=1; break; fi
+      sleep 1
+    done
+    if [ -z "$ready" ]; then
+      echo "keisi-rustfs-apps: RustFS on ${local} did not answer for 60 seconds; buckets, users and env files not made (last: $last)" >&2
+      exit 1
+    fi
+
     mkdir -p ${envDir}
     ${concatStringsSep "\n" (mapAttrsToList (app: a: ''
-      bucket ${lib.escapeShellArg a.bucket}
+      # ${app}
+      [ -s ${secretsDir}/${app}.secret ] || gen ${secretsDir}/${app}.secret 40 'A-Za-z0-9'
+      app_secret="$(cat ${secretsDir}/${app}.secret)"
+      mc -q mb --ignore-existing local/${escapeShellArg a.bucket} >/dev/null
+      mc -q admin policy create local ${userOf app} ${policyFile app a} >/dev/null
+      printf '%s' "$app_secret" | mc -q admin user add local ${userOf app} >/dev/null
+      mc -q admin user enable local ${userOf app} >/dev/null
+      mc -q admin policy attach local ${userOf app} --user ${userOf app} >/dev/null 2>&1 || true
+      mc -q admin user info local ${userOf app} --json | jq -e '.policyName == "${userOf app}"' >/dev/null
       cat > ${envDir}/${app}.env.new <<EOF
       ${envLines app a}
       EOF
       chmod 0400 ${envDir}/${app}.env.new
       mv -f ${envDir}/${app}.env.new ${envDir}/${app}.env
     '') cfg.apps)}
+
+    # Apps no longer in the list: env file removed, user disabled.
+    wanted=" ${concatStringsSep " " wanted} "
+    for f in ${envDir}/*.env; do
+      [ -e "$f" ] || continue
+      app="$(basename "$f" .env)"
+      case "$wanted" in *" $app "*) ;; *) rm -f "$f" ;; esac
+    done
+    mc admin user list local --json | jq -r 'select(.userStatus == "enabled") | .accessKey | select(startswith("keisi-app-"))' |
+      while read -r user; do
+        case "$wanted" in *" ''${user#keisi-app-} "*) ;; *) mc -q admin user disable local "$user" >/dev/null ;; esac
+      done
+    rm -rf "$MC_CONFIG_DIR"
   '';
 
   envNamesType = types.submodule {
@@ -151,9 +229,9 @@ in
     };
 
     subdomain = mkOption {
-      type = types.str;
+      type = types.strMatching "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?";
       default = "s3";
-      description = "RustFS is served at https://<subdomain>.<wildcardDomain>, through the wildcard vhost.";
+      description = "RustFS is served at https://<subdomain>.<wildcardDomain>, through the wildcard vhost. One DNS label, lowercase.";
     };
 
     region = mkOption {
@@ -193,7 +271,8 @@ in
       example = lib.literalExpression ''{ bresson = { }; }'';
       description = ''
         Apps (in services.keisi.apps) that use this storage. Each gets its
-        bucket and /run/keisi-rustfs/<app>.env, which app@<app> loads.
+        bucket, a RustFS user limited to it, and /run/keisi-rustfs/<app>.env
+        with that user's key pair, which app@<app> loads.
       '';
     };
   };
@@ -207,6 +286,11 @@ in
       {
         assertion = lib.all (app: builtins.elem app keisi.apps) (builtins.attrNames cfg.apps);
         message = "services.keisi.rustfs.apps must be apps in services.keisi.apps.";
+      }
+      {
+        # RustFS users are keisi-app-<app>; mc and the shell see the name bare.
+        assertion = lib.all (app: builtins.match "[a-z0-9][a-z0-9-]*" app != null) wanted;
+        message = "services.keisi.rustfs.apps: app names are lowercase letters, digits and '-'.";
       }
       {
         assertion = !(builtins.elem cfg.subdomain keisi.apps) && !(keisi.listeners ? ${cfg.subdomain})
@@ -271,19 +355,28 @@ in
       };
     };
 
-    # Buckets and env files. Again at every boot: /run is empty then.
-    systemd.services.keisi-rustfs-apps = mkIf (cfg.apps != { }) {
-      description = "RustFS buckets and env files for ${concatStringsSep ", " (builtins.attrNames cfg.apps)}";
+    # Buckets, users and env files. Again at every boot: /run is empty then.
+    # Even with no apps, so that dropping the last one removes its env file
+    # and disables its user.
+    systemd.services.keisi-rustfs-apps = {
+      description = "RustFS buckets, users and env files${optionalString (cfg.apps != { }) " for ${concatStringsSep ", " wanted}"}";
       wantedBy = [ "multi-user.target" ];
+      # Wants, not Requires: with Requires, each automatic restart of a
+      # crash-looping RustFS would stop and requeue this unit mid-wait, so it
+      # (and every app@ start waiting on it) would never finish. With Wants
+      # it gives up after its minute and fails with its message.
       after = [ "keisi-rustfs.service" ];
-      requires = [ "keisi-rustfs.service" ];
-      path = [ pkgs.coreutils ];
+      wants = [ "keisi-rustfs.service" ];
       # A new app in the list, or a changed name, runs it again on switch.
       restartTriggers = [ provision ];
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
         ExecStart = provision;
+        StateDirectory = "keisi-rustfs-apps"; # the apps' secrets
+        StateDirectoryMode = "0700";
+        PrivateTmp = true;
+        TimeoutStartSec = "5min"; # a backstop: the wait above is a minute
       };
     };
 

@@ -48,6 +48,15 @@ let
   # with no rebuild and no reload. If the directory is missing or cannot be
   # read, the file matcher does not match and the app is NOT refused, which
   # is why tmpfiles below keeps it present, root-owned, 0755.
+  #
+  # The production-copy gate is per app (the host's first label). It does
+  # not cover hostRoutes: a name such as s3.<domain> (services.keisi.rustfs)
+  # stays reachable while an app's production copy is loaded. What Forge
+  # can open there is still decided by S3 credentials, which only the apps
+  # hand out, and the gated app hands out none while it is refused. Files a
+  # production copy puts in RustFS are therefore reachable only through
+  # links or keys issued before the flag was set (presigned links last
+  # minutes; STS keys at most their DurationSeconds).
   restrictedMatchers = ''
     # Anything but the apps (and the Mailpit UI) they are allowed.
     @restricted_other {
