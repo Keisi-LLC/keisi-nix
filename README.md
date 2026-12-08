@@ -21,13 +21,14 @@ can pin it. Lives here only as the authoring home.
 | Output | What it is |
 |---|---|
 | `nixosModules.base` | box baseline: ssh hardening, firewall, `deploy` sudoer, gc, sops age identity; `keisi.tailnetOnly` (`modules/tailnet.nix`) and `keisi.healthcheck` (`modules/healthcheck.nix`) |
-| `nixosModules.apps` | `services.keisi` — the templated `app@` unit + Caddy routing + `keisi-deploy`, opt-in PostgreSQL with backups (`services.keisi.postgres`, `modules/postgres.nix`, `modules/postgres-backup.nix`), keisi-ship's `ship` user (`modules/ship.nix`), `restrictedClients`, Mailpit (`modules/mailpit.nix`), and `keisi.stagingCopy` for a staging box (`modules/staging-copy.nix`) |
+| `nixosModules.apps` | `services.keisi` — the templated `app@` unit + Caddy routing + `keisi-deploy`, opt-in PostgreSQL with backups (`services.keisi.postgres`, `modules/postgres.nix`, `modules/postgres-backup.nix`), keisi-ship's `ship` user (`modules/ship.nix`), `restrictedClients`, Mailpit (`modules/mailpit.nix`), `keisi.stagingCopy` for a staging box (`modules/staging-copy.nix`), an app's second listener (`services.keisi.listeners`), and RustFS object storage for a dev server (`services.keisi.rustfs`, `modules/rustfs.nix`) |
 | `lib.mkHost { system; hostName; modules; }` | a `nixosSystem` = base + apps + sops |
 | `packages.<sys>.keisi-deploy` | the on-box deploy tool |
 | `checks.<sys>.keisi-ship` | NixOS VM test of the `ship` user (`nix flake check`; needs KVM) |
 | `checks.<sys>.staging-access` | NixOS VM test of a tailnet-only staging box: firewall, `restrictedClients` and the prodcopy flags, Mailpit's password and relay |
 | `checks.<sys>.keisi-stage` | NixOS VM test of `keisi.stagingCopy` (needs KVM) |
 | `checks.<sys>.keisi-stage-guard` | `keisi.stagingCopy` refuses to evaluate on a production box (evaluation only) |
+| `checks.<sys>.rustfs` | NixOS VM test of `services.keisi.rustfs` and `services.keisi.listeners`: RustFS on loopback with keys made on the box, each app's bucket, bucket-scoped user and env file, a real `app@` start reading it, S3 and STS through Caddy (the user's and the session policy enforced, no anonymous access, no admin API), a dropped app disabled, RustFS down and a reboot, the second listener refused to restricted clients (IPv4, IPv6, uppercase Host), and apps using neither left on the plain template (needs KVM) |
 | `checks.<sys>.postgres` | NixOS VM test of `services.keisi.postgres` beside a SQLite app, `keisi-deploy`'s pre-swap `pg_dump`, and the backups against a MinIO node: first-boot stanza, full backup and dump, encrypted WAL archiving, and the check passing when healthy and failing on a down bucket or a stale backup (needs KVM) |
 | `templates.app` | `nix flake init -t …#app` — a Go app repo's deploy layer (no per-repo Nix) |
 | `templates.infra` | `…#infra` — the box fleet (shared keisi.co + a prod host example) |
@@ -252,6 +253,68 @@ keisi.healthcheck = { enable = true; urlFile = config.sops.secrets.healthcheck-u
 - The wildcard vhost now finds the app label from the domain's length, so
   `*.staging.keisi.dev` routes `sharedgrove.staging.keisi.dev` to
   `sharedgrove` (it used `labels.2`, right only for two-label domains).
+
+### A second listener (`services.keisi.listeners`)
+
+```nix
+services.keisi.listeners.bresson-admin = { app = "bresson"; envVar = "APP_ADMIN_ADDR"; };
+```
+
+`bresson-admin.<wildcardDomain>` goes to `/run/apps/bresson/bresson-admin.sock`,
+and `app@bresson` (only that instance, through a drop-in) gets
+`APP_ADMIN_ADDR=/run/apps/bresson/bresson-admin.sock`, so the app opens it
+beside its `app.sock`. `restrictedClients` are refused these names: a second
+listener is usually an admin. Shared box (`wildcardDomain`) only. With no
+listeners and no RustFS, the wildcard vhost and every `app@` unit are exactly
+what they were.
+
+### Object storage on the box (`services.keisi.rustfs`)
+
+```nix
+services.keisi.rustfs = {
+  enable = true;
+  apps.bresson = { };                     # bucket "bresson"; S3_ENDPOINT, S3_REGION, S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY
+  apps.citadel.envNames = {               # the same five things under an app's own names (null: left out)
+    endpoint = "R2_ENDPOINT"; region = null; bucket = "R2_BUCKET";
+    accessKey = "R2_ACCESS_KEY_ID"; secretKey = "R2_SECRET_ACCESS_KEY";
+  };
+};
+```
+
+For a dev server (keisi-home), where cloud buckets are not used (keisi-handbook
+`docs/plans/agent-safe-environments-execution.md`, "Later decisions",
+2026-12-08). RustFS (upstream's static build) runs as its own user on
+`127.0.0.1:9000` and is served at `https://s3.<wildcardDomain>` through the
+wildcard vhost, so presigned links and STS credentials work from browsers and
+phones on the tailnet. STS (`AssumeRole`) is on, as RustFS ships it: Bresson
+gives each account a key of its own that way.
+
+- **Keys.** The root key pair is made on the box at first start
+  (`/var/lib/keisi-rustfs/root-*-key`, 0600 in a 0700 directory) and is never
+  in a repository or sops. Only `keisi-rustfs-apps` uses it; no app gets it.
+  Data is in `/var/lib/keisi-rustfs/data`.
+- **Apps.** For each app in `apps`, `keisi-rustfs-apps` (at boot and on
+  switch) makes its bucket and a RustFS user, `keisi-app-<app>`, whose policy
+  allows that bucket and nothing else: no other bucket, no new bucket, no
+  admin API. The user's secret is made once
+  (`/var/lib/keisi-rustfs-apps/<app>.secret`, root, 0600). It then writes
+  `/run/keisi-rustfs/<app>.env` (root, 0400): the endpoint, region, bucket and
+  that user's key pair. `app@<app>` loads it after `/etc/apps/<app>.env`, so
+  those values win over the same names there.
+- **STS.** The app's user is its `AssumeRole` parent, so temporary keys are
+  that user's policy narrowed by the session policy: at most the app's
+  bucket, even if the app sends no session policy. That caps what keys and
+  links that leave the box can open. Between apps on the box it is not
+  separation: they all run as `apps`. That waits for per-app users.
+- **Dropping an app** from `apps` removes its env file and disables its user
+  at the next switch or boot; its bucket and data stay.
+- **RustFS down.** `keisi-rustfs-apps` waits a minute for RustFS, then fails
+  with a message. `app@<app>` wants it but does not require it, so app
+  starts finish: with the env file from before, or failing without one.
+- **Who reaches it.** `restrictedClients` reach `s3.<wildcardDomain>` unless
+  `restrictedClientsMayReach = false`: what they can open there is decided
+  by keys and presigned links, which only the apps hand out.
+- RustFS's web console is off. No backups: a dev server's files are dev data.
 
 ## PostgreSQL (opt-in, per app)
 

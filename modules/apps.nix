@@ -12,7 +12,7 @@
 #   …whose app uses PostgreSQL: add postgres.databases = [ "kirkpatrick" ];  (postgres.nix)
 
 let
-  inherit (lib) mkOption mkEnableOption types mkIf mkMerge mapAttrs' nameValuePair optionalAttrs optionalString concatStringsSep;
+  inherit (lib) mkOption mkEnableOption types mkIf mkMerge mapAttrs' mapAttrsToList nameValuePair optionalAttrs optionalString concatStringsSep;
   cfg = config.services.keisi;
   rc = cfg.restrictedClients;
   mp = cfg.mailpit;
@@ -27,7 +27,16 @@ let
   restricted = rc.addresses != [ ];
   caddyAdminSocket = "/run/caddy/admin.sock";
   addrs = concatStringsSep " " rc.addresses;
-  allowedHosts = map host rc.apps ++ lib.optional mp.enable mailHost;
+  # Names in the wildcard vhost that go somewhere other than an app's
+  # app.sock: an app's second listener (`listeners`) or the box's object
+  # storage (modules/rustfs.nix). Empty on a box that uses neither, and then
+  # the vhost is exactly what it was before they existed.
+  routes = cfg.hostRoutes;
+  allowedHosts = map host rc.apps ++ lib.optional mp.enable mailHost
+    ++ map host (builtins.attrNames (lib.filterAttrs (_: r: r.restrictedClientsMayReach) routes));
+  routeName = name: "route_${lib.replaceStrings [ "-" "." ] [ "_" "_" ] name}";
+  hostRouteMatchers = concatStringsSep "" (mapAttrsToList (name: _: "@${routeName name} host ${host name}\n") routes);
+  hostRouteRoutes = concatStringsSep "" (mapAttrsToList (name: r: "  reverse_proxy @${routeName name} ${r.upstream}${proxyHeaders}\n") routes);
   # Set when a production copy is loaded; cleared only by
   # keisi-mailpit-purge (below), which empties Mailpit first.
   mailTaint = "${rc.prodCopyDir}/mailpit-tainted";
@@ -39,6 +48,15 @@ let
   # with no rebuild and no reload. If the directory is missing or cannot be
   # read, the file matcher does not match and the app is NOT refused, which
   # is why tmpfiles below keeps it present, root-owned, 0755.
+  #
+  # The production-copy gate is per app (the host's first label). It does
+  # not cover hostRoutes: a name such as s3.<domain> (services.keisi.rustfs)
+  # stays reachable while an app's production copy is loaded. What Forge
+  # can open there is still decided by S3 credentials, which only the apps
+  # hand out, and the gated app hands out none while it is refused. Files a
+  # production copy puts in RustFS are therefore reachable only through
+  # links or keys issued before the flag was set (presigned links last
+  # minutes; STS keys at most their DurationSeconds).
   restrictedMatchers = ''
     # Anything but the apps (and the Mailpit UI) they are allowed.
     @restricted_other {
@@ -138,7 +156,7 @@ in
   # production copies for a staging box (off until keisi.stagingCopy.enable),
   # and PostgreSQL with its backups for apps listed in
   # services.keisi.postgres.databases (inert until then).
-  imports = [ ./ship.nix ./mailpit.nix ./staging-copy.nix ./postgres.nix ./postgres-backup.nix ];
+  imports = [ ./ship.nix ./mailpit.nix ./staging-copy.nix ./postgres.nix ./postgres-backup.nix ./rustfs.nix ];
 
   options.services.keisi = {
     enable = mkEnableOption "the keisi managed app runner";
@@ -323,6 +341,58 @@ in
         when Cloudflare changes them.
       '';
     };
+
+    listeners = mkOption {
+      type = types.attrsOf (types.submodule {
+        options = {
+          app = mkOption {
+            type = types.str;
+            example = "bresson";
+            description = "The app (in services.keisi.apps) that serves this listener.";
+          };
+          envVar = mkOption {
+            type = types.str;
+            example = "APP_ADMIN_ADDR";
+            description = "The variable through which app@<app> is told the socket's path.";
+          };
+        };
+      });
+      default = { };
+      example = { bresson-admin = { app = "bresson"; envVar = "APP_ADMIN_ADDR"; }; };
+      description = ''
+        A second listener for an app, on a name of its own (shared box only):
+        `<name>.<wildcardDomain>` goes to the unix socket
+        `/run/apps/<app>/<name>.sock`, and app@<app> gets that path in
+        `envVar`, so the app listens there besides its own app.sock. Bresson
+        uses it for its admin (APP_ADMIN_ADDR).
+
+        restrictedClients are refused these names: a second listener is
+        usually an app's admin. Apps without one are not changed in any way.
+      '';
+    };
+
+    hostRoutes = mkOption {
+      type = types.attrsOf (types.submodule {
+        options = {
+          upstream = mkOption {
+            type = types.str;
+            description = "Caddy reverse_proxy upstream, e.g. 127.0.0.1:9000 or unix//run/x.sock.";
+          };
+          restrictedClientsMayReach = mkOption {
+            type = types.bool;
+            default = false;
+            description = "Whether restrictedClients may reach this name.";
+          };
+        };
+      });
+      default = { };
+      internal = true;
+      description = ''
+        `<name>.<wildcardDomain>` routed to something other than an app's
+        app.sock, ahead of the app route. Set by `listeners` and by
+        services.keisi.rustfs; not meant to be set directly.
+      '';
+    };
   };
 
   config = mkIf cfg.enable (mkMerge [
@@ -452,18 +522,53 @@ in
             ${if cfg.wildcardTls != null then cfg.wildcardTls else "dns ${cfg.dnsProvider} {env.CADDY_DNS_TOKEN}"}
           }
           ${optionalString cfg.noindex ''header X-Robots-Tag "noindex, nofollow"''}
-        '' + (if !(restricted || mp.enable) then ''
+        '' + (if !(restricted || mp.enable || routes != { }) then ''
           reverse_proxy unix//run/apps/${appLabel}/app.sock${proxyHeaders}
         '' else ''
           ${optionalString restricted restrictedMatchers}
           ${optionalString mp.enable mailpitMatchers}
+        '' + hostRouteMatchers + ''
           route {
             ${optionalString restricted restrictedRoutes}
             ${optionalString mp.enable mailpitRoutes}
+        '' + hostRouteRoutes + ''
             reverse_proxy unix//run/apps/${appLabel}/app.sock${proxyHeaders}
           }
         '');
       };
+    })
+
+    # ── Second listeners: <name>.<wildcardDomain> → /run/apps/<app>/<name>.sock
+    (mkIf (cfg.listeners != { }) {
+      assertions = [
+        {
+          assertion = cfg.wildcardDomain != null;
+          message = "services.keisi.listeners are names under services.keisi.wildcardDomain; set it.";
+        }
+        {
+          assertion = lib.all (l: builtins.elem l.app cfg.apps) (builtins.attrValues cfg.listeners);
+          message = "services.keisi.listeners: each listener's app must be in services.keisi.apps.";
+        }
+        {
+          assertion = lib.all (name: !(builtins.elem name cfg.apps) && !(mp.enable && name == mp.uiHost)) (builtins.attrNames cfg.listeners);
+          message = "services.keisi.listeners: a listener's name must not be an app's or Mailpit's (it would hide it).";
+        }
+        {
+          assertion = lib.all (name: builtins.match "[a-z0-9]([a-z0-9-]*[a-z0-9])?" name != null) (builtins.attrNames cfg.listeners);
+          message = "services.keisi.listeners: a listener's name is one DNS label (lowercase letters, digits and '-').";
+        }
+      ];
+      services.keisi.hostRoutes = lib.mapAttrs (name: l: {
+        upstream = "unix//run/apps/${l.app}/${name}.sock";
+      }) cfg.listeners;
+      # A drop-in for that app's instance only (app@<app>.service.d): every
+      # other app@ instance is left exactly as the template makes it.
+      systemd.services = mkMerge (mapAttrsToList (name: l: {
+        "app@${l.app}" = {
+          overrideStrategy = "asDropin";
+          environment.${l.envVar} = "/run/apps/${l.app}/${name}.sock";
+        };
+      }) cfg.listeners);
     })
 
     # ── Caddy's admin API off TCP where Caddy is the gate ──────────────────
