@@ -114,6 +114,16 @@ let
     respond @restricted_mail_write "forbidden: read-only" 403
   '';
   # https://www.cloudflare.com/ips-v4 and /ips-v6, fetched 2026-12-08.
+  # Behind Cloudflare: the app gets one X-Forwarded-For entry (the visitor,
+  # from CF-Connecting-IP via trusted_proxies) and Caddy's own Host/Proto,
+  # never ones passed through from the edge. Empty when the option is off.
+  proxyHeaders = optionalString cfg.behindCloudflare ''
+     {
+      header_up X-Forwarded-For {client_ip}
+      header_up X-Forwarded-Host {host}
+      header_up X-Forwarded-Proto {scheme}
+    }'';
+
   cloudflareRanges = [
     "173.245.48.0/20" "103.21.244.0/22" "103.22.200.0/22" "103.31.4.0/22"
     "141.101.64.0/18" "108.162.192.0/18" "190.93.240.0/20" "188.114.96.0/20"
@@ -291,16 +301,21 @@ in
       '';
     };
 
-    domainsBehindCloudflare = mkOption {
+    behindCloudflare = mkOption {
       type = types.bool;
       default = false;
       description = ''
-        The `domains` sit behind Cloudflare's proxy ("orange cloud"). Caddy
-        then trusts Cloudflare's published ranges (cloudflareRanges below)
-        and takes the visitor's address from `CF-Connecting-IP`, and each
-        `domains` vhost sends the app exactly one `X-Forwarded-For` entry:
-        that address. Without this, every visitor arriving through the same
-        Cloudflare edge looks like one client to the app's rate limits.
+        The box's public names (`domains` and the wildcard vhost) sit behind
+        Cloudflare's proxy ("orange cloud"). This applies to every vhost
+        on the box, because the `servers` setting is global:
+        - Caddy trusts Cloudflare's published ranges (cloudflareRanges above)
+          and takes the visitor's address from `CF-Connecting-IP`, also in
+          the access logs.
+        - Each app vhost sends the app exactly one `X-Forwarded-For` entry,
+          the visitor, and Caddy's own `X-Forwarded-Host`/`-Proto`, never
+          ones passed through from the edge.
+        Without this, every visitor arriving through the same Cloudflare
+        edge looks like one client to the apps' rate limits.
 
         Requests from any other address (someone reaching the origin
         directly) keep their real peer address; their `CF-Connecting-IP`
@@ -438,14 +453,14 @@ in
           }
           ${optionalString cfg.noindex ''header X-Robots-Tag "noindex, nofollow"''}
         '' + (if !(restricted || mp.enable) then ''
-          reverse_proxy unix//run/apps/${appLabel}/app.sock
+          reverse_proxy unix//run/apps/${appLabel}/app.sock${proxyHeaders}
         '' else ''
           ${optionalString restricted restrictedMatchers}
           ${optionalString mp.enable mailpitMatchers}
           route {
             ${optionalString restricted restrictedRoutes}
             ${optionalString mp.enable mailpitRoutes}
-            reverse_proxy unix//run/apps/${appLabel}/app.sock
+            reverse_proxy unix//run/apps/${appLabel}/app.sock${proxyHeaders}
           }
         '');
       };
@@ -561,19 +576,15 @@ in
                   dns ${cfg.dnsProvider} {env.CADDY_DNS_TOKEN}
                 }
               ''}
-              reverse_proxy unix//run/apps/${app}/app.sock${optionalString cfg.domainsBehindCloudflare " {\n  header_up X-Forwarded-For {client_ip}\n}"}
+              reverse_proxy unix//run/apps/${app}/app.sock${proxyHeaders}
             '';
           }
         ) cfg.domains;
       };
     })
 
-    # ── Cloudflare in front of `domains`: the visitor's real address ───────
-    (mkIf cfg.domainsBehindCloudflare {
-      assertions = [{
-        assertion = cfg.domains != { };
-        message = "services.keisi.domainsBehindCloudflare is set but services.keisi.domains is empty.";
-      }];
+    # ── Cloudflare in front of the box: the visitor's real address ───────
+    (mkIf cfg.behindCloudflare {
       services.caddy.globalConfig = ''
         servers {
           trusted_proxies static ${concatStringsSep " " cloudflareRanges}
