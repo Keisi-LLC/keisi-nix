@@ -12,7 +12,8 @@
 #              from Forge, with the session policy and the user's policy
 #              both enforced; no anonymous access, and an app's key cannot
 #              set a bucket policy or delete its bucket (multipart and
-#              listing still work); a dropped app's env file
+#              listing still work); a bucket's CORS rule answers only its
+#              app's origin; a dropped app's env file
 #              removed and user disabled; RustFS down makes the env step
 #              fail after its minute instead of hanging app starts; after a
 #              reboot the env files are made before the apps start
@@ -68,7 +69,7 @@ let
 
   client = { pkgs, ... }: {
     virtualisation.vlans = [ 2 ];
-    environment.systemPackages = [ pkgs.curl pkgs.libxml2 ];
+    environment.systemPackages = [ pkgs.curl pkgs.libxml2 pkgs.openssl ];
   };
 in
 pkgs.testers.runNixOSTest {
@@ -102,7 +103,7 @@ pkgs.testers.runNixOSTest {
         listeners.demo-admin = { app = "demo"; envVar = "APP_ADMIN_ADDR"; };
         rustfs = {
           enable = true;
-          apps.demo = { };
+          apps.demo.corsOrigins = [ "https://demo.${domain}" ];
           apps.other = {
             bucket = "other-files";
             envNames = {
@@ -248,7 +249,7 @@ pkgs.testers.runNixOSTest {
         tmp, token = assume(laptop, demo_key)
         expect(403, s3(laptop, "PUT", "/demo?policy", tmp, token=token, data=public), "demo's STS key setting a bucket policy")
         expect(403, s3(laptop, "GET", "/demo/hello.txt"), "anonymous GET, after the STS try")
-        # What the apps use: list, multipart (start, part, list, abort), delete.
+        # What the apps use: list, multipart, head, delete and batch delete.
         expect(200, s3(laptop, "GET", "/demo?list-type=2&prefix=hello", demo_key), "demo ListObjectsV2")
         body = expect(200, s3(laptop, "POST", "/demo/mp.bin?uploads", demo_key), "demo starting a multipart upload")
         laptop.succeed(f"cat > /tmp/mp.xml <<'EOF'\n{body}\nEOF")
@@ -259,8 +260,56 @@ pkgs.testers.runNixOSTest {
         expect(200, s3(laptop, "GET", f"/demo/mp.bin?uploadId={q}", demo_key), "demo listing its parts")
         expect(200, s3(laptop, "GET", "/demo?uploads", demo_key), "demo listing multipart uploads")
         expect(204, s3(laptop, "DELETE", f"/demo/mp.bin?uploadId={q}", demo_key), "demo aborting the upload")
+        # A multipart upload completed, then read back.
+        body = expect(200, s3(laptop, "POST", "/demo/mp2.bin?uploads", demo_key), "demo starting a second upload")
+        laptop.succeed(f"cat > /tmp/mp.xml <<'EOF'\n{body}\nEOF")
+        upload = laptop.succeed("xmllint --xpath \"string(//*[local-name()='UploadId'])\" /tmp/mp.xml").strip()
+        q = urllib.parse.quote(upload, safe="")
+        laptop.succeed(f"curl -sk -o /dev/null -D /tmp/part.hdr --max-time 20 -X PUT --aws-sigv4 aws:amz:us-east-1:s3 "
+                       f"--user {shlex.quote(demo_key[0] + ':' + demo_key[1])} --data-binary 'one part' "
+                       f"{https('s3', f'/demo/mp2.bin?partNumber=1&uploadId={q}')}")
+        etag = laptop.succeed("grep -i '^etag:' /tmp/part.hdr | cut -d' ' -f2 | tr -d '\\r'").strip()
+        done = f"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+        expect(200, s3(laptop, "POST", f"/demo/mp2.bin?uploadId={q}", demo_key, data=done), "demo completing the upload")
+        assert expect(200, s3(laptop, "GET", "/demo/mp2.bin", demo_key), "demo reading it back") == "one part"
+        # HEAD on an object and on the bucket (-I: no body to wait for).
+        for path in ["/demo/mp2.bin", "/demo"]:
+            out = laptop.succeed(f"curl -sk -I -o /dev/null -w '%{{http_code}}' --max-time 20 --aws-sigv4 aws:amz:us-east-1:s3 "
+                                 f"--user {shlex.quote(demo_key[0] + ':' + demo_key[1])} {https('s3', path)}")
+            assert out.strip() == "200", (path, out)
+        # Batch delete (DeleteObjects is s3:DeleteObject).
+        batch = "<Delete><Object><Key>mp2.bin</Key></Object></Delete>"
+        md5 = laptop.succeed(f"printf %s {shlex.quote(batch)} | openssl dgst -md5 -binary | base64").strip()
+        expect(200, curl(laptop, f"-X POST --aws-sigv4 aws:amz:us-east-1:s3 --user {shlex.quote(demo_key[0] + ':' + demo_key[1])} "
+                                 f"-H {shlex.quote('Content-MD5: ' + md5)} --data-binary {shlex.quote(batch)} {https('s3', '/demo?delete')}"), "demo batch delete")
+        expect(404, s3(laptop, "GET", "/demo/mp2.bin", demo_key), "the batch-deleted object")
         expect(200, s3(laptop, "PUT", "/demo/gone.txt", demo_key, data="x"), "demo PUT before delete")
         expect(204, s3(laptop, "DELETE", "/demo/gone.txt", demo_key), "demo DELETE")
+
+    with subtest("CORS: an app's own pages may upload to its bucket from the browser, nobody else's"):
+        def headers(args):
+            out = laptop.succeed(f"curl -sk -o /dev/null -D - --max-time 20 {args}").lower()
+            return int(out.split()[1]), out
+        def preflight(path, origin):
+            return headers(f"-X OPTIONS -H {shlex.quote('Origin: ' + origin)} -H 'Access-Control-Request-Method: PUT' "
+                           f"-H 'Access-Control-Request-Headers: content-type' {https('s3', path)}")
+        allow = f"access-control-allow-origin: https://demo.{D}"
+        code, out = preflight("/demo/up.bin", f"https://demo.{D}")
+        assert code == 200 and allow in out, (code, out)
+        code, out = preflight("/demo/up.bin", "https://evil.example")
+        assert "access-control-allow-origin" not in out, ("another origin", code, out)
+        code, out = preflight("/other-files/up.bin", f"https://demo.{D}")
+        assert "access-control-allow-origin" not in out, ("a bucket without CORS", code, out)
+        # The app's own key may not change the rule.
+        rule = "<CORSConfiguration><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>PUT</AllowedMethod></CORSRule></CORSConfiguration>"
+        expect(403, s3(laptop, "PUT", "/demo?cors", demo_key, data=rule), "demo's key setting CORS")
+        expect(403, s3(laptop, "DELETE", "/demo?cors", demo_key), "demo's key deleting CORS")
+        code, out = preflight("/demo/up.bin", "https://evil.example")
+        assert "access-control-allow-origin" not in out, ("after the app key's tries", code, out)
+        # The PUT itself names the origin too, or the browser drops the answer.
+        code, out = headers(f"-X PUT --aws-sigv4 aws:amz:us-east-1:s3 --user {shlex.quote(demo_key[0] + ':' + demo_key[1])} "
+                            f"-H {shlex.quote('Origin: https://demo.' + D)} --data-binary x {https('s3', '/demo/up.bin')}")
+        assert code == 200 and allow in out, (code, out)
 
     with subtest("STS: temporary keys are the app user's policy, narrowed by the session policy"):
         tmp, token = assume(laptop, demo_key)

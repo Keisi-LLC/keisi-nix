@@ -150,6 +150,14 @@ let
     ];
   });
 
+  # The bucket's CORS rule, for browser uploads from the app's own pages.
+  corsFile = app: a: pkgs.writeText "keisi-app-${app}-cors.xml" (
+    "<CORSConfiguration><CORSRule>"
+    + concatStringsSep "" (map (o: "<AllowedOrigin>${o}</AllowedOrigin>") a.corsOrigins)
+    + "<AllowedMethod>GET</AllowedMethod><AllowedMethod>HEAD</AllowedMethod><AllowedMethod>PUT</AllowedMethod>"
+    + "<AllowedHeader>*</AllowedHeader><ExposeHeader>ETag</ExposeHeader><MaxAgeSeconds>3600</MaxAgeSeconds>"
+    + "</CORSRule></CORSConfiguration>");
+
   # Each app's bucket, user, policy and env file. Every step is idempotent,
   # so it runs again on each switch and at every boot (/run is empty then).
   # Runs as root: it reads the root pair, which no app has. The root pair
@@ -193,6 +201,9 @@ let
       mc -q admin user enable local ${userOf app} >/dev/null
       mc -q admin policy attach local ${userOf app} --user ${userOf app} >/dev/null 2>&1 || true
       mc -q admin user info local ${userOf app} --json | jq -e '.policyName == "${userOf app}"' >/dev/null
+      ${if a.corsOrigins != [ ]
+        then "mc -q cors set local/${escapeShellArg a.bucket} ${corsFile app a} >/dev/null"
+        else "mc -q cors remove local/${escapeShellArg a.bucket} >/dev/null # exits 0 when none is set"}
       cat > ${envDir}/${app}.env.new <<EOF
       ${envLines app a}
       EOF
@@ -274,6 +285,17 @@ in
             type = types.str;
             default = name;
             description = "The app's bucket, made at boot if missing.";
+          };
+          corsOrigins = mkOption {
+            type = types.listOf (types.strMatching "https?://[A-Za-z0-9.-]+(:[0-9]+)?");
+            default = [ ];
+            example = [ "https://citadel.keisi.dev" ];
+            description = ''
+              Web origins whose pages may PUT to and GET from the bucket
+              directly, as a browser upload with a presigned URL does. Set on
+              the bucket at each switch; an empty list removes the bucket's
+              CORS rule.
+            '';
           };
           envNames = mkOption {
             type = envNamesType;
