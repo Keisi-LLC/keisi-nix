@@ -10,7 +10,9 @@
 #              variable names); a real app@ start reading it; S3 and STS
 #              through Caddy at https://s3.<domain>, from the laptop and
 #              from Forge, with the session policy and the user's policy
-#              both enforced; no anonymous access; a dropped app's env file
+#              both enforced; no anonymous access, and an app's key cannot
+#              set a bucket policy or delete its bucket (multipart and
+#              listing still work); a dropped app's env file
 #              removed and user disabled; RustFS down makes the env step
 #              fail after its minute instead of hanging app starts; after a
 #              reboot the env files are made before the apps start
@@ -136,7 +138,7 @@ pkgs.testers.runNixOSTest {
         return int(code), body
 
     def https(name, path="/", addr=BOX):
-        return f"--connect-to ::{addr}:443 https://{name}.{D}{path}"
+        return f"--connect-to ::{addr}:443 {shlex.quote(f'https://{name}.{D}{path}')}"
 
     def s3(node, method, path, key=None, token=None, data=None, service="s3"):
         auth = f"--aws-sigv4 aws:amz:us-east-1:{service} --user {shlex.quote(key[0] + ':' + key[1])} " if key else ""
@@ -235,6 +237,30 @@ pkgs.testers.runNixOSTest {
         expect(403, s3(forge, "GET", "/demo/"), "anonymous listing from Forge")
         expect(403, s3(laptop, "PUT", "/demo/anon.txt", data="x"), "anonymous PUT")
         expect(403, s3(laptop, "GET", "/demo/hello.txt", (demo_key[0], "wrong" + demo_key[1][5:])), "a wrong secret")
+
+    with subtest("an app's key cannot open its bucket to anyone, or delete it; multipart still works"):
+        public = '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":["*"]},"Action":["s3:GetObject","s3:PutObject","s3:ListBucket"],"Resource":["arn:aws:s3:::demo","arn:aws:s3:::demo/*"]}]}'
+        expect(403, s3(laptop, "PUT", "/demo?policy", demo_key, data=public), "demo's key setting a bucket policy")
+        expect(403, s3(laptop, "DELETE", "/demo?policy", demo_key), "demo's key deleting the bucket policy")
+        expect(403, s3(laptop, "DELETE", "/demo", demo_key), "demo's key deleting its bucket")
+        expect(403, s3(laptop, "GET", "/demo/hello.txt"), "anonymous GET, after")
+        expect(403, s3(laptop, "PUT", "/demo/anon.txt", data="x"), "anonymous PUT, after")
+        tmp, token = assume(laptop, demo_key)
+        expect(403, s3(laptop, "PUT", "/demo?policy", tmp, token=token, data=public), "demo's STS key setting a bucket policy")
+        expect(403, s3(laptop, "GET", "/demo/hello.txt"), "anonymous GET, after the STS try")
+        # What the apps use: head, list, multipart, batch delete.
+        expect(200, s3(laptop, "GET", "/demo?list-type=2&prefix=hello", demo_key), "demo ListObjectsV2")
+        body = expect(200, s3(laptop, "POST", "/demo/mp.bin?uploads", demo_key), "demo starting a multipart upload")
+        laptop.succeed(f"cat > /tmp/mp.xml <<'EOF'\n{body}\nEOF")
+        upload = laptop.succeed("xmllint --xpath \"string(//*[local-name()='UploadId'])\" /tmp/mp.xml").strip()
+        assert upload, body
+        q = urllib.parse.quote(upload, safe="")
+        expect(200, s3(laptop, "PUT", f"/demo/mp.bin?partNumber=1&uploadId={q}", demo_key, data="part one"), "demo uploading a part")
+        expect(200, s3(laptop, "GET", f"/demo/mp.bin?uploadId={q}", demo_key), "demo listing its parts")
+        expect(200, s3(laptop, "GET", "/demo?uploads", demo_key), "demo listing multipart uploads")
+        expect(204, s3(laptop, "DELETE", f"/demo/mp.bin?uploadId={q}", demo_key), "demo aborting the upload")
+        expect(200, s3(laptop, "PUT", "/demo/gone.txt", demo_key, data="x"), "demo PUT before delete")
+        expect(204, s3(laptop, "DELETE", "/demo/gone.txt", demo_key), "demo DELETE")
 
     with subtest("STS: temporary keys are the app user's policy, narrowed by the session policy"):
         tmp, token = assume(laptop, demo_key)

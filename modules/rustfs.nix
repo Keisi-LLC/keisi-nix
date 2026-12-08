@@ -127,14 +127,26 @@ let
       "${n.secretKey}=$app_secret"
     ]);
 
-  # The app's policy: its bucket and what is in it, nothing else.
+  # The app's policy: its bucket and what is in it, nothing else. The
+  # actions are listed rather than s3:*, which would let the app's key set a
+  # bucket policy (opening its bucket to anyone), or delete the bucket.
+  # HeadObject is GetObject, HeadBucket is ListBucket, DeleteObjects is
+  # DeleteObject, and making, filling and completing a multipart upload is
+  # PutObject.
   policyFile = app: a: pkgs.writeText "keisi-app-${app}-policy.json" (builtins.toJSON {
     Version = "2012-10-17";
-    Statement = [{
-      Effect = "Allow";
-      Action = [ "s3:*" ];
-      Resource = [ "arn:aws:s3:::${a.bucket}" "arn:aws:s3:::${a.bucket}/*" ];
-    }];
+    Statement = [
+      {
+        Effect = "Allow";
+        Action = [ "s3:ListBucket" "s3:GetBucketLocation" "s3:ListBucketMultipartUploads" ];
+        Resource = [ "arn:aws:s3:::${a.bucket}" ];
+      }
+      {
+        Effect = "Allow";
+        Action = [ "s3:GetObject" "s3:PutObject" "s3:DeleteObject" "s3:AbortMultipartUpload" "s3:ListMultipartUploadParts" ];
+        Resource = [ "arn:aws:s3:::${a.bucket}/*" ];
+      }
+    ];
   });
 
   # Each app's bucket, user, policy and env file. Every step is idempotent,
@@ -144,7 +156,7 @@ let
   # alone), and app secrets through stdin: neither is on a command line.
   wanted = builtins.attrNames cfg.apps;
   provision = pkgs.writeShellScript "keisi-rustfs-apps" ''
-    set -eu
+    set -eu -o pipefail
     umask 077
     PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.curl pkgs.jq pkgs.minio-client ]}
     ${genFn}
@@ -201,13 +213,15 @@ let
     rm -rf "$MC_CONFIG_DIR"
   '';
 
+  envName = types.strMatching "[A-Za-z_][A-Za-z0-9_]*";
+
   envNamesType = types.submodule {
     options = {
-      endpoint = mkOption { type = types.nullOr types.str; default = "S3_ENDPOINT"; description = "Variable for the endpoint (https://<subdomain>.<wildcardDomain>); null leaves it out."; };
-      region = mkOption { type = types.nullOr types.str; default = "S3_REGION"; description = "Variable for the region; null leaves it out."; };
-      bucket = mkOption { type = types.nullOr types.str; default = "S3_BUCKET"; description = "Variable for the bucket name; null leaves it out."; };
-      accessKey = mkOption { type = types.str; default = "S3_ACCESS_KEY_ID"; description = "Variable for the access key id."; };
-      secretKey = mkOption { type = types.str; default = "S3_SECRET_ACCESS_KEY"; description = "Variable for the secret access key."; };
+      endpoint = mkOption { type = types.nullOr envName; default = "S3_ENDPOINT"; description = "Variable for the endpoint (https://<subdomain>.<wildcardDomain>); null leaves it out."; };
+      region = mkOption { type = types.nullOr envName; default = "S3_REGION"; description = "Variable for the region; null leaves it out."; };
+      bucket = mkOption { type = types.nullOr envName; default = "S3_BUCKET"; description = "Variable for the bucket name; null leaves it out."; };
+      accessKey = mkOption { type = envName; default = "S3_ACCESS_KEY_ID"; description = "Variable for the access key id."; };
+      secretKey = mkOption { type = envName; default = "S3_SECRET_ACCESS_KEY"; description = "Variable for the secret access key."; };
     };
   };
 in
@@ -235,7 +249,7 @@ in
     };
 
     region = mkOption {
-      type = types.str;
+      type = types.strMatching "[a-z0-9-]+";
       default = "us-east-1";
       description = "The region RustFS answers for (SigV4 signs it).";
     };
@@ -289,8 +303,8 @@ in
       }
       {
         # RustFS users are keisi-app-<app>; mc and the shell see the name bare.
-        assertion = lib.all (app: builtins.match "[a-z0-9][a-z0-9-]*" app != null) wanted;
-        message = "services.keisi.rustfs.apps: app names are lowercase letters, digits and '-'.";
+        assertion = lib.all (app: builtins.match "[a-z0-9]([a-z0-9-]{0,48}[a-z0-9])?" app != null) wanted;
+        message = "services.keisi.rustfs.apps: app names are up to 50 lowercase letters, digits and '-', not starting or ending with '-'.";
       }
       {
         assertion = !(builtins.elem cfg.subdomain keisi.apps) && !(keisi.listeners ? ${cfg.subdomain})
@@ -301,6 +315,10 @@ in
         assertion = lib.all (b: builtins.match "[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]" b != null)
           (mapAttrsToList (_: a: a.bucket) cfg.apps);
         message = "services.keisi.rustfs.apps: bucket names are 3 to 63 lowercase letters, digits, '.' and '-'.";
+      }
+      {
+        assertion = let bs = mapAttrsToList (_: a: a.bucket) cfg.apps; in lib.length (lib.unique bs) == lib.length bs;
+        message = "services.keisi.rustfs.apps: each app needs its own bucket.";
       }
     ];
 
