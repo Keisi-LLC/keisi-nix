@@ -9,6 +9,7 @@
 #
 #   shared dev/staging box:  services.keisi = { env = "staging"; wildcardDomain = "keisi.co"; dnsProvider = "digitalocean"; };
 #   dedicated prod box:      services.keisi = { env = "prod"; domains.kirkpatrick = "kirkpatrick.app"; };
+#   …whose app uses PostgreSQL: add postgres.databases = [ "kirkpatrick" ];  (postgres.nix)
 
 let
   inherit (lib) mkOption mkEnableOption types mkIf mkMerge mapAttrs' nameValuePair optionalAttrs optionalString concatStringsSep;
@@ -114,17 +115,25 @@ let
   '';
 in
 {
-  # keisi-ship's `ship` user (off until keisi.shipKeys is set), Mailpit, and
-  # production copies for a staging box (off until keisi.stagingCopy.enable).
-  imports = [ ./ship.nix ./mailpit.nix ./staging-copy.nix ];
+  # keisi-ship's `ship` user (off until keisi.shipKeys is set), Mailpit,
+  # production copies for a staging box (off until keisi.stagingCopy.enable),
+  # and PostgreSQL with its backups for apps listed in
+  # services.keisi.postgres.databases (inert until then).
+  imports = [ ./ship.nix ./mailpit.nix ./staging-copy.nix ./postgres.nix ./postgres-backup.nix ];
 
   options.services.keisi = {
     enable = mkEnableOption "the keisi managed app runner";
 
     package = mkOption {
       type = types.package;
-      default = pkgs.callPackage ../pkgs/keisi-deploy.nix { };
-      defaultText = lib.literalExpression "pkgs.callPackage ../pkgs/keisi-deploy.nix { }";
+      default = pkgs.callPackage ../pkgs/keisi-deploy.nix {
+        # pg_dump for the pre-swap snapshot of a PostgreSQL app: the server's
+        # own version, and only on a box that runs PostgreSQL at all — a
+        # SQLite-only box's keisi-deploy gains no dependency.
+        postgresqlPackage =
+          if cfg.postgres.databases != [ ] then config.services.postgresql.finalPackage else null;
+      };
+      defaultText = lib.literalExpression "pkgs.callPackage ../pkgs/keisi-deploy.nix { postgresqlPackage = …; }";
       description = "The keisi-deploy package (replaceable in tests).";
     };
 

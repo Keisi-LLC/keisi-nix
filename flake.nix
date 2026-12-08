@@ -16,7 +16,7 @@
       # ── Reusable NixOS pieces (imported by box configs) ──────────────────
       nixosModules = {
         base = import ./modules/base.nix; # ssh/firewall/deploy-user/gc/sops age; keisi.tailnetOnly, keisi.healthcheck
-        apps = import ./modules/apps.nix; # the managed app runner (app@ + Caddy) + keisi-ship's `ship` user + Mailpit
+        apps = import ./modules/apps.nix; # the managed app runner (app@ + Caddy) + keisi-ship's `ship` user + Mailpit + opt-in PostgreSQL
       };
 
       # `keisi-nix.lib.mkHost { system; hostName; modules; }` → a nixosSystem.
@@ -42,12 +42,14 @@
       # `nix flake check`: VM tests (need KVM) of keisi-ship's `ship` user, of
       # a tailnet-only staging box (firewall, restricted clients, Mailpit) and
       # of keisi.stagingCopy, and keisi.stagingCopy's refusal to evaluate on a
-      # production box (evaluation only).
+      # production box (evaluation only), and of services.keisi.postgres with
+      # keisi-deploy's pre-swap pg_dump.
       checks = forAllSystems (pkgs: {
         keisi-ship = import ./tests/keisi-ship.nix { inherit pkgs self sops-nix; };
         staging-access = import ./tests/staging-access.nix { inherit pkgs self sops-nix; };
         keisi-stage = import ./tests/keisi-stage.nix { inherit pkgs self sops-nix; };
         keisi-stage-guard = import ./tests/keisi-stage-guard.nix { inherit pkgs self sops-nix nixpkgs; };
+        postgres = import ./tests/postgres.nix { inherit pkgs self sops-nix; };
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixpkgs-fmt);
