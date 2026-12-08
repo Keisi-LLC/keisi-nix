@@ -31,8 +31,9 @@
 #
 #   - its bucket;
 #   - a RustFS user, keisi-app-<app>, whose policy (keisi-app-<app>) allows
-#     s3:* on that bucket and nothing else: no other bucket, no new bucket,
-#     no admin API. Its secret is made once and kept in
+#     the object calls the apps make on that bucket and nothing else: no
+#     bucket settings (policy, CORS, deletion), no other bucket, no new
+#     bucket, no admin API. Its secret is made once and kept in
 #     /var/lib/keisi-rustfs-apps/<app>.secret (root, 0600);
 #   - /run/keisi-rustfs/<app>.env (root, 0400): endpoint, region, bucket and
 #     that user's key pair. app@<app> loads it after its own

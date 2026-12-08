@@ -248,7 +248,7 @@ pkgs.testers.runNixOSTest {
         tmp, token = assume(laptop, demo_key)
         expect(403, s3(laptop, "PUT", "/demo?policy", tmp, token=token, data=public), "demo's STS key setting a bucket policy")
         expect(403, s3(laptop, "GET", "/demo/hello.txt"), "anonymous GET, after the STS try")
-        # What the apps use: head, list, multipart, batch delete.
+        # What the apps use: list, multipart (start, part, list, abort), delete.
         expect(200, s3(laptop, "GET", "/demo?list-type=2&prefix=hello", demo_key), "demo ListObjectsV2")
         body = expect(200, s3(laptop, "POST", "/demo/mp.bin?uploads", demo_key), "demo starting a multipart upload")
         laptop.succeed(f"cat > /tmp/mp.xml <<'EOF'\n{body}\nEOF")
