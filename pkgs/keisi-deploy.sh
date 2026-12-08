@@ -87,11 +87,17 @@ fi
 #
 # A database named after the app is the box contract (services.keisi.postgres
 # .databases). pg_dump's custom format is consistent while the app is writing
-# and restores with pg_restore. psql and pg_dump run as the postgres
-# superuser over the local socket, because root has no database role of its
-# own; from /, so they do not complain about a working directory postgres
-# cannot read. The dump itself is written, renamed and pruned as `apps`,
-# like the SQLite snapshot above: root never touches /var/lib/apps/<app>.
+# and restores with pg_restore.
+#
+# The dump runs as `apps`, logging in as the database's owning role through
+# the same peer map the app uses — not as the postgres superuser. It sees
+# exactly what the app's role owns and nothing else, and it writes its file
+# directly, as `apps`, like the SQLite snapshot above: root never opens,
+# creates or renames anything under /var/lib/apps/<app>. Only the question
+# "does this app have a database?" goes to the superuser, because root has no
+# database role of its own and a failed login could not tell "no database"
+# from "PostgreSQL is down". Both from /, so neither complains about a
+# working directory it cannot read.
 as_postgres() { (cd / && runuser -u postgres -- "$@"); }
 
 if command -v pg_dump >/dev/null 2>&1; then
@@ -102,18 +108,17 @@ if command -v pg_dump >/dev/null 2>&1; then
       # Written under another name and renamed only when complete, so a dump
       # that died halfway never sits in backups/ looking like a good one. A
       # dump is the whole database: readable by its owner only (umask 077),
-      # not by everything else in the apps group. stderr is captured and
-      # passed on through say, like quiet does.
+      # not by everything else in the apps group.
       dumped=0
       if quiet as_apps mkdir -p "$data/backups"; then
         # shellcheck disable=SC2016 # expanded by the inner shell
         as_apps "$BASH" -c 'rm -f "$1"/*.dump.partial' clean "$data/backups" || true
         # shellcheck disable=SC2016 # expanded by the inner shell
-        if pgerr="$( { as_postgres pg_dump -Fc -d "$app" |
-          as_apps "$BASH" -c 'umask 077 && cat >"$1"' write "$dump.partial"; } 2>&1)"; then
+        if quiet as_apps "$BASH" -c 'cd / && umask 077 &&
+            exec pg_dump -Fc -U "$1" -h /run/postgresql -d "$1" -f "$2"' \
+          dump "$app" "$dump.partial"; then
           quiet as_apps mv "$dump.partial" "$dump" && dumped=1
         fi
-        [ -z "${pgerr:-}" ] || say "$pgerr"
       fi
       if [ "$dumped" = 1 ]; then
         # Prune only after a good dump, so failures never rotate out good ones.

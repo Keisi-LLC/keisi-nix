@@ -28,7 +28,7 @@ can pin it. Lives here only as the authoring home.
 | `checks.<sys>.staging-access` | NixOS VM test of a tailnet-only staging box: firewall, `restrictedClients` and the prodcopy flags, Mailpit's password and relay |
 | `checks.<sys>.keisi-stage` | NixOS VM test of `keisi.stagingCopy` (needs KVM) |
 | `checks.<sys>.keisi-stage-guard` | `keisi.stagingCopy` refuses to evaluate on a production box (evaluation only) |
-| `checks.<sys>.postgres` | NixOS VM test of `services.keisi.postgres` beside a SQLite app, `keisi-deploy`'s pre-swap `pg_dump`, and the backup check failing on an unreachable bucket (needs KVM) |
+| `checks.<sys>.postgres` | NixOS VM test of `services.keisi.postgres` beside a SQLite app, `keisi-deploy`'s pre-swap `pg_dump`, and the backups against a MinIO node: first-boot stanza, full backup and dump, encrypted WAL archiving, and the check passing when healthy and failing on a down bucket or a stale backup (needs KVM) |
 | `templates.app` | `nix flake init -t …#app` — a Go app repo's deploy layer (no per-repo Nix) |
 | `templates.infra` | `…#infra` — the box fleet (shared keisi.co + a prod host example) |
 
@@ -293,7 +293,9 @@ PostgreSQL apps can share a box.
 
 `keisi-deploy` takes its pre-swap snapshot of such an app with `pg_dump -Fc`
 into `/var/lib/apps/<app>/backups/<app>-<ts>.dump` (owned by `apps`, 0600,
-written as `apps` like the SQLite snapshot), pruned like the SQLite ones. A failed dump is a loud warning, not a failed deploy — the same contract
+written as `apps` like the SQLite snapshot), pruned like the SQLite ones. It
+logs in as the app's own role through the `apps` peer map, not as the
+superuser. A failed dump is a loud warning, not a failed deploy — the same contract
 as the SQLite snapshot.
 
 ### Backups (`services.keisi.postgres.backup`)
@@ -306,7 +308,11 @@ The handbook's two mechanisms, for PostgreSQL:
   `retentionDays` (14). The stanza is created, and a first full backup taken,
   on first boot — no manual step.
 - **Nightly `pg_dump -Fc`**, `dump.keepDays` (14) days, in
-  `/var/backups/<app>/<date>/<app>.dump` on local disk.
+  `/var/backups/<app>/<date>/<app>.dump` on local disk (0750
+  `postgres:postgres`, out of the app user's reach). It runs as the OS user
+  `postgres` but logs in as each database's owning role, not the superuser.
+  The first one runs right after the first full backup, so a new box passes
+  the check within minutes, not the next night.
 
 ```nix
 services.keisi.postgres.backup = {
@@ -357,7 +363,7 @@ What is on the box:
 
 ```
 postgresql.service                  the server; archive_command = pgbackrest archive-push
-keisi-pg-stanza.service             first boot: stanza-create, then a first full backup
+keisi-pg-stanza.service             first boot: stanza-create, a first full backup, a first dump
 pgbackrest-default-{full,diff}      the backup jobs (.timer + .service, from nixpkgs)
 keisi-pg-dump                       nightly pg_dump (.timer + .service)
 keisi-pg-backup-check               the check (.timer + .service)

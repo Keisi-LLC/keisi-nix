@@ -26,7 +26,7 @@
 # (current and .prev), so it cannot hold fourteen days.
 
 let
-  inherit (lib) mkOption mkIf types optionalAttrs optional getExe escapeShellArg concatMapStringsSep;
+  inherit (lib) mkOption mkIf types optionalAttrs optional getExe escapeShellArg concatMapStringsSep concatMapStrings;
   cfg = config.services.keisi;
   pg = cfg.postgres;
   b = pg.backup;
@@ -71,6 +71,10 @@ let
   };
 
   # ── Nightly pg_dump ────────────────────────────────────────────────────
+  # Runs as the OS user `postgres` (so the dumps stay out of the app user's
+  # reach) but logs in as each database's OWNING role, never as the
+  # superuser: the dump holds what the app owns and restores cleanly as that
+  # role. The `keisi` peer map lets `postgres` do that (see identMap below).
   dumpScript = pkgs.writeShellApplication {
     name = "keisi-pg-dump";
     runtimeInputs = [ postgresql pkgs.coreutils pkgs.findutils ];
@@ -83,7 +87,8 @@ let
         # Written under another name and renamed only when complete, so a
         # dump cut short by a full disk or a restart never sits there
         # looking like a good one.
-        pg_dump --format=custom --dbname="$db" --file="$dest/$db.dump.partial"
+        pg_dump --format=custom --username="$db" --host=/run/postgresql \
+          --dbname="$db" --file="$dest/$db.dump.partial"
         # Reads the archive's table of contents: proof the file is a dump
         # pg_restore can open, not just bytes on disk.
         pg_restore --list "$dest/$db.dump.partial" >/dev/null
@@ -93,6 +98,28 @@ let
         # reaches this line, so a broken night cannot eat the good ones.
         find "${b.dump.directory}/$db" -mindepth 1 -maxdepth 1 -type d \
           -mtime +${toString b.dump.keepDays} -exec rm -rf {} +
+      done
+    '';
+  };
+
+  # ── A first dump, right after the first backup ──────────────────────────
+  # The dump timer is Persistent, but a persistent timer does not fire on its
+  # first activation — so without this a new box has no dump, and a failing
+  # check, until the first scheduled night. Runs as root (`+` in
+  # ExecStartPost) after keisi-pg-stanza has succeeded, and only while some
+  # database has no dump at all: on later boots the timer catches up itself.
+  firstDumpScript = pkgs.writeShellApplication {
+    name = "keisi-pg-first-dump";
+    runtimeInputs = [ pkgs.systemd pkgs.findutils ];
+    text = ''
+      databases=(${databases})
+      for db in "''${databases[@]}"; do
+        if [ -z "$(find "${b.dump.directory}/$db" -mindepth 2 -maxdepth 2 -type f \
+          -name "$db.dump" -print -quit 2>/dev/null || true)" ]; then
+          echo "keisi-pg-stanza: no pg_dump of $db yet — starting keisi-pg-dump.service"
+          # --no-block: a failed dump fails ITS unit, not this one.
+          exec systemctl start --no-block keisi-pg-dump.service
+        fi
       done
     '';
   };
@@ -548,6 +575,17 @@ in
     # daemon, and every archive-push and every job reads the file afresh.
     services.postgresql.settings.archive_timeout = b.archiveTimeout;
 
+    # The nightly dump logs in as each database's owner (dumpScript). The OS
+    # user `postgres` is already the superuser, so this grants it nothing it
+    # could not do anyway; it lets the dump connect WITHOUT superuser rights.
+    # Same `keisi` map as postgres.nix's pg_hba lines, which allow each
+    # listed role into its own database only.
+    services.postgresql.identMap = concatMapStrings
+      (db: ''
+        keisi postgres "${db}"
+      '')
+      pg.databases;
+
     systemd.services = {
       # archive_command inherits PostgreSQL's environment.
       postgresql.serviceConfig.EnvironmentFile = b.environmentFile;
@@ -573,6 +611,7 @@ in
           Group = "pgbackrest";
           EnvironmentFile = b.environmentFile;
           ExecStart = getExe stanzaScript;
+          ExecStartPost = "+${getExe firstDumpScript}";
           Restart = "on-failure";
           RestartSec = "1min";
         };
