@@ -203,7 +203,7 @@ let
       mc -q admin user info local ${userOf app} --json | jq -e '.policyName == "${userOf app}"' >/dev/null
       ${if a.corsOrigins != [ ]
         then "mc -q cors set local/${escapeShellArg a.bucket} ${corsFile app a} >/dev/null"
-        else "mc -q cors remove local/${escapeShellArg a.bucket} >/dev/null 2>&1 || true # none set is fine"}
+        else "mc -q cors remove local/${escapeShellArg a.bucket} >/dev/null # exits 0 when none is set"}
       cat > ${envDir}/${app}.env.new <<EOF
       ${envLines app a}
       EOF
