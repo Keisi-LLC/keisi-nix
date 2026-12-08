@@ -28,6 +28,7 @@ can pin it. Lives here only as the authoring home.
 | `checks.<sys>.staging-access` | NixOS VM test of a tailnet-only staging box: firewall, `restrictedClients` and the prodcopy flags, Mailpit's password and relay |
 | `checks.<sys>.keisi-stage` | NixOS VM test of `keisi.stagingCopy` (needs KVM) |
 | `checks.<sys>.keisi-stage-guard` | `keisi.stagingCopy` refuses to evaluate on a production box (evaluation only) |
+| `checks.<sys>.postgres` | NixOS VM test of `services.keisi.postgres` beside a SQLite app, `keisi-deploy`'s pre-swap `pg_dump`, and the backup check failing on an unreachable bucket (needs KVM) |
 | `templates.app` | `nix flake init -t …#app` — a Go app repo's deploy layer (no per-repo Nix) |
 | `templates.infra` | `…#infra` — the box fleet (shared keisi.co + a prod host example) |
 
@@ -270,7 +271,10 @@ superuser), lets the shared `apps` OS user log in as that role and no other
 APP_DATABASE_URL=postgres:///<name>?host=/run/postgresql&user=<name>
 ```
 
-so the app needs no secret to find its database. That variable, and an
+so the app needs no secret to find its database. On a shared box (keisi-home)
+every app runs as `apps`, so every app there can log in as every listed role,
+just as each can open every other app's SQLite file; per-app users (the
+handbook plan's 2.3) close both. That variable, and an
 ordering after PostgreSQL, arrive in a per-instance drop-in
 (`app@<name>.service.d/`). The shared `app@` template is not touched, so
 unlisted apps keep their exact unit and are not restarted — SQLite and
@@ -288,8 +292,8 @@ PostgreSQL apps can share a box.
 | `maxConnections` | `40` | |
 
 `keisi-deploy` takes its pre-swap snapshot of such an app with `pg_dump -Fc`
-into `/var/lib/apps/<app>/backups/<app>-<ts>.dump`, pruned like the SQLite
-ones. A failed dump is a loud warning, not a failed deploy — the same contract
+into `/var/lib/apps/<app>/backups/<app>-<ts>.dump` (owned by `apps`, 0600,
+written as `apps` like the SQLite snapshot), pruned like the SQLite ones. A failed dump is a loud warning, not a failed deploy — the same contract
 as the SQLite snapshot.
 
 ### Backups (`services.keisi.postgres.backup`)
@@ -315,9 +319,12 @@ services.keisi.postgres.backup = {
 sops.secrets."pgbackrest-env".restartUnits = [ "postgresql.service" ];
 ```
 
-`environmentFile` holds the bucket credentials as pgBackRest's own variables
-— `PGBACKREST_REPO1_S3_KEY=…` and `PGBACKREST_REPO1_S3_KEY_SECRET=…`, plain
-`NAME=value` lines. PostgreSQL reads it once, at start (archive_command runs
+`environmentFile` holds the bucket credentials and the repository's
+encryption passphrase as pgBackRest's own variables —
+`PGBACKREST_REPO1_S3_KEY=…`, `PGBACKREST_REPO1_S3_KEY_SECRET=…` and
+`PGBACKREST_REPO1_CIPHER_PASS=…`, plain `NAME=value` lines. The passphrase must
+be there before the first boot (a repository cannot be encrypted afterwards),
+and a copy must live off the box. PostgreSQL reads it once, at start (archive_command runs
 inside it), hence the `restartUnits`.
 
 | Option (`…backup.…`) | Default | |

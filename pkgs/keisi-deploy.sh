@@ -106,6 +106,7 @@ if command -v pg_dump >/dev/null 2>&1; then
       # passed on through say, like quiet does.
       dumped=0
       if quiet as_apps mkdir -p "$data/backups"; then
+        # shellcheck disable=SC2016 # expanded by the inner shell
         as_apps "$BASH" -c 'rm -f "$1"/*.dump.partial' clean "$data/backups" || true
         # shellcheck disable=SC2016 # expanded by the inner shell
         if pgerr="$( { as_postgres pg_dump -Fc -d "$app" |
