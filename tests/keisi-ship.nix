@@ -508,6 +508,27 @@ pkgs.testers.runNixOSTest {
             assert_live("demo", COMMIT_D, "v2026.12.12")
         box.succeed("journalctl -t keisi-ship | grep -q 'WARNING .* is live but its record was NOT written'")
 
+    with subtest("a dropped connection still deploys and records"):
+        reset_stub()
+        box.succeed("echo 6 >/var/lib/keisi-stub/sleep")
+        box.succeed("rm -f /root/dropped.rc")
+        # set +e: the driver's shell has errexit, and this ssh is meant to fail.
+        box.succeed(f"(set +e; ssh {OPTS} -T -i /root/ship_key -- ship@localhost 'demo {good_sha} {COMMIT_A} v2026.12.14 {COMMIT_D}' </root/good.bin >/root/dropped.out 2>&1; echo $? >/root/dropped.rc) >/dev/null 2>&1 &")
+        box.wait_until_succeeds("test -e /var/lib/keisi-stub/last")
+        box.succeed("systemctl is-active --quiet keisi-deploy-demo")
+        box.succeed("pkill -KILL -x ssh")
+        box.wait_until_succeeds("test -s /root/dropped.rc", timeout=30)
+        assert box.succeed("cat /root/dropped.rc").strip() != "0", box.succeed("cat /root/dropped.out")
+        # The deploy goes on without its caller, then the record is written.
+        box.succeed("systemctl is-active --quiet keisi-deploy-demo")
+        box.wait_until_fails("systemctl is-active --quiet keisi-deploy-demo", timeout=60)
+        # [k]: so pgrep does not find the shell running it.
+        box.wait_until_fails("pgrep -f '/bin/[k]eisi-ship-deploy'", timeout=60)
+        assert_live("demo", COMMIT_A, "v2026.12.14")
+        box.succeed(f"journalctl -t keisi-ship | grep -q 'demo: recorded {COMMIT_A} v2026.12.14'")
+        box.succeed("rm /var/lib/keisi-stub/sleep")
+        no_temp_dirs()
+
     with subtest("live and the 5-word request refuse anything else, running nothing"):
         reset_stub()
         rec = record("demo")
@@ -577,6 +598,14 @@ pkgs.testers.runNixOSTest {
         assert "WARNING backup failed" not in out, (status, out)
         owner = box.succeed("stat -c %U /var/lib/apps/other/backups/other-*.db").strip()
         assert owner == "apps", owner
+
+    with subtest("tmpfiles ages out upload leftovers, never the deploy locks"):
+        box.succeed("test -e /var/lib/keisi-ship/demo.lock && test -e /var/lib/keisi-ship/other.lock")
+        box.succeed("install -d -m 0700 /var/lib/keisi-ship/upload.leftover && touch /var/lib/keisi-ship/upload.leftover/demo.bin")
+        # ctime cannot be backdated, so the clock goes forward instead.
+        box.succeed("date -s '+3 days' && systemd-tmpfiles --clean; rc=$?; date -s '-3 days'; exit $rc")
+        box.succeed("test ! -e /var/lib/keisi-ship/upload.leftover")
+        box.succeed("test -e /var/lib/keisi-ship/demo.lock && test -e /var/lib/keisi-ship/other.lock")
 
     with subtest("the Match block forces keisi-receive even for a key without restrict"):
         box.succeed(

@@ -50,6 +50,8 @@ sock="/run/apps/$app/app.sock"
 
 [ -f "$src" ] || { say "no binary at $src"; exit 1; }
 
+# This layout, releases/<YYYYmmdd-HHMMSS>/<app>, is what release_pat in
+# keisi-ship-state.sh matches (keisi-ship's live record): change both together.
 ts="$(date +%Y%m%d-%H%M%S)"
 rel="$base/releases/$ts"
 say "installing $src as release $ts"

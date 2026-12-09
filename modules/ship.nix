@@ -133,6 +133,9 @@ in
     # never aged out (keisi-ship-state.nix names it too).
     systemd.tmpfiles.rules = [
       "d /var/lib/keisi-ship 0700 root root 1d"
+      # The per-app locks are never aged out: unlinking one while a deploy
+      # holds it would let a second deploy lock a new file and run alongside.
+      "x /var/lib/keisi-ship/*.lock"
       "d /var/lib/keisi-ship-live 0755 root root -"
     ];
 
