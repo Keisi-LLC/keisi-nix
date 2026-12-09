@@ -19,13 +19,15 @@
 #                            stdin into a root-only temp dir, checks the SHA-256)
 #        ─ systemd-run ────► keisi-deploy <app> <file>, in unit keisi-deploy-<app>
 #        ─ on exit 0 ──────► /var/lib/keisi-ship-live/<app>, written by root:
-#                            <commit> <tag> <when> <release>
+#                            <commit> <tag> <when> <release> <sha256>
 #
 # The live record is the base of the operator's code review, so only the ship
-# key (through keisi-ship-deploy) and root write it; never anything derived
-# from the binary, GitHub or the apps. Its state is the recorded commit only
-# while `readlink /opt/apps/<app>/current` is still the recorded <release>:
-# a legacy, manual or failed-to-record deploy makes it `unknown`.
+# key (through keisi-ship-deploy) and root write it; its commit and tag come
+# from the ship request only, never from the binary, GitHub or the apps. Its
+# state is the recorded commit only while `readlink /opt/apps/<app>/current`
+# is still the recorded <release> and the file there still hashes to the
+# recorded <sha256> (the upload's): a legacy, manual or failed-to-record
+# deploy, or a release file changed in place, makes it `unknown`.
 #
 # The ship key gets no shell, no pty, no forwarding and no other command:
 # its authorized_keys lines are `restrict,command="<keisi-receive>"`, and a
@@ -33,13 +35,14 @@
 # `ship` is not in wheel; its only sudo rule is keisi-ship-deploy.
 #
 # What a leaked ship key still gives: it can deploy a binary of its holder's
-# choosing to a listed app, and record it as any commit and tag it likes. That binary runs as `apps`, the user every app on
-# the box shares, so it can read and change every app's data under
-# /var/lib/apps, read what /etc/apps lets the apps group read, and reach the
-# network. It does not get root (keisi-deploy does its database work as
-# `apps`, never as root, so files an app leaves behind cannot steer it), a
-# shell over ssh, or any other command. The `deploy` user and keisi.adminKeys
-# are unchanged: `nixos-rebuild --target-host` still uses them.
+# choosing to a listed app, and record it as any commit and tag it likes.
+# That binary runs as `apps`, the user every app on the box shares, so it can
+# read and change every app's data under /var/lib/apps, read what /etc/apps
+# lets the apps group read, and reach the network. It does not get root
+# (keisi-deploy does its database work as `apps`, never as root, so files an
+# app leaves behind cannot steer it), a shell over ssh, or any other command.
+# The `deploy` user and keisi.adminKeys are unchanged: `nixos-rebuild
+# --target-host` still uses them.
 #
 # Off until keisi.shipKeys is set.
 

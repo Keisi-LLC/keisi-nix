@@ -58,7 +58,7 @@ ssh ship@box '<app> <sha256> <commit> <tag> <expect>' < <app>.bin
                                                reads stdin (512 MiB cap) into a root-only dir under
                                                /var/lib/keisi-ship, checks the SHA-256 (97 if wrong), then
        ─ systemd-run ────► keisi-deploy <app> <file>, in unit keisi-deploy-<app>; on exit 0
-       ─ record ─────────► /var/lib/keisi-ship-live/<app>: "<commit> <tag> <when> <release>"
+       ─ record ─────────► /var/lib/keisi-ship-live/<app>: "<commit> <tag> <when> <release> <sha256>"
 ssh ship@box 'live <app>'                      as ship, no sudo, stdin not read: one line,
                                                "keisi-live <app> <commit> <tag> <when>", "… none" or "… unknown"
 ssh ship@box '<app> <sha256>' < <app>.bin      legacy (old keisi-ship): deploys, writes no record
@@ -67,11 +67,15 @@ ssh ship@box '<app> <sha256>' < <app>.bin      legacy (old keisi-ship): deploys,
 **The live record** is which commit is live on the box, kept on the box so
 every Mac that ships sees the same one; it is the base of the operator's code
 review. Only the ship key (through keisi-ship-deploy) and root write it
-(`/var/lib/keisi-ship-live`, 0755 root, never aged out); it is never derived
-from the binary or from GitHub. An app's state is `none` (no record), the
-recorded commit while `readlink /opt/apps/<app>/current` is still the
-recorded `<release>`, and `unknown` otherwise: after a legacy or manual
-deploy, a record that could not be written, or a malformed record. A deploy
+(`/var/lib/keisi-ship-live`, 0755 root, never aged out); its commit and tag
+come from the ship request only, never from the binary or from GitHub.
+`<sha256>` is the upload's hash, checked before the deploy. An app's state is
+`none` (no record), the recorded commit while `readlink
+/opt/apps/<app>/current` is still the recorded `<release>` and the file there
+still hashes to the recorded `<sha256>`, and `unknown` otherwise: after a
+legacy or manual deploy, a release file changed in place, a record that could
+not be written, or a malformed record. `live` prints only commit, tag and
+time. A deploy
 names the state it expects (`<commit>`, `none` or `unknown`), so a second
 Mac's stale view is refused instead of overwritten. `commit` is 40 lowercase
 hex, `tag` is `vYYYY.MM.DD` or `vYYYY.MM.DD.N`. Exit statuses: 0 live and

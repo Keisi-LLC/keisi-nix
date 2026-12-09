@@ -7,15 +7,18 @@
 # The record: /var/lib/keisi-ship-live/<app>, written by keisi-ship-deploy
 # (root) only, one line:
 #
-#   <commit> <tag> <when> <release>
+#   <commit> <tag> <when> <release> <sha256>
 #
-# STATE:
+# <sha256> is the upload's hash, which keisi-ship-deploy checked before the
+# deploy. STATE:
 #   none      no record file
-#   <commit>  the record parses, and its <release> is what
-#             `readlink /opt/apps/<app>/current` prints now
-#   unknown   anything else
+#   <commit>  the record parses, its <release> is what
+#             `readlink /opt/apps/<app>/current` prints now, and the file at
+#             <release> (a regular file, not a symlink) hashes to <sha256>
+#   unknown   anything else (an old four-field record too)
 live_dir=@liveDir@
 readlink_bin=@readlink@
+sha256sum_bin=@sha256sum@
 
 app_re='[a-z][a-z0-9-]{0,31}'
 sha_re='[0-9a-f]{64}'
@@ -41,12 +44,25 @@ current_release() {
   cur=${out%$'\n'}
 }
 
+# release_sha <path>: sets rel_sha to the SHA-256 of the regular file at
+# <path> (already checked against release_pat; not a symlink, so neither a
+# fifo nor a device can make the hash hang). Fails if it cannot be hashed.
+release_sha() {
+  local out
+  rel_sha=''
+  if [ -L "$1" ] || ! [ -f "$1" ]; then return 1; fi
+  out=$("$sha256sum_bin" 2>/dev/null <"$1") || return 1
+  out=${out%% *}
+  [[ $out =~ ^$sha_re$ ]] || return 1
+  rel_sha=$out
+}
+
 # ship_state <app>: sets state (none | unknown | <commit>) and state_line
 # (what follows "keisi-live <app> ": none, unknown, or "<commit> <tag>
 # <when>"). <app> must already be one of the box's apps. Never fails.
 # shellcheck disable=SC2034 # keisi-receive uses state_line, keisi-ship-deploy both
 ship_state() {
-  local app=$1 rec content='' re
+  local app=$1 rec content='' re r_commit r_tag r_when r_release r_sha
   rec=$live_dir/$app
   state=unknown
   state_line=unknown
@@ -64,13 +80,23 @@ ship_state() {
   # succeeds on a NUL or at 511 bytes, and fails at the end of the file.
   if IFS= read -r -d '' -n 511 content 2>/dev/null <"$rec"; then return 0; fi
 
-  # Exactly one line, exactly four fields: <commit> <tag> <when> <release>.
+  # Exactly one line, exactly five fields:
+  # <commit> <tag> <when> <release> <sha256>.
   release_pat "$app"
-  re="^($commit_re) ($tag_re) ($when_re) ($release_pat)"$'\n$'
+  re="^($commit_re) ($tag_re) ($when_re) ($release_pat) ($sha_re)"$'\n$'
   if ! [[ $content =~ $re ]]; then return 0; fi
-  # BASH_REMATCH: 1 commit, 2 tag, 3 (tag's suffix), 4 when, 5 release.
-  if ! current_release "$app" || [ "$cur" != "${BASH_REMATCH[5]}" ]; then return 0; fi
-  state=${BASH_REMATCH[1]}
-  state_line="${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[4]}"
+  # BASH_REMATCH: 1 commit, 2 tag, 3 (tag's suffix), 4 when, 5 release, 6 sha256.
+  r_commit=${BASH_REMATCH[1]}
+  r_tag=${BASH_REMATCH[2]}
+  r_when=${BASH_REMATCH[4]}
+  r_release=${BASH_REMATCH[5]}
+  r_sha=${BASH_REMATCH[6]}
+  # `current` still points at the recorded release ...
+  if ! current_release "$app" || [ "$cur" != "$r_release" ]; then return 0; fi
+  # ... and the binary there is still the one that was uploaded, read through
+  # the recorded path (checked above), not through `current`.
+  if ! release_sha "$r_release" || [ "$rel_sha" != "$r_sha" ]; then return 0; fi
+  state=$r_commit
+  state_line="$r_commit $r_tag $r_when"
   return 0
 }

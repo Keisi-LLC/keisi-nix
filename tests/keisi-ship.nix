@@ -308,10 +308,13 @@ pkgs.testers.runNixOSTest {
     WHEN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
     def assert_live(app, commit, tag):
+        # `live` prints commit, tag and time only: not the release or sha256.
         words = live(app).split(" ")
         assert words[:4] == ["keisi-live", app, commit, tag] and len(words) == 5, words
         assert WHEN.fullmatch(words[4]), words
-        assert record(app) == f"{commit} {tag} {words[4]} {current(app)}\n", (record(app), current(app))
+        assert record(app) == f"{commit} {tag} {words[4]} {current(app)} {good_sha}\n", (record(app), current(app))
+        # The release the stub installed is the uploaded bytes.
+        assert box.succeed(f"sha256sum <{current(app)} | cut -d' ' -f1").strip() == good_sha
 
     with subtest("live record: the directory is root's, and ship cannot write it"):
         assert box.succeed(f"stat -c '%U %G %a %F' {LIVE_DIR}").strip() == "root root 755 directory"
@@ -406,7 +409,8 @@ pkgs.testers.runNixOSTest {
 
     with subtest("a malformed record: unknown"):
         rec = record("demo")
-        commit, tag, when, rel = rec.rstrip("\n").split(" ")
+        commit, tag, when, rel, sha = rec.rstrip("\n").split(" ")
+        assert sha == good_sha, rec
         box.succeed(f"cp -p {LIVE_DIR}/demo /root/record.good")
         for bad in [
             rec.rstrip("\n"),                                   # no newline
@@ -416,21 +420,48 @@ pkgs.testers.runNixOSTest {
             rec.replace("\n", "\r\n"),
             " " + rec,
             rec.replace(" ", "  ", 1),
-            f"{commit} {tag} {when}\n",                         # three fields
-            f"{commit} {tag} {when} {rel} extra\n",             # five fields
-            f"{commit.upper()} {tag} {when} {rel}\n",
-            f"{commit[:39]} {tag} {when} {rel}\n",
-            f"{commit} 2026.12.11 {when} {rel}\n",
-            f"{commit} {tag} 2026-12-09 {rel}\n",
-            f"{commit} {tag} {when} {rel.replace('/demo/releases', '/other/releases')}\n",
-            f"{commit} {tag} {when} {rel}/\n",
-            f"{commit} {tag} {when} {rel}\n".replace("\n", "\x00\n"),
+            f"{commit} {tag} {when} {rel}\n",                   # the old four fields
+            f"{commit} {tag} {when}\n",
+            f"{commit} {tag} {when} {rel} {sha} extra\n",       # six fields
+            f"{commit} {tag} {when} {rel} {hashlib.sha256(b'x').hexdigest()}\n",  # wrong sha256
+            f"{commit} {tag} {when} {rel} {sha.upper()}\n",
+            f"{commit} {tag} {when} {rel} {sha[:63]}\n",
+            f"{commit} {tag} {when} {sha} {rel}\n",
+            f"{commit.upper()} {tag} {when} {rel} {sha}\n",
+            f"{commit[:39]} {tag} {when} {rel} {sha}\n",
+            f"{commit} 2026.12.11 {when} {rel} {sha}\n",
+            f"{commit} {tag} 2026-12-09 {rel} {sha}\n",
+            f"{commit} {tag} {when} {rel.replace('/demo/releases', '/other/releases')} {sha}\n",
+            f"{commit} {tag} {when} {rel}/ {sha}\n",
+            f"{commit} {tag} {when} {rel} {sha}\n".replace("\n", "\x00\n"),
             "",
         ]:
             b64 = base64.b64encode(bad.encode()).decode()
             box.succeed(f"echo {b64} | base64 -d >{LIVE_DIR}/demo")
             assert live("demo") == "keisi-live demo unknown", repr(bad)
         box.succeed(f"cp -p /root/record.good {LIVE_DIR}/demo")
+        assert_live("demo", COMMIT_C, "v2026.12.11")
+
+    with subtest("the same release path with other bytes: unknown"):
+        rel = current("demo")
+        box.succeed(f"cp -p {rel} /root/release.good")
+        # Overwritten in place: `current` and the record's path still agree.
+        box.succeed(f"printf x >>{rel}")
+        assert current("demo") == rel
+        assert live("demo") == "keisi-live demo unknown"
+        reset_stub()
+        status, out = ship5("demo", COMMIT_D, "v2026.12.12", COMMIT_C)
+        assert status == 76 and "it is unknown" in out and not stub_ran(), (status, out)
+        # The same bytes, but behind a symlink at the release path.
+        box.succeed(f"cp -p /root/release.good /root/release.copy && rm {rel} && ln -s /root/release.copy {rel}")
+        assert live("demo") == "keisi-live demo unknown"
+        # A fifo there must not hang `live`.
+        box.succeed(f"rm {rel} && mkfifo -m 755 {rel}")
+        assert live("demo") == "keisi-live demo unknown"
+        # Not readable by ship.
+        box.succeed(f"rm {rel} && cp -p /root/release.good {rel} && chmod 700 {rel}")
+        assert live("demo") == "keisi-live demo unknown"
+        box.succeed(f"rm {rel} && cp -p /root/release.good {rel}")
         assert_live("demo", COMMIT_C, "v2026.12.11")
 
     with subtest("a symlinked record, or something else in its place: unknown"):

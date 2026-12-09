@@ -13,10 +13,13 @@
 # the app's lock and before reading a byte of stdin, the app's state (none,
 # unknown or a commit; keisi-ship-state.sh) must be exactly <expect>, or
 # nothing is deployed (exit 76). After keisi-deploy exits 0, the record
-#   /var/lib/keisi-ship-live/<app>:  <commit> <tag> <when, UTC> <release>
+#   /var/lib/keisi-ship-live/<app>:  <commit> <tag> <when, UTC> <release> <sha256>
 # is replaced atomically (0644 root), still under the lock, with <release>
-# what `readlink /opt/apps/<app>/current` prints then. If it cannot be written
-# the deploy still exits 0, loudly; the state is then `unknown`. With two
+# what `readlink /opt/apps/<app>/current` prints then and <sha256> the
+# upload's, checked above. It is read back as `live` would: the file at
+# <release> must hash to <sha256>, so a release swapped in meanwhile (a manual
+# keisi-deploy) reads as `unknown`. If it cannot be written or does not read
+# back, the deploy still exits 0, loudly; the state is then `unknown`. With two
 # arguments (an old keisi-ship) no record is written, and since `current`
 # moves, the state becomes `unknown` by itself.
 #
@@ -131,9 +134,9 @@ record_failed() {
 }
 
 # write_record: after keisi-deploy exited 0, record <commit> <tag> <when>
-# <release> for the release `current` now points at. Never fails the script
-# (errexit is off in here, as it is called in a condition; each step is
-# checked).
+# <release> <sha256> for the release `current` now points at. Never fails
+# the script (errexit is off in here, as it is called in a condition; each
+# step is checked).
 write_record() {
   local when tmp
   if ! current_release "$app"; then
@@ -155,20 +158,21 @@ write_record() {
     record_failed "cannot make a temporary file in $live_dir"
     return 1
   fi
-  if ! { printf '%s %s %s %s\n' "$commit" "$tag" "$when" "$cur" >"$tmp" &&
+  if ! { printf '%s %s %s %s %s\n' "$commit" "$tag" "$when" "$cur" "$sha" >"$tmp" &&
     chmod 0644 -- "$tmp" && sync -- "$tmp" &&
     mv -fT -- "$tmp" "$live_dir/$app"; }; then
     rm -f -- "$tmp"
     record_failed "cannot write $live_dir/$app"
     return 1
   fi
-  # Read it back the way `live` and the next <expect> check will.
+  # Read it back the way `live` and the next <expect> check will: this also
+  # proves the binary at <release> is the upload.
   ship_state "$app"
   if [ "$state" != "$commit" ]; then
     record_failed "it reads back as $state"
     return 1
   fi
-  note "recorded $commit $tag $when $cur"
+  note "recorded $commit $tag $when $cur $sha"
   printf 'keisi-ship: recorded %s %s as live for %s\n' "$commit" "$tag" "$app" >&2 || true
 }
 

@@ -6,8 +6,9 @@
 
 # keisi-receive: the forced command of the `ship` user's keys. Checks the
 # request, then answers `live <app>` itself (as ship) or execs
-# keisi-ship-deploy through sudo. Nothing on PATH is used: the one program it
-# runs besides sudo, readlink, is a fixed store path (keisi-ship-state.nix).
+# keisi-ship-deploy through sudo. Nothing on PATH is used: the programs it
+# runs besides sudo, readlink and sha256sum, are fixed store paths
+# (keisi-ship-state.nix).
 writeShellApplication {
   name = "keisi-receive";
   inheritPath = false;
