@@ -1,10 +1,15 @@
-{ pkgs, self, sops-nix }:
+{ pkgs, self, sops-nix, perAppUsers ? false }:
 
 # NixOS VM test of services.keisi.postgres (modules/postgres.nix) and the
 # pre-swap pg_dump in keisi-deploy, on keisi-home's shape: one PostgreSQL app
 # beside a SQLite app on a tailnet-only box.
 #
 #   nix build .#checks.x86_64-linux.postgres -L
+#   nix build .#checks.x86_64-linux.postgres-per-app-users -L
+#
+# The second is the same test with services.keisi.perAppUsers: the app (and
+# keisi-deploy's pg_dump) log in as app-kirkpatrick, which the peer map lets
+# be the role kirkpatrick and nothing else; another app's user is refused.
 #
 # The PostgreSQL app is a fake (Python + psycopg, which uses libpq, like
 # the URL parsing in Go's pgx) installed by the real keisi-deploy. It
@@ -90,7 +95,7 @@ let
   '';
 in
 pkgs.testers.runNixOSTest {
-  name = "keisi-postgres";
+  name = if perAppUsers then "keisi-postgres-per-app-users" else "keisi-postgres";
 
   nodes.minio = { ... }: {
     services.minio = {
@@ -127,6 +132,7 @@ pkgs.testers.runNixOSTest {
     services.tailscale.enable = lib.mkForce false;
     services.keisi = {
       enable = true;
+      inherit perAppUsers;
       env = "prod";
       wildcardDomain = "keisi.test";
       wildcardTls = "issuer internal";
@@ -177,6 +183,11 @@ pkgs.testers.runNixOSTest {
     box.wait_for_unit("postgresql.target")
 
     URL = "postgres:///kirkpatrick?host=/run/postgresql&user=kirkpatrick"
+    # The OS user kirkpatrick's app runs as, and another app's.
+    APP_USER, OTHER_USER = ${if perAppUsers then "\"app-kirkpatrick\", \"app-other\"" else "\"apps\", None"}
+
+    def as_user(user, cmd):
+        return f"setpriv --reuid={user} --regid={user} --clear-groups {cmd}"
 
     def state():
         return json.loads(box.succeed("curl -sf --unix-socket /run/apps/kirkpatrick/app.sock http://localhost/state"))
@@ -188,10 +199,17 @@ pkgs.testers.runNixOSTest {
         box.succeed("! ss -Htln | grep -q ':5432'")
         box.succeed("test -S /run/postgresql/.s.PGSQL.5432")
 
-    with subtest("apps logs in as kirkpatrick, and only as kirkpatrick"):
-        box.succeed(f"setpriv --reuid=apps --regid=apps --clear-groups psql -XAt '{URL}' -c 'SELECT 1'")
-        box.fail("setpriv --reuid=apps --regid=apps --clear-groups psql -XAt 'postgres:///postgres?host=/run/postgresql&user=postgres' -c 'SELECT 1'")
+    with subtest("the app's user logs in as kirkpatrick, and only as kirkpatrick"):
+        box.succeed(as_user(APP_USER, f"psql -XAt '{URL}' -c 'SELECT 1'"))
+        box.fail(as_user(APP_USER, "psql -XAt 'postgres:///postgres?host=/run/postgresql&user=postgres' -c 'SELECT 1'"))
         box.fail("setpriv --reuid=nobody --regid=nogroup --clear-groups psql -XAt '" + URL + "' -c 'SELECT 1'")
+        if OTHER_USER:
+            # Another app's user is not kirkpatrick, nor anyone else.
+            box.fail(as_user(OTHER_USER, f"psql -XAt '{URL}' -c 'SELECT 1'"))
+            box.fail(as_user(OTHER_USER, "psql -XAt 'postgres:///other?host=/run/postgresql&user=other' -c 'SELECT 1'"))
+            box.fail("id apps")
+            ident = box.succeed("runuser -u postgres -- psql -XAtc 'SELECT map_name, sys_name, pg_username FROM pg_ident_file_mappings ORDER BY 1, 2'")
+            assert ident.split() == ["keisi|app-kirkpatrick|kirkpatrick", "keisi|postgres|kirkpatrick"], ident
         su = box.succeed("runuser -u postgres -- psql -XAtc \"SELECT rolsuper FROM pg_roles WHERE rolname = 'kirkpatrick'\"").strip()
         assert su == "f", su
 
@@ -210,14 +228,14 @@ pkgs.testers.runNixOSTest {
         dumps = box.succeed("ls /var/lib/apps/kirkpatrick/backups/").split()
         assert len(dumps) == 1 and dumps[0].endswith(".dump"), dumps
 
-    with subtest("second deploy: a pre-swap pg_dump, owned by apps, 0600, readable by pg_restore"):
+    with subtest("second deploy: a pre-swap pg_dump, owned by the app's user, 0600, readable by pg_restore"):
         deploy()
         assert state()["boots"] == 2, state()
         dumps = box.succeed("ls -1t /var/lib/apps/kirkpatrick/backups/").split()
         assert len(dumps) == 2 and all(x.endswith(".dump") for x in dumps), dumps
         box.succeed("! ls /var/lib/apps/kirkpatrick/backups/*.partial 2>/dev/null")
         d = "/var/lib/apps/kirkpatrick/backups/" + dumps[0]
-        assert box.succeed(f"stat -c '%U %a' {d}").strip() == "apps 600"
+        assert box.succeed(f"stat -c '%U %a' {d}").strip() == f"{APP_USER} 600"
         box.succeed(f"pg_restore --list {d} | grep -q 'TABLE public boots'")
 
     with subtest("keisi-deploy never writes the dump as root through the app's symlinks"):

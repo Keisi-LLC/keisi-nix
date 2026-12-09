@@ -16,7 +16,10 @@
 #              app's origin; a dropped app's env file
 #              removed and user disabled; RustFS down makes the env step
 #              fail after its minute instead of hanging app starts; after a
-#              reboot the env files are made before the apps start
+#              reboot the env files are made before the apps start; each
+#              env file, and the environment of the app that loads it, out
+#              of the other apps' reach (services.keisi.perAppUsers, on here:
+#              every app its own user)
 #   listeners  https://demo-admin.<domain> reaches the app's second socket,
 #              APP_ADMIN_ADDR names it in app@demo, Forge is refused it
 #              (IPv4, IPv6, an uppercase Host), and an app without either
@@ -41,8 +44,8 @@ let
     description = "stub demo (app.sock and demo-admin.sock)";
     wantedBy = [ "multi-user.target" ];
     serviceConfig = {
-      User = "apps";
-      Group = "apps";
+      User = "app-demo";
+      Group = "app-demo";
       RuntimeDirectory = "apps/demo";
       RuntimeDirectoryMode = "0750";
       UMask = "0007";
@@ -91,6 +94,7 @@ pkgs.testers.runNixOSTest {
 
       services.keisi = {
         enable = true;
+        perAppUsers = true; # as on keisi-home, the box RustFS is for
         env = "prod";
         wildcardDomain = domain;
         wildcardTls = "issuer internal";
@@ -189,12 +193,13 @@ pkgs.testers.runNixOSTest {
         for f in ["root-access-key", "root-secret-key"]:
             assert box.succeed(f"stat -c '%U %a' /var/lib/keisi-rustfs/{f}").strip() == "keisi-rustfs 600"
         assert len(root[0]) == 20 and len(root[1]) == 40, (len(root[0]), len(root[1]))
-        box.fail("sudo -u apps cat /var/lib/keisi-rustfs/root-secret-key")
+        for u in ["app-demo", "app-other"]:
+            box.fail(f"sudo -u {u} cat /var/lib/keisi-rustfs/root-secret-key")
         assert box.succeed("stat -c '%U %a' /var/lib/keisi-rustfs-apps").strip() == "root 700"
         for app in ["demo", "other"]:
             assert box.succeed(f"stat -c '%U %a' /var/lib/keisi-rustfs-apps/{app}.secret").strip() == "root 600"
         assert len(demo_key[1]) == 40 and demo_key[1] != other_key[1] and root[1] not in (demo_key[1], other_key[1])
-        box.fail("sudo -u apps cat /var/lib/keisi-rustfs-apps/demo.secret")
+        box.fail("sudo -u app-demo cat /var/lib/keisi-rustfs-apps/demo.secret")
 
     with subtest("each app's env file has its own user's key, never the root pair"):
         assert box.succeed("stat -c '%U %a' /run/keisi-rustfs/demo.env").strip() == "root 400"
@@ -221,6 +226,22 @@ pkgs.testers.runNixOSTest {
         seen = box.succeed("cat /var/lib/apps/other/seen").strip()
         assert seen == f"endpoint=https://s3.{D} bucket=other-files key=keisi-app-other list=200", seen
         assert box.succeed("systemctl show app@other -p NRestarts --value").strip() == "0"
+
+    with subtest("one app cannot read another's env file, nor the keys in its process"):
+        # The env files are root's 0400, in a root 0700 directory; systemd
+        # reads them, as root, when the app starts.
+        assert box.succeed("stat -c '%U %a' /run/keisi-rustfs").strip() == "root 700"
+        for u in ["app-demo", "app-other", "app-plain"]:
+            box.fail(f"sudo -u {u} cat /run/keisi-rustfs/demo.env")
+            box.fail(f"sudo -u {u} cat /run/keisi-rustfs/other.env")
+            box.fail(f"sudo -u {u} ls /run/keisi-rustfs")
+        # app@other holds its secret key in its environment, which only it
+        # (and root) can read: not app-demo, whatever app-demo runs.
+        pid = box.succeed("systemctl show -p MainPID --value app@other").strip()
+        box.succeed(f"grep -qa R2_SECRET_ACCESS_KEY={other_key[1]} /proc/{pid}/environ")
+        box.succeed(f"setpriv --reuid=app-other --regid=app-other --clear-groups grep -qa R2_SECRET_ACCESS_KEY /proc/{pid}/environ")
+        box.fail(f"setpriv --reuid=app-demo --regid=app-demo --clear-groups cat /proc/{pid}/environ")
+        assert box.succeed("stat -c %U /proc/" + pid).strip() == "app-other"
 
     with subtest("S3 through Caddy: each app's user reaches its bucket and nothing else"):
         expect(200, s3(laptop, "PUT", "/demo/hello.txt", demo_key, data="hello from the laptop"), "demo PUT")

@@ -43,14 +43,23 @@
       # a tailnet-only staging box (firewall, restricted clients, Mailpit) and
       # of keisi.stagingCopy, and keisi.stagingCopy's refusal to evaluate on a
       # production box (evaluation only), and of services.keisi.postgres with
-      # keisi-deploy's pre-swap pg_dump.
+      # keisi-deploy's pre-swap pg_dump, of RustFS, and of
+      # services.keisi.perAppUsers (per-app-users: the switch there and back,
+      # what each app can reach, deploys, Litestream as a data writer).
+      #
+      # With services.keisi.perAppUsers off (the default), as keisi-ship,
+      # staging-access, keisi-stage and postgres run; with it on, as
+      # keisi-stage-per-app-users, postgres-per-app-users and rustfs run.
       checks = forAllSystems (pkgs: {
         keisi-ship = import ./tests/keisi-ship.nix { inherit pkgs self sops-nix; };
         staging-access = import ./tests/staging-access.nix { inherit pkgs self sops-nix; };
         keisi-stage = import ./tests/keisi-stage.nix { inherit pkgs self sops-nix; };
+        keisi-stage-per-app-users = import ./tests/keisi-stage.nix { inherit pkgs self sops-nix; perAppUsers = true; };
         keisi-stage-guard = import ./tests/keisi-stage-guard.nix { inherit pkgs self sops-nix nixpkgs; };
         postgres = import ./tests/postgres.nix { inherit pkgs self sops-nix; };
+        postgres-per-app-users = import ./tests/postgres.nix { inherit pkgs self sops-nix; perAppUsers = true; };
         rustfs = import ./tests/rustfs.nix { inherit pkgs self sops-nix; };
+        per-app-users = import ./tests/per-app-users.nix { inherit pkgs self sops-nix; };
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixpkgs-fmt);
