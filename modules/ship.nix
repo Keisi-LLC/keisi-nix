@@ -40,9 +40,14 @@
 # choosing to a listed app, and record it as any commit and tag it likes.
 # That binary runs as `apps`, the user every app on the box shares, so it can
 # read and change every app's data under /var/lib/apps, read what /etc/apps
-# lets the apps group read, and reach the network. It does not get root
-# (keisi-deploy does its database work as `apps`, never as root, so files an
-# app leaves behind cannot steer it), a shell over ssh, or any other command.
+# lets the apps group read, read the other apps' keys from their processes'
+# environment, and reach the network. With services.keisi.perAppUsers it
+# runs as that app's own user, app-<app>, instead: it reaches that app's data
+# and keys (and what services.keisi.dataWriters share with it), not another
+# app's, and still the network and what the box serves on loopback. Either
+# way it does not get root (keisi-deploy does its database work as the
+# app's user, never as root, so files an app leaves behind cannot steer it),
+# a shell over ssh, or any other command.
 # The `deploy` user and keisi.adminKeys are unchanged: `nixos-rebuild
 # --target-host` still uses them.
 #

@@ -5,7 +5,9 @@
 # One templated systemd unit (`app@<name>`) runs any app the deploy tool drops
 # in; Caddy routes to each app's unix socket. Adding an app needs NO rebuild of
 # this box — it just deploys a binary (keisi-deploy) and, on a shared box, gets a
-# subdomain automatically via the wildcard vhost.
+# subdomain automatically via the wildcard vhost. (Except with perAppUsers: an
+# app's user is declared when the box is built, so a new app is added to
+# `apps` and the box rebuilt before its first deploy.)
 #
 #   shared dev/staging box:  services.keisi = { env = "staging"; wildcardDomain = "keisi.co"; dnsProvider = "digitalocean"; };
 #   dedicated prod box:      services.keisi = { env = "prod"; domains.kirkpatrick = "kirkpatrick.app"; };
@@ -23,6 +25,21 @@ let
   appLabel =
     "{http.request.host.labels.${toString (builtins.length (lib.splitString "." cfg.wildcardDomain))}}";
   host = name: "${name}.${cfg.wildcardDomain}";
+
+  # services.keisi.perAppUsers: app <name> runs as app-<name>.
+  perApp = cfg.perAppUsers;
+  appUser = name: "app-${name}";
+
+  # services.keisi.dataWriters: run by app@<app> as app-<app> (see the
+  # drop-in below). find never follows symlinks; chmod is given what find
+  # saw, and if the app swaps that for a symlink in between, the chmod
+  # still runs as app-<app> and changes nothing the app could not.
+  shareData = pkgs.writeShellScript "keisi-share-data" ''
+    dir=/var/lib/apps/$1
+    ${pkgs.findutils}/bin/find "$dir" -xdev -user "$(${pkgs.coreutils}/bin/id -u)" \( \
+      \( -type d ! -perm -2070 -exec ${pkgs.coreutils}/bin/chmod g+rwxs {} + \) -o \
+      \( -type f ! -perm -0060 -exec ${pkgs.coreutils}/bin/chmod g+rw {} + \) \)
+  '';
   mailHost = host mp.uiHost;
   restricted = rc.addresses != [ ];
   caddyAdminSocket = "/run/caddy/admin.sock";
@@ -163,14 +180,18 @@ in
 
     package = mkOption {
       type = types.package;
-      default = pkgs.callPackage ../pkgs/keisi-deploy.nix {
+      default = pkgs.callPackage ../pkgs/keisi-deploy.nix ({
         # pg_dump for the pre-swap snapshot of a PostgreSQL app: the server's
         # own version, and only on a box that runs PostgreSQL at all — a
         # SQLite-only box's keisi-deploy gains no dependency.
         postgresqlPackage =
           if cfg.postgres.databases != [ ] then config.services.postgresql.finalPackage else null;
-      };
-      defaultText = lib.literalExpression "pkgs.callPackage ../pkgs/keisi-deploy.nix { postgresqlPackage = …; }";
+      } // optionalAttrs cfg.perAppUsers {
+        # Data work as app-<app>; apps without a user refused.
+        perAppUsers = true;
+        apps = cfg.apps;
+      });
+      defaultText = lib.literalExpression "pkgs.callPackage ../pkgs/keisi-deploy.nix { postgresqlPackage = …; perAppUsers = …; apps = …; }";
       description = "The keisi-deploy package (replaceable in tests).";
     };
 
@@ -184,6 +205,79 @@ in
         deploy these and no others; the list is fixed when the box is built.
         Must include every app in `domains` (the default is exactly those).
         Apps reached only through the wildcard vhost have to be listed here.
+      '';
+    };
+
+    perAppUsers = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Run every app as a user of its own instead of the shared `apps` user.
+
+        Off (the default), every app@ instance runs as `apps`: any app can
+        read and change every other app's data under /var/lib/apps, read
+        every other app's keys from /proc/<pid>/environ, and reach anything
+        else that runs as `apps`.
+
+        On:
+        - each app in `apps` gets a system user and group `app-<name>`,
+          declared when the box is built; `apps` itself is no longer
+          declared. An app that is not in `apps` has no user: keisi-deploy
+          refuses it, and adding an app now needs a rebuild of the box
+          first;
+        - app@<name> runs as app-<name>, may write /var/lib/apps/<name>
+          only, and sees no other user's processes (ProtectProc=invisible);
+        - /var/lib/apps/<name> and /run/apps/<name> belong to app-<name>
+          (0750); /var/lib/apps and /etc/apps are root's, 0711, so an app
+          finds its own directory but cannot list the others;
+        - keisi-deploy (backups, pg_dump), keisi-stage (load, reset, the
+          sandboxed scrub and seed) and the PostgreSQL peer map use the
+          app's own user;
+        - Caddy's unit gets every app-<name> group, for the sockets in
+          /run/apps/<name>, and its unit cannot see /var/lib/apps at all.
+
+        Not separated by this: the binaries under /opt/apps (world-readable),
+        the network, and what the box serves on loopback to everyone
+        (Mailpit's SMTP, RustFS, the PostgreSQL socket: those are guarded by
+        their own credentials and the peer map).
+
+        Switching it on (or off) restarts every app@ instance, and on its
+        first start as its new user systemd changes the owner of everything
+        under that app's /var/lib/apps/<name>. Switching back off is the way
+        back: the same happens in reverse, to `apps`. Anything the host
+        runs as `apps` itself (a Litestream or backup unit, a tmpfiles rule,
+        an admin wrapper) must move to another user in the same change; see
+        `dataWriters`.
+      '';
+    };
+
+    dataWriters = mkOption {
+      type = types.attrsOf (types.listOf types.str);
+      default = { };
+      example = { purse = [ "litestream" ]; };
+      description = ''
+        Users (not an app's own) that may read and write an app's data
+        directory, /var/lib/apps/<app>: a Litestream or a nightly
+        `sqlite3 .backup` running as a user of its own. Requires
+        `perAppUsers`, and each user must be declared on the box.
+
+        Each user joins the group app-<app>. That app's directory becomes
+        2770 (group-writable, and setgid so that what the users create there
+        belongs to group app-<app>), and at each start of app@<app>,
+        before and after the app itself starts, everything in it that the
+        app owns is made group-readable and -writable (directories also
+        setgid), as app-<app>, never as root. That covers the database the
+        app created on its first start, and a Litestream directory carried
+        over from when Litestream ran as `apps`: no manual step.
+
+        A user's unit must be restarted to pick up a group it was just given
+        (a switch that also changes the unit does so). Run such units with
+        UMask=0007, so what they create (Litestream's `.<app>.db-litestream`
+        directory) is the app's to change as well. SQLite gives `-wal` and
+        `-shm` the database's own mode, so they stay writable by both.
+
+        Caddy is in the same group (for the socket) but cannot see
+        /var/lib/apps (perAppUsers). Apps not listed keep 0750.
       '';
     };
 
@@ -396,10 +490,11 @@ in
   };
 
   config = mkIf cfg.enable (mkMerge [
-    {
+    (mkIf (!perApp) {
       # ── One shared, sandboxed runtime user for all app instances ─────────
       # (On a shared dev box this trades per-app isolation for simplicity; a
-      # prod box runs a single app, so `apps` effectively IS that app's user.)
+      # prod box runs a single app, so `apps` effectively IS that app's user.
+      # services.keisi.perAppUsers gives each app its own, below.)
       users.users.apps = { isSystemUser = true; group = "apps"; };
       users.groups.apps = { };
       users.users.caddy.extraGroups = [ "apps" ]; # so Caddy can reach the sockets
@@ -409,7 +504,106 @@ in
         "d /var/lib/apps 0750 apps apps -"
         "d /etc/apps     0750 root apps -"
       ];
+    })
 
+    # ── services.keisi.perAppUsers: a user and group per app ───────────────
+    (mkIf perApp {
+      users.users = lib.listToAttrs (map (app: nameValuePair (appUser app) {
+        isSystemUser = true;
+        group = appUser app;
+        description = "keisi app ${app}";
+      }) cfg.apps)
+      # services.keisi.dataWriters: each writer joins its apps' groups.
+      // lib.zipAttrsWith (_: groups: { extraGroups = lib.concatLists groups; })
+        (lib.concatLists (mapAttrsToList (app: users: map (u: { ${u} = [ (appUser app) ]; }) users) cfg.dataWriters));
+      users.groups = lib.listToAttrs (map (app: nameValuePair (appUser app) { }) cfg.apps);
+
+      # Root's, and 0711: each app user may pass through to its own
+      # directory (/var/lib/apps/<app>, 0750, made by its unit), but none may
+      # list the others or create anything here. The same for /etc/apps,
+      # where the env files stay root's (0400: systemd reads them before it
+      # drops to the app's user); a file there that one app must read
+      # itself is made root:app-<app>, 0640, by whoever writes it.
+      systemd.tmpfiles.rules = [
+        "d /opt/apps     0755 root root -"
+        "d /var/lib/apps 0711 root root -"
+        "d /etc/apps     0711 root root -"
+      ];
+
+      # Caddy reaches each app's sockets (/run/apps/<app>, 0750, and the
+      # sockets in it, 0770: app@'s UMask) through that app's group. The
+      # groups are given to its unit rather than its user, so that a new app
+      # (a changed list) changes the unit and restarts Caddy with the new
+      # group; a running process does not pick up a group it was just added
+      # to. The same groups would open the app's data directory (0750, or
+      # 2770 with dataWriters) to Caddy, which never needs it: its unit
+      # cannot see /var/lib/apps at all. What Caddy can still read through
+      # them is anything else a host gives an app's group (a file in
+      # /etc/apps made root:app-<app>, say).
+      systemd.services.caddy = mkIf config.services.caddy.enable {
+        serviceConfig = {
+          SupplementaryGroups = map appUser cfg.apps;
+          InaccessiblePaths = [ "-/var/lib/apps" ];
+        };
+      };
+
+      assertions = [
+        {
+          assertion = lib.all (app: builtins.match "[a-z][a-z0-9-]*" app != null && builtins.stringLength (appUser app) <= 31) cfg.apps;
+          message = "services.keisi.perAppUsers: each app's user is app-<name>, so each name in services.keisi.apps must be lower-case letters, digits and '-', start with a letter, and be at most 27 characters (a user name is at most 31).";
+        }
+        {
+          assertion = lib.all (app: builtins.elem app cfg.apps) (builtins.attrNames cfg.dataWriters);
+          message = "services.keisi.dataWriters: each app must be in services.keisi.apps.";
+        }
+        {
+          # (This module adds the group to users.users.<name>, so the name
+          # alone is always there: look for a user someone declared.)
+          assertion = lib.all (u: let d = config.users.users.${u}; in d.isSystemUser || d.isNormalUser)
+            (lib.concatLists (builtins.attrValues cfg.dataWriters));
+          message = "services.keisi.dataWriters: each user must be declared on the box (users.users.<name>, or by the module that runs it).";
+        }
+        {
+          assertion = lib.all (u: u != "root" && u != "apps" && !(lib.hasPrefix "app-" u)) (lib.concatLists (builtins.attrValues cfg.dataWriters));
+          message = "services.keisi.dataWriters: a writer is a user of its own (litestream, say), never root, `apps` or an app's user (app-<name>).";
+        }
+      ];
+    })
+
+    # ── services.keisi.dataWriters: the app's directory group-writable ─────
+    # A drop-in for each of these apps' instances only (app@<app>.service.d).
+    #
+    # StateDirectoryMode: systemd applies it to /var/lib/apps/<app> at every
+    # start, and its recursive change of owner (below) keeps each file's
+    # mode bits, setgid included (systemd's exec-invoke.c: path_chown_recursive
+    # with mask 07777 unless DynamicUser). The setgid bit makes what a
+    # writer creates there belong to group app-<app>.
+    #
+    # shareData, as app-<app> (the unit's own User=, not "+": root never
+    # touches the tree), before the app starts and again once it is healthy:
+    # everything app-<app> owns there becomes group-readable and -writable
+    # (directories also setgid). Before: what was carried over (from a
+    # Litestream that ran as `apps`, files chowned to app-<app> but 0640)
+    # and a database keisi-stage or a restore put in place. After: the
+    # database the app made on its first start (SQLite makes it 0644, less
+    # the UMask: 0640). A file another user owns is left alone; that user's
+    # UMask decides. The `-`: a failure is logged, never fails the app.
+    (mkIf (cfg.dataWriters != { }) {
+      assertions = [{
+        assertion = perApp;
+        message = "services.keisi.dataWriters needs services.keisi.perAppUsers: without it every app, and anything given its data, is the one `apps` user.";
+      }];
+      systemd.services = lib.mapAttrs' (app: _: nameValuePair "app@${app}" {
+        overrideStrategy = "asDropin";
+        serviceConfig = {
+          StateDirectoryMode = "2770";
+          ExecStartPre = [ "-${shareData} %i" ];
+          ExecStartPost = [ "-${shareData} %i" ];
+        };
+      }) cfg.dataWriters;
+    })
+
+    {
       assertions = [{
         assertion = lib.all (app: builtins.elem app cfg.apps) (builtins.attrNames cfg.domains);
         message = "services.keisi.apps must include every app in services.keisi.domains.";
@@ -435,6 +629,15 @@ in
             ${pkgs.systemd}/bin/systemctl start "app@$app.service" --no-block
           done
         '';
+        # perAppUsers: this unit differs with the option on (and with each
+        # set of dataWriters), so a switch that turns the option on or off,
+        # or changes dataWriters, runs it again and starts every deployed
+        # app. That matters for the apps whose dataWriters drop-in
+        # (app@<app>.service.d) goes away in the switch: switch-to-
+        # configuration takes an instance whose drop-ins are all removed for
+        # a removed unit and only stops it. Starting the others is a no-op.
+        restartTriggers = lib.optional perApp
+          (builtins.toJSON { perAppUsers = true; inherit (cfg) dataWriters; });
       };
 
       # ── The templated per-app unit (enabled per instance by keisi-deploy) ───
@@ -468,8 +671,12 @@ in
             echo "keisi-health-gate: $sock never answered /healthz" >&2
             exit 1
           ''} %i";
-          User = "apps";
-          Group = "apps";
+          # perAppUsers: app-<name>. systemd resolves specifiers in User= and
+          # Group= (load-fragment.c, config_parse_user_group_compat:
+          # unit_full_printf), so the template names each instance's user;
+          # the user must exist when the instance starts.
+          User = if perApp then "app-%i" else "apps";
+          Group = if perApp then "app-%i" else "apps";
           UMask = "0007"; # socket is group-accessible so Caddy can connect
           # Run from the app's state dir so relative paths (an app's "data"
           # dir, a default sqlite filename) land somewhere writable instead
@@ -484,6 +691,15 @@ in
           ];
           RuntimeDirectory = "apps/%i"; # /run/apps/<app>/
           RuntimeDirectoryMode = "0750";
+          # Owned by User=/Group=. When it already exists with another owner
+          # (switching perAppUsers on or off), systemd changes the owner of
+          # everything in it first. systemd.exec(5), on RuntimeDirectory=,
+          # StateDirectory= and the rest: "If the specified directories
+          # already exist and their owning user or group do not match the
+          # configured ones, all files and directories below the specified
+          # directories as well as the directories themselves will have
+          # their file ownership recursively changed to match what is
+          # configured."
           StateDirectory = "apps/%i"; # /var/lib/apps/<app>/
           StateDirectoryMode = "0750";
 
@@ -493,7 +709,7 @@ in
           PrivateDevices = true;
           ProtectSystem = "strict";
           ProtectHome = true;
-          ReadWritePaths = [ "/var/lib/apps" ];
+          ReadWritePaths = [ (if perApp then "/var/lib/apps/%i" else "/var/lib/apps") ];
           CapabilityBoundingSet = "";
           RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
           SystemCallFilter = [ "@system-service" ];
@@ -503,6 +719,10 @@ in
           ProtectKernelTunables = true;
           ProtectKernelModules = true;
           ProtectControlGroups = true;
+          # perAppUsers: other users' processes are not even listed in /proc
+          # (their environment, with their keys, is closed to another uid
+          # anyway).
+          ProtectProc = mkIf perApp "invisible";
           Restart = "always";
           RestartSec = 2;
         };
@@ -573,9 +793,9 @@ in
 
     # ── Caddy's admin API off TCP where Caddy is the gate ──────────────────
     # By default Caddy's admin API listens on localhost:2019, and anything on
-    # the box (every app, as `apps`) could POST a new config there: drop the
-    # restricted-client routes or the Mailpit password. On a box that gates
-    # clients (restrictedClients) or serves Mailpit, it is a unix socket in
+    # the box (every app, whatever its user) could POST a new config there:
+    # drop the restricted-client routes or the Mailpit password. On a box
+    # that gates clients (restrictedClients) or serves Mailpit, it is a unix socket in
     # Caddy's own 0700 runtime directory instead, mode 0200 (Caddy's
     # default for a socket): only Caddy (its ExecReload) and root reach it.
     # Other boxes are left as they were.

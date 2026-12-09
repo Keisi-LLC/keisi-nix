@@ -28,9 +28,12 @@ in
         as in `app@<name>`, and gets:
 
         - a database `<name>` owned by a role `<name>` (never a superuser);
-        - permission for the shared `apps` OS user to log in as that role, and
-          only that role, over the unix socket — peer authentication through
-          an ident map, so there is no password to store or rotate;
+        - permission for the app's OS user to log in as that role, and only
+          that role, over the unix socket — peer authentication through an
+          ident map, so there is no password to store or rotate. The OS user
+          is the shared `apps` (every listed role is then open to every app
+          on the box), or with services.keisi.perAppUsers the app's own
+          `app-<name>`, which may be this role and no other;
         - `APP_DATABASE_URL=postgres:///<name>?host=/run/postgresql&user=<name>`
           in `app@<name>`, and an ordering after PostgreSQL.
 
@@ -149,10 +152,17 @@ in
   };
 
   config = mkIf (cfg.enable && pg.databases != [ ]) {
-    assertions = [{
-      assertion = !(lib.any (db: lib.elem db [ "postgres" "template0" "template1" ]) pg.databases);
-      message = "services.keisi.postgres.databases: postgres, template0 and template1 are PostgreSQL's own databases, not apps.";
-    }];
+    assertions = [
+      {
+        assertion = !(lib.any (db: lib.elem db [ "postgres" "template0" "template1" ]) pg.databases);
+        message = "services.keisi.postgres.databases: postgres, template0 and template1 are PostgreSQL's own databases, not apps.";
+      }
+      {
+        # The peer map names app-<db>, which exists for these apps only.
+        assertion = !cfg.perAppUsers || lib.all (db: builtins.elem db cfg.apps) pg.databases;
+        message = "services.keisi.postgres.databases: with services.keisi.perAppUsers, each database is an app in services.keisi.apps (its user, app-<name>, logs in as it).";
+      }
+    ];
 
     services.postgresql = {
       enable = true;
@@ -166,12 +176,14 @@ in
       ensureDatabases = pg.databases;
       ensureUsers = map (db: { name = db; ensureDBOwnership = true; }) pg.databases;
 
-      # Who may be whom. Apps all run as the one OS user `apps`, which is not
-      # the name of any database role, so plain peer authentication would
-      # refuse them. This map lets `apps` — and nobody else — log in as
-      # exactly the listed roles, each to its own database. pg_hba takes the
-      # first line that matches, so an OS user that is not in the map is
-      # refused here rather than falling through to a looser rule.
+      # Who may be whom. Apps run as the one OS user `apps`, or with
+      # services.keisi.perAppUsers each as app-<name>; neither is the name
+      # of a database role, so plain peer authentication would refuse them.
+      # This map lets `apps` log in as exactly the listed roles, or each
+      # app-<name> as its own role <name> and no other — and nobody else as
+      # any of them — each to its own database. pg_hba takes the first line
+      # that matches, so an OS user that is not in the map is refused here
+      # rather than falling through to a looser rule.
       #
       # These lines go above the nixpkgs defaults, which stay: `postgres`
       # (root's way in, via `sudo -u postgres psql`) and same-name peer
@@ -183,7 +195,7 @@ in
         pg.databases;
       identMap = concatMapStrings
         (db: ''
-          keisi apps "${db}"
+          keisi ${if cfg.perAppUsers then "app-${db}" else "apps"} "${db}"
         '')
         pg.databases;
 

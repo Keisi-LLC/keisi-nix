@@ -45,11 +45,14 @@
 # That is the ceiling on credentials that leave the box (presigned links,
 # per-account keys handed to phones; Forge may reach s3.<domain>).
 #
-# On the box itself this is not separation: every app runs as the shared
-# `apps` user and can read every other app's env file through systemd's
-# environment of its process. Real separation between apps waits for apps
-# to get users of their own (before any production use; this module is for
-# dev servers).
+# Each env file is root's, 0400, in a directory that is root's, 0700
+# (made under umask 077); systemd reads it, as root, when app@<app> starts.
+# No app opens it. What an app could still read is the environment systemd
+# handed another app's process, /proc/<pid>/environ: with the shared `apps`
+# user every app can read every other app's keys there, so on the box this
+# is not separation between apps. With services.keisi.perAppUsers it is:
+# each app runs as its own user, which cannot read another uid's environ,
+# and with ProtectProc=invisible does not even see its processes.
 #
 # An app dropped from `apps` loses its env file and its user is disabled at
 # the next run (switch or boot); its bucket and data stay.

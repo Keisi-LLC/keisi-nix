@@ -5,14 +5,15 @@
 # again. For the staging box (keisi-home) only.
 #
 #   (Studio) keisi-infra tools/keisi-stage-copy <app>
-#              ssh deploy@keisi-ovh:  VACUUM INTO, as apps → stdout
+#              ssh deploy@keisi-ovh:  VACUUM INTO, as the app's user → stdout
 #              local: PRAGMA integrity_check, SHA-256
 #              ssh deploy@keisi-home: sudo keisi-stage-load <app> <sha256> < copy
 #
 #   keisi-stage-load <app> <sha256>   (root; pkgs/keisi-stage.sh says how)
 #     check the upload (size, SHA-256, integrity) in a root-only directory
 #     → marker /var/lib/keisi-staging/prodcopy-<app> → mask (runtime) and stop app@<app>
-#     → `<live binary> staging-scrub <copy>` as apps, no network, the copy
+#     → `<live binary> staging-scrub <copy>` as the app's user (`apps`, or
+#       app-<app> with services.keisi.perAppUsers), no network, the copy
 #       still in the root-only directory (bound into the unit) → VACUUM
 #     → into place (previous db kept in stage-previous/) → unmask, start, health-gated
 #   keisi-stage-reset <app>           (root)
@@ -80,6 +81,7 @@ let
     markerDir = rc.prodCopyDir;
     shipLockDir = lib.optionalString (config.keisi.shipKeys != [ ]) "/var/lib/keisi-ship";
     mailpitPurge = keisiCfg.mailpit.enable && rc.addresses != [ ];
+    perAppUsers = keisiCfg.perAppUsers;
   };
 
   # The tailnet is the only way in; loopback is harmless.
