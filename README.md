@@ -4,7 +4,7 @@ The reusable half of the deploy story. NixOS defines the **boxes**
 declaratively; a tiny deploy tool (`keisi-deploy`) ships **app binaries** onto
 them. One shared box serves every dev/staging app at `<app>.keisi.co`;
 dedicated boxes serve promoted apps at their own TLD. Adding an app needs **no
-box rebuild**.
+box rebuild** (unless the box runs [per-app users](#per-app-users-serviceskeisiperappusers)).
 
 > **Status:** target-state, **not yet piloted** — no `nix flake check` on a
 > real box. Review-grade; `TODO(you)` marks every value only you know. This
@@ -30,6 +30,8 @@ can pin it. Lives here only as the authoring home.
 | `checks.<sys>.keisi-stage-guard` | `keisi.stagingCopy` refuses to evaluate on a production box (evaluation only) |
 | `checks.<sys>.rustfs` | NixOS VM test of `services.keisi.rustfs` and `services.keisi.listeners`: RustFS on loopback with keys made on the box, each app's bucket, bucket-scoped user and env file, a real `app@` start reading it, S3 and STS through Caddy (the user's and the session policy enforced, no anonymous access, no admin API), a dropped app disabled, RustFS down and a reboot, the second listener refused to restricted clients (IPv4, IPv6, uppercase Host), and apps using neither left on the plain template (needs KVM) |
 | `checks.<sys>.postgres` | NixOS VM test of `services.keisi.postgres` beside a SQLite app, `keisi-deploy`'s pre-swap `pg_dump`, and the backups against a MinIO node: first-boot stanza, full backup and dump, encrypted WAL archiving, and the check passing when healthy and failing on a down bucket or a stale backup (needs KVM) |
+| `checks.<sys>.per-app-users` | NixOS VM test of `services.keisi.perAppUsers` and `dataWriters`: a box switched on and back off with data and a running Litestream, each app kept from the other's files, processes, environment and socket, keisi-deploy's backup, rollback and refusals as the app's user (needs KVM) |
+| `checks.<sys>.keisi-stage-per-app-users`, `….postgres-per-app-users` | the `keisi-stage` and `postgres` tests with `perAppUsers` on; `rustfs` runs with it on, the others with it off (needs KVM) |
 | `templates.app` | `nix flake init -t …#app` — a Go app repo's deploy layer (no per-repo Nix) |
 | `templates.infra` | `…#infra` — the box fleet (shared keisi.co + a prod host example) |
 
@@ -88,8 +90,10 @@ The key gets no shell, pty, forwarding, scp or sftp (`restrict` plus a
 `Match User ship` ForceCommand). A leaked ship key can still deploy a binary
 of its holder's choosing to a listed app, and record it as any commit. That binary runs as `apps`, which
 every app on the box shares, so it can read and change every app's data and
-reach the network; it cannot get root. keisi-deploy does its database
-backup as `apps` (`setpriv`), never as root, so symlinks an app leaves under
+reach the network; it cannot get root. With `services.keisi.perAppUsers` it
+runs as `app-<app>` instead and reaches that app's data only (and still the
+network). keisi-deploy does its database backup as the app's user
+(`setpriv`), never as root, so symlinks an app leaves under
 `/var/lib/apps` cannot steer it. `services.keisi.apps`
 lists the apps a box serves (default: the names in `domains`; wildcard-only
 apps must be added). Nothing changes until `keisi.shipKeys` is set; `deploy`
@@ -122,7 +126,7 @@ ssh deploy@keisi-home sudo keisi-stage-load <app> <sha256> < <app>.db
   root-only work dir under /var/lib/keisi-stage: size cap, SHA-256, PRAGMA integrity_check (read-only, -safe)
   → marker /var/lib/keisi-staging/prodcopy-<app> (loaded=…, expires=…; Caddy refuses Forge while it exists)
   → mask app@<app> for this boot (nothing restarts it meanwhile), stop it
-  → `<live binary> staging-scrub <copy>` as apps in a transient unit: no network, the copy
+  → `<live binary> staging-scrub <copy>` as the app's user in a transient unit: no network, the copy
     still in the root-only dir (bound in), nothing else writable, the app's env file and
     APP_ENV plus APP_STAGING=1; it must exit 0 AND print `staging-scrub: ok` last on stdout;
     then VACUUM, rollback mode
@@ -213,6 +217,63 @@ Injected env: `APP_ADDR` (the socket), `APP_DB`, `APP_ENV` (`staging`|`prod`),
 `APP_TRUSTED_PROXY=true`. Apps listen on `APP_ADDR` (unix when it's a path).
 An app listed in `services.keisi.postgres.databases` also gets
 `APP_DATABASE_URL` — see below.
+
+## Per-app users (`services.keisi.perAppUsers`)
+
+Off by default: every `app@` instance runs as the one `apps` user, so any app
+can read and change every other app's data and read every other app's keys
+from `/proc/<pid>/environ`. On:
+
+```nix
+services.keisi.perAppUsers = true;
+services.keisi.dataWriters.purse = [ "litestream" ];   # only if something else writes an app's data
+```
+
+- **Users.** Each app in `services.keisi.apps` gets a system user and group
+  `app-<app>` (the name must be a valid user name of at most 31 characters).
+  `apps` is no longer declared. An app not in the list has no user, so
+  keisi-deploy refuses it before touching anything: **adding an app needs a
+  rebuild of the box first.**
+- **What it separates.** `app@<app>` runs as `app-<app>`, may write
+  `/var/lib/apps/<app>` only, and sees no other user's processes
+  (`ProtectProc=invisible`). `/var/lib/apps/<app>` and `/run/apps/<app>`
+  are the app's (0750); `/var/lib/apps` and `/etc/apps` are root's, 0711
+  (an app reaches its own directory but cannot list the others); the env
+  files stay root's, read by systemd. keisi-deploy's backups and `pg_dump`,
+  keisi-stage's load, reset and sandboxed scrub and seed, and the PostgreSQL
+  peer map use the app's user.
+- **What it does not.** The binaries under `/opt/apps` (world-readable), the
+  network, and what the box serves to everyone on loopback (Mailpit's SMTP,
+  RustFS, the PostgreSQL socket: guarded by their own credentials and the
+  peer map).
+- **Caddy.** Its unit gets every `app-<app>` as a supplementary group, so it
+  reaches each `/run/apps/<app>` socket (the second listener's too), and
+  `/var/lib/apps` is made inaccessible to it, so the group gives it no
+  app's data. It can still read the files in `/run/apps/<app>`, which hold
+  only the sockets.
+- **The switch.** Turning it on (or off) restarts every `app@` instance. On
+  its first start as a new user, systemd changes the owner of everything
+  under `/var/lib/apps/<app>` to that user (systemd.exec(5),
+  `StateDirectory=`: "If the specified directories already exist and their
+  owning user or group do not match the configured ones, all files and
+  directories below the specified directories as well as the directories
+  themselves will have their file ownership recursively changed").
+  Switching back off is the way back, to `apps`. An app that is stopped at
+  the switch is changed at its next start.
+- **Your own uses of `apps`.** Anything the host itself runs as `apps` (a
+  Litestream or backup unit, a tmpfiles rule pre-making an app's directory
+  as `apps`, an admin wrapper) must move in the same change. A tmpfiles
+  rule that owns `/var/lib/apps/<app>` as `apps` would also stop the
+  recursive change above. A unit that has to write an app's data runs as a
+  user of its own, listed in `dataWriters.<app>`: it joins `app-<app>`, the
+  app's directory becomes 2770 (setgid), and at each start of `app@<app>`
+  everything the app owns there is made group-writable, as the app, so a
+  Litestream directory left from `apps` needs no manual step. Run such a
+  unit with `UMask=0007`, and restart it once after it is first added to the
+  group.
+
+`checks.<sys>.per-app-users` switches a box with live data and a running
+Litestream on and back off and checks each of these.
 
 ## Shared vs dedicated box
 
@@ -329,8 +390,11 @@ gives each account a key of its own that way.
 - **STS.** The app's user is its `AssumeRole` parent, so temporary keys are
   that user's policy narrowed by the session policy: at most the app's
   bucket, even if the app sends no session policy. That caps what keys and
-  links that leave the box can open. Between apps on the box it is not
-  separation: they all run as `apps`. That waits for per-app users.
+  links that leave the box can open. Between apps on the box it is
+  separation only with `perAppUsers`: otherwise they all run as `apps` and
+  each can read the others' keys from `/proc/<pid>/environ`. The env file
+  itself is root's either way (systemd reads it before dropping to the
+  app's user).
 - **Dropping an app** from `apps` removes its env file and disables its user
   at the next switch or boot; its bucket and data stay.
 - **RustFS down.** `keisi-rustfs-apps` waits a minute for RustFS, then fails
@@ -352,7 +416,8 @@ services.keisi.postgres.databases = [ "kirkpatrick" ];
 ```
 
 For each name this creates a database and an owning role of that name (not a
-superuser), lets the shared `apps` OS user log in as that role and no other
+superuser), lets the shared `apps` OS user (`app-<name>` with
+`perAppUsers`) log in as that role and no other
 (peer authentication through an ident map), and gives `app@<name>`:
 
 ```
@@ -361,8 +426,9 @@ APP_DATABASE_URL=postgres:///<name>?host=/run/postgresql&user=<name>
 
 so the app needs no secret to find its database. On a shared box (keisi-home)
 every app runs as `apps`, so every app there can log in as every listed role,
-just as each can open every other app's SQLite file; per-app users (the
-handbook plan's 2.3) close both. That variable, and an
+just as each can open every other app's SQLite file; `perAppUsers` (the
+handbook plan's 2.3) closes both, and then requires every database to be an
+app in `services.keisi.apps`. That variable, and an
 ordering after PostgreSQL, arrive in a per-instance drop-in
 (`app@<name>.service.d/`). The shared `app@` template is not touched, so
 unlisted apps keep their exact unit and are not restarted — SQLite and
@@ -380,9 +446,9 @@ PostgreSQL apps can share a box.
 | `maxConnections` | `40` | |
 
 `keisi-deploy` takes its pre-swap snapshot of such an app with `pg_dump -Fc`
-into `/var/lib/apps/<app>/backups/<app>-<ts>.dump` (owned by `apps`, 0600,
-written as `apps` like the SQLite snapshot), pruned like the SQLite ones. It
-logs in as the app's own role through the `apps` peer map, not as the
+into `/var/lib/apps/<app>/backups/<app>-<ts>.dump` (owned by the app's user,
+0600, written as that user like the SQLite snapshot), pruned like the SQLite
+ones. It logs in as the app's own role through the peer map, not as the
 superuser. A failed dump is a loud warning, not a failed deploy — the same contract
 as the SQLite snapshot.
 
