@@ -2,16 +2,34 @@
 
 # keisi-ship's way onto the box: the `ship` user, and nothing more.
 #
-# keisi-ship (tools/keisi-ship in keisi-infra) runs on the operator's Mac and
-# connects as `ship` with a key that can do exactly one thing: hand a release
-# binary to keisi-deploy for one of this box's apps.
+# keisi-ship (tools/keisi-ship in keisi-infra) runs on the operator's Macs and
+# connects as `ship` with a key that can do exactly two things: hand a release
+# binary to keisi-deploy for one of this box's apps, and ask which commit is
+# live there.
 #
-#   ssh ship@box '<app> <sha256>' < <app>.bin
+#   ssh ship@box 'live <app>'                     (as ship, no sudo, no stdin:
+#        ─► keisi-live <app> <commit> <tag> <when> | none | unknown)
+#   ssh ship@box '<app> <sha256> <commit> <tag> <expect>' < <app>.bin
+#   ssh ship@box '<app> <sha256>' < <app>.bin     (legacy: no record)
 #
-#   sshd ─ forced command ─► keisi-receive        (as ship: checks the request)
-#        ─ sudo, one rule ─► keisi-ship-deploy    (as root: reads stdin into a
-#                            root-only temp dir, checks the SHA-256)
+#   sshd ─ forced command ─► keisi-receive        (as ship: checks the request,
+#                            answers `live` itself)
+#        ─ sudo, one rule ─► keisi-ship-deploy    (as root: under the app's lock,
+#                            refuses (76) unless the state is <expect>; reads
+#                            stdin into a root-only temp dir, checks the SHA-256)
 #        ─ systemd-run ────► keisi-deploy <app> <file>, in unit keisi-deploy-<app>
+#        ─ on exit 0 ──────► /var/lib/keisi-ship-live/<app>, written by root:
+#                            <commit> <tag> <when> <release> <sha256>
+#
+# The live record is the base of the operator's code review, so only the ship
+# key (through keisi-ship-deploy) and root write it; its commit and tag come
+# from the ship request only, never from the binary, GitHub or the apps. Its
+# state is the recorded commit only while `readlink /opt/apps/<app>/current`
+# is still the recorded <release> and the file there still hashes to the
+# recorded <sha256> (the upload's): a legacy, manual or failed-to-record
+# deploy, or a release file changed in place, makes it `unknown`. `none`
+# means no record and nothing live (no /opt/apps/<app>/current at all): an
+# app deployed before it had a record is `unknown`, not `none`.
 #
 # The ship key gets no shell, no pty, no forwarding and no other command:
 # its authorized_keys lines are `restrict,command="<keisi-receive>"`, and a
@@ -19,13 +37,14 @@
 # `ship` is not in wheel; its only sudo rule is keisi-ship-deploy.
 #
 # What a leaked ship key still gives: it can deploy a binary of its holder's
-# choosing to a listed app. That binary runs as `apps`, the user every app on
-# the box shares, so it can read and change every app's data under
-# /var/lib/apps, read what /etc/apps lets the apps group read, and reach the
-# network. It does not get root (keisi-deploy does its database work as
-# `apps`, never as root, so files an app leaves behind cannot steer it), a
-# shell over ssh, or any other command. The `deploy` user and keisi.adminKeys
-# are unchanged: `nixos-rebuild --target-host` still uses them.
+# choosing to a listed app, and record it as any commit and tag it likes.
+# That binary runs as `apps`, the user every app on the box shares, so it can
+# read and change every app's data under /var/lib/apps, read what /etc/apps
+# lets the apps group read, and reach the network. It does not get root
+# (keisi-deploy does its database work as `apps`, never as root, so files an
+# app leaves behind cannot steer it), a shell over ssh, or any other command.
+# The `deploy` user and keisi.adminKeys are unchanged: `nixos-rebuild
+# --target-host` still uses them.
 #
 # Off until keisi.shipKeys is set.
 
@@ -60,7 +79,9 @@ in
       description = ''
         SSH public keys keisi-ship deploys with, as the `ship` user. Each one
         can only run keisi-receive: hand a binary for one of
-        services.keisi.apps to keisi-deploy. Plain keys only (no options).
+        services.keisi.apps to keisi-deploy (recording its commit in
+        /var/lib/keisi-ship-live), or ask which commit is live. Plain keys
+        only (no options).
         Empty (the default) turns the `ship` user off.
       '';
     };
@@ -109,8 +130,16 @@ in
     users.groups.ship = { };
 
     # Uploads land here (root only), not in /tmp, which may be RAM. Leftovers
-    # from a crash are cleared after a day.
-    systemd.tmpfiles.rules = [ "d /var/lib/keisi-ship 0700 root root 1d" ];
+    # from a crash are cleared after a day. The live records get a directory
+    # of their own, readable by ship (for `live`), written by root only, and
+    # never aged out (keisi-ship-state.nix names it too).
+    systemd.tmpfiles.rules = [
+      "d /var/lib/keisi-ship 0700 root root 1d"
+      # The per-app locks are never aged out: unlinking one while a deploy
+      # holds it would let a second deploy lock a new file and run alongside.
+      "x /var/lib/keisi-ship/*.lock"
+      "d /var/lib/keisi-ship-live 0755 root root -"
+    ];
 
     # Whatever key ship logs in with, and whatever it asks for, it gets
     # keisi-receive and nothing else.
