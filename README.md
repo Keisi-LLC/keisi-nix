@@ -46,22 +46,43 @@ Caddy:  *.keisi.co ─► reverse_proxy unix//run/apps/{subdomain}/app.sock   (n
 
 ### keisi-ship's `ship` user
 
-keisi-ship (keisi-infra `tools/keisi-ship`, run on the operator's Mac) does
+keisi-ship (keisi-infra `tools/keisi-ship`, run on the operator's Macs) does
 not use an admin key. It logs in as `ship`, a non-wheel user whose keys
 (`keisi.shipKeys`) can only run one forced command:
 
 ```
-ssh ship@box '<app> <sha256>' < <app>.bin
-  sshd ─ forced command ─► keisi-receive       as ship: exactly "<app> <64 hex>", <app> in services.keisi.apps
+ssh ship@box '<app> <sha256> <commit> <tag> <expect>' < <app>.bin
+  sshd ─ forced command ─► keisi-receive       as ship: exactly one of the requests below, <app> in services.keisi.apps
        ─ sudo (one rule) ─► keisi-ship-deploy  as root: one deploy per app at a time (75 if busy);
+                                               the app's state must be <expect> (76 if not, nothing read);
                                                reads stdin (512 MiB cap) into a root-only dir under
                                                /var/lib/keisi-ship, checks the SHA-256 (97 if wrong), then
-       ─ systemd-run ────► keisi-deploy <app> <file>, in unit keisi-deploy-<app>
+       ─ systemd-run ────► keisi-deploy <app> <file>, in unit keisi-deploy-<app>; on exit 0
+       ─ record ─────────► /var/lib/keisi-ship-live/<app>: "<commit> <tag> <when> <release>"
+ssh ship@box 'live <app>'                      as ship, no sudo, stdin not read: one line,
+                                               "keisi-live <app> <commit> <tag> <when>", "… none" or "… unknown"
+ssh ship@box '<app> <sha256>' < <app>.bin      legacy (old keisi-ship): deploys, writes no record
 ```
+
+**The live record** is which commit is live on the box, kept on the box so
+every Mac that ships sees the same one; it is the base of the operator's code
+review. Only the ship key (through keisi-ship-deploy) and root write it
+(`/var/lib/keisi-ship-live`, 0755 root, never aged out); it is never derived
+from the binary or from GitHub. An app's state is `none` (no record), the
+recorded commit while `readlink /opt/apps/<app>/current` is still the
+recorded `<release>`, and `unknown` otherwise: after a legacy or manual
+deploy, a record that could not be written, or a malformed record. A deploy
+names the state it expects (`<commit>`, `none` or `unknown`), so a second
+Mac's stale view is refused instead of overwritten. `commit` is 40 lowercase
+hex, `tag` is `vYYYY.MM.DD` or `vYYYY.MM.DD.N`. Exit statuses: 0 live and
+recorded (a failed record write is said loudly but stays 0), 2 refused, 75
+busy, 76 the state is not `<expect>`, 97 upload damaged, anything else
+keisi-deploy's failure (its own 2, 75, 76, 97 and 255 become 1). Writes and
+refusals are in `journalctl -t keisi-ship`.
 
 The key gets no shell, pty, forwarding, scp or sftp (`restrict` plus a
 `Match User ship` ForceCommand). A leaked ship key can still deploy a binary
-of its holder's choosing to a listed app. That binary runs as `apps`, which
+of its holder's choosing to a listed app, and record it as any commit. That binary runs as `apps`, which
 every app on the box shares, so it can read and change every app's data and
 reach the network; it cannot get root. keisi-deploy does its database
 backup as `apps` (`setpriv`), never as root, so symlinks an app leaves under

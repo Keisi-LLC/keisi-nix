@@ -1,11 +1,14 @@
 { pkgs, self, sops-nix }:
 
 # NixOS VM test of the `ship` user (modules/ship.nix): the ship key reaches
-# keisi-deploy for a good upload and can do nothing else.
+# keisi-deploy for a good upload, keeps and reads the live record
+# (/var/lib/keisi-ship-live), and can do nothing else.
 #
 #   nix build .#checks.x86_64-linux.keisi-ship -L
 #
-# keisi-deploy is a stub that records how it was run; the real one is run
+# keisi-deploy is a stub that records how it was run and, when it succeeds,
+# installs a release and points /opt/apps/<app>/current at it as the real one
+# does (on a failure `current` stays where it was); the real one is run
 # directly once, to check it never follows an app's symlinks as root. The
 # real keisi-ship client is tested in keisi-infra (tools/tests/keisi-ship-test.sh).
 
@@ -27,9 +30,24 @@ let
       echo "cgroup=$(cat /proc/self/cgroup)"
     } >"$out/last"
     echo "keisi-deploy: stub deployed $1"
+    rc=$(cat "$out/rc" 2>/dev/null || echo 0)
+    if [ "$rc" = 0 ]; then
+      # Like the real one: releases/<ts>/<app>, then flip current. A fresh
+      # <ts> each time (the real one would reuse a second's directory).
+      base=/opt/apps/$1
+      ts=$(date +%Y%m%d-%H%M%S)
+      while [ -e "$base/releases/$ts" ]; do sleep 0.2; ts=$(date +%Y%m%d-%H%M%S); done
+      install -d "$base/releases/$ts"
+      install -m0755 "$2" "$base/releases/$ts/$1"
+      if [ -e "$out/current-to" ]; then
+        ln -sfn "$(cat "$out/current-to")" "$base/current"
+      else
+        ln -sfn "$base/releases/$ts/$1" "$base/current"
+      fi
+    fi
     rm -f "$2"
     if [ -e "$out/sleep" ]; then sleep "$(cat "$out/sleep")"; fi
-    exit "$(cat "$out/rc" 2>/dev/null || echo 0)"
+    exit "$rc"
   '';
 in
 pkgs.testers.runNixOSTest {
@@ -56,7 +74,7 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
-    import hashlib, shlex
+    import base64, hashlib, re, shlex
 
     box.wait_for_unit("multi-user.target")
     box.wait_for_unit("sshd.service")
@@ -86,6 +104,9 @@ pkgs.testers.runNixOSTest {
     box.succeed("head -c 300000 /dev/urandom >/root/good.bin")
     good_sha = box.succeed("sha256sum </root/good.bin | cut -d' ' -f1").strip()
     assert len(good_sha) == 64
+
+    COMMIT_A, COMMIT_B, COMMIT_C, COMMIT_D = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+    LIVE_DIR = "/var/lib/keisi-ship-live"
 
     with subtest("the ship user is not an admin"):
         groups = box.succeed("id -nG ship").split()
@@ -207,7 +228,7 @@ pkgs.testers.runNixOSTest {
         status, out = ssh(f"other {good_sha}", stdin="/root/good.bin")
         assert status == 3 and "keisi-deploy: stub deployed other" in out, (status, out)
         # ... except the codes keisi-ship reads as "nothing deployed"
-        for code in ["2", "75", "97", "255"]:
+        for code in ["2", "75", "76", "97", "255"]:
             box.succeed(f"echo {code} >/var/lib/keisi-stub/rc")
             status, out = ssh(f"other {good_sha}", stdin="/root/good.bin")
             assert status == 1 and "keisi-deploy: stub deployed other" in out, (code, status, out)
@@ -249,13 +270,262 @@ pkgs.testers.runNixOSTest {
             f"'demo;id' {good_sha}",
             f"demo {good_sha.upper()}",
             f"demo {good_sha} extra",
+            f"demo {good_sha} {COMMIT_A} v2026.12.09",
+            f"demo {good_sha} {COMMIT_A} v2026.12.09 none extra",
+            f"demo {good_sha} {COMMIT_A.upper()} v2026.12.09 none",
+            f"demo {good_sha} {COMMIT_A[:39]} v2026.12.09 none",
+            f"demo {good_sha} {COMMIT_A} 2026.12.09 none",
+            f"demo {good_sha} {COMMIT_A} v2026.12.9 none",
+            f"demo {good_sha} {COMMIT_A} v2026.12.09.1234 none",
+            f"demo {good_sha} {COMMIT_A} v2026.12.09 None",
+            f'demo {good_sha} {COMMIT_A} v2026.12.09 ""',
+            f"demo {good_sha} {COMMIT_A} v2026.12.09 {COMMIT_A[:12]}",
+            f"'demo;id' {good_sha} {COMMIT_A} v2026.12.09 none",
+            f"nope {good_sha} {COMMIT_A} v2026.12.09 none",
         ]:
             status, out = box.execute(f"sudo -u ship /run/wrappers/bin/sudo -n {deploy} {args} </root/good.bin 2>&1")
             assert status == 2 and "keisi-ship-deploy: refused" in out, (args, status, out)
         assert not stub_ran()
         no_temp_dirs()
 
+    def live(app):
+        """`live <app>` over the ship key: exactly one line on stdout, nothing on stderr."""
+        status, out = box.execute(f"ssh {OPTS} -T -i /root/ship_key -- ship@localhost {shlex.quote('live ' + app)} </dev/null 2>/root/live.err")
+        err = box.succeed("cat /root/live.err")
+        assert status == 0 and err == "", (app, status, out, err)
+        assert out.endswith("\n") and out.count("\n") == 1, (app, out)
+        return out[:-1]
+
+    def ship5(app, commit, tag, expect, stdin="/root/good.bin"):
+        return ssh(f"{app} {good_sha} {commit} {tag} {expect}", stdin=stdin)
+
+    def current(app):
+        return box.succeed(f"readlink /opt/apps/{app}/current").strip()
+
+    def record(app):
+        return box.succeed(f"cat {LIVE_DIR}/{app}")
+
+    WHEN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+
+    def assert_live(app, commit, tag):
+        words = live(app).split(" ")
+        assert words[:4] == ["keisi-live", app, commit, tag] and len(words) == 5, words
+        assert WHEN.fullmatch(words[4]), words
+        assert record(app) == f"{commit} {tag} {words[4]} {current(app)}\n", (record(app), current(app))
+
+    with subtest("live record: the directory is root's, and ship cannot write it"):
+        assert box.succeed(f"stat -c '%U %G %a %F' {LIVE_DIR}").strip() == "root root 755 directory"
+        box.fail(f"sudo -u ship touch {LIVE_DIR}/demo")
+        box.fail(f"sudo -u ship ln -s /tmp {LIVE_DIR}/demo")
+        box.fail(f"sudo -u ship mkdir {LIVE_DIR}/x")
+        box.succeed(f"test -z \"$(ls -A {LIVE_DIR})\"")
+
+    with subtest("live: an app with no record is none"):
+        # Earlier (legacy) deploys left `current` in place, but no record.
+        box.succeed("test -L /opt/apps/demo/current")
+        assert live("demo") == "keisi-live demo none"
+        assert live("other") == "keisi-live other none"
+
+    with subtest("a deploy that expects none records commit, tag and time"):
+        reset_stub()
+        status, out = ship5("demo", COMMIT_A, "v2026.12.09", "none")
+        assert status == 0, (status, out)
+        assert "keisi-deploy: stub deployed demo" in out, out
+        assert f"keisi-ship: recorded {COMMIT_A} v2026.12.09 as live for demo" in out, out
+        last = dict(l.split("=", 1) for l in box.succeed("cat /var/lib/keisi-stub/last").splitlines())
+        assert last["sha"] == good_sha and last["args"].startswith("demo /var/lib/keisi-ship/upload."), last
+        assert_live("demo", COMMIT_A, "v2026.12.09")
+        assert re.fullmatch(r"/opt/apps/demo/releases/[0-9]{8}-[0-9]{6}/demo", current("demo")), current("demo")
+        assert box.succeed(f"stat -c '%U %G %a %F' {LIVE_DIR}/demo").strip() == "root root 644 regular file"
+        assert box.succeed(f"ls -A {LIVE_DIR}").split() == ["demo"]  # no temp files left
+        assert live("other") == "keisi-live other none"
+        box.succeed(f"journalctl -t keisi-ship | grep -q 'demo: recorded {COMMIT_A} v2026.12.09'")
+        no_temp_dirs()
+
+    with subtest("a stale expect is refused with 76 before anything is read"):
+        cur, rec = current("demo"), record("demo")
+        for expect in ["none", "unknown", COMMIT_B]:
+            reset_stub()
+            status, out = ship5("demo", COMMIT_B, "v2026.12.10", expect)
+            assert status == 76, (expect, status, out)
+            assert f"keisi-ship: demo's record changed: expected {expect}, it is {COMMIT_A}; nothing deployed" in out, out
+            assert "upload verified" not in out, out
+            assert not stub_ran()
+            assert current("demo") == cur and record("demo") == rec
+            no_temp_dirs()
+        # Not one byte of stdin was read: an upload that would be damaged
+        # still gets 76, not 97.
+        status, out = ship5("demo", COMMIT_B, "v2026.12.10", "none", stdin="/root/bad.bin")
+        assert status == 76, (status, out)
+
+    with subtest("the right expect deploys and moves the record"):
+        reset_stub()
+        status, out = ship5("demo", COMMIT_B, "v2026.12.10.1", COMMIT_A)
+        assert status == 0, (status, out)
+        assert_live("demo", COMMIT_B, "v2026.12.10.1")
+
+    with subtest("a failed deploy leaves the state as it was"):
+        cur, rec = current("demo"), record("demo")
+        for code, want in [("3", 3), ("76", 1)]:
+            reset_stub()
+            box.succeed(f"echo {code} >/var/lib/keisi-stub/rc")
+            status, out = ship5("demo", COMMIT_C, "v2026.12.11", COMMIT_B)
+            assert status == want and "keisi-deploy: stub deployed demo" in out, (code, status, out)
+            assert "recorded" not in out, out
+            assert current("demo") == cur and record("demo") == rec
+            assert_live("demo", COMMIT_B, "v2026.12.10.1")
+
+    with subtest("a legacy deploy writes no record, and the state becomes unknown"):
+        reset_stub()
+        rec = record("demo")
+        status, out = ssh(f"demo {good_sha}", stdin="/root/good.bin")
+        assert status == 0 and "keisi-deploy: stub deployed demo" in out, (status, out)
+        assert "recorded" not in out, out
+        assert record("demo") == rec
+        assert live("demo") == "keisi-live demo unknown"
+        reset_stub()
+        status, out = ship5("demo", COMMIT_C, "v2026.12.11", COMMIT_B)
+        assert status == 76 and f"expected {COMMIT_B}, it is unknown; nothing deployed" in out, (status, out)
+        assert not stub_ran()
+
+    with subtest("expect unknown then deploys and records"):
+        reset_stub()
+        status, out = ship5("demo", COMMIT_C, "v2026.12.11", "unknown")
+        assert status == 0, (status, out)
+        assert_live("demo", COMMIT_C, "v2026.12.11")
+
+    with subtest("current moved by hand: unknown"):
+        cur = current("demo")
+        other = [r for r in box.succeed("ls -d /opt/apps/demo/releases/*/demo").split() if r != cur][0]
+        box.succeed(f"ln -sfn {other} /opt/apps/demo/current")
+        assert live("demo") == "keisi-live demo unknown"
+        box.succeed("rm /opt/apps/demo/current")
+        assert live("demo") == "keisi-live demo unknown"
+        box.succeed(f"ln -sfn {cur} /opt/apps/demo/current")
+        assert_live("demo", COMMIT_C, "v2026.12.11")
+
+    with subtest("a malformed record: unknown"):
+        rec = record("demo")
+        commit, tag, when, rel = rec.rstrip("\n").split(" ")
+        box.succeed(f"cp -p {LIVE_DIR}/demo /root/record.good")
+        for bad in [
+            rec.rstrip("\n"),                                   # no newline
+            rec + "\n",                                         # two lines
+            rec + rec,
+            rec.replace("\n", " \n"),                           # trailing space
+            rec.replace("\n", "\r\n"),
+            " " + rec,
+            rec.replace(" ", "  ", 1),
+            f"{commit} {tag} {when}\n",                         # three fields
+            f"{commit} {tag} {when} {rel} extra\n",             # five fields
+            f"{commit.upper()} {tag} {when} {rel}\n",
+            f"{commit[:39]} {tag} {when} {rel}\n",
+            f"{commit} 2026.12.11 {when} {rel}\n",
+            f"{commit} {tag} 2026-12-09 {rel}\n",
+            f"{commit} {tag} {when} {rel.replace('/demo/releases', '/other/releases')}\n",
+            f"{commit} {tag} {when} {rel}/\n",
+            f"{commit} {tag} {when} {rel}\n".replace("\n", "\x00\n"),
+            "",
+        ]:
+            b64 = base64.b64encode(bad.encode()).decode()
+            box.succeed(f"echo {b64} | base64 -d >{LIVE_DIR}/demo")
+            assert live("demo") == "keisi-live demo unknown", repr(bad)
+        box.succeed(f"cp -p /root/record.good {LIVE_DIR}/demo")
+        assert_live("demo", COMMIT_C, "v2026.12.11")
+
+    with subtest("a symlinked record, or something else in its place: unknown"):
+        box.succeed(f"mv {LIVE_DIR}/demo /root/record.real && ln -s /root/record.real {LIVE_DIR}/demo")
+        assert live("demo") == "keisi-live demo unknown"
+        reset_stub()
+        status, out = ship5("demo", COMMIT_D, "v2026.12.12", COMMIT_C)
+        assert status == 76 and "it is unknown" in out and not stub_ran(), (status, out)
+        box.succeed(f"rm {LIVE_DIR}/demo && ln -s /nonexistent {LIVE_DIR}/demo")
+        assert live("demo") == "keisi-live demo unknown"
+        box.succeed(f"rm {LIVE_DIR}/demo && mkfifo -m 644 {LIVE_DIR}/demo")
+        assert live("demo") == "keisi-live demo unknown"
+        # A directory there: the deploy is live, the record cannot be written,
+        # which is said loudly; the exit status is still keisi-deploy's 0.
+        box.succeed(f"rm {LIVE_DIR}/demo && mkdir {LIVE_DIR}/demo")
+        assert live("demo") == "keisi-live demo unknown"
+        reset_stub()
+        status, out = ship5("demo", COMMIT_D, "v2026.12.12", "unknown")
+        assert status == 0 and "keisi-deploy: stub deployed demo" in out, (status, out)
+        assert "keisi-ship: WARNING demo is live but its record was NOT written" in out, out
+        assert live("demo") == "keisi-live demo unknown"
+        box.succeed(f"rmdir {LIVE_DIR}/demo")
+        assert box.succeed(f"ls -A {LIVE_DIR}") == "", box.succeed(f"ls -lA {LIVE_DIR}")
+        assert live("demo") == "keisi-live demo none"
+        no_temp_dirs()
+
+    with subtest("current that is not a release after the deploy: no record"):
+        reset_stub()
+        status, out = ship5("demo", COMMIT_D, "v2026.12.12", "none")
+        assert status == 0, (status, out)
+        assert_live("demo", COMMIT_D, "v2026.12.12")
+        cur, rec = current("demo"), record("demo")
+        # keisi-deploy says 0, but `current` is not releases/<ts>/demo.
+        for odd in ["/opt/apps/demo/releases/x y/demo", "/opt/apps/other/releases/20261209-120000/other", "relative/demo"]:
+            reset_stub()
+            box.succeed(f"echo {shlex.quote(odd)} >/var/lib/keisi-stub/current-to")
+            status, out = ship5("demo", COMMIT_A, "v2026.12.13", COMMIT_D)
+            assert status == 0 and "keisi-deploy: stub deployed demo" in out, (odd, status, out)
+            assert "keisi-ship: WARNING demo is live but its record was NOT written" in out and "is not a release of demo" in out, out
+            assert "recorded" not in out, out
+            assert record("demo") == rec
+            assert live("demo") == "keisi-live demo unknown"
+            box.succeed(f"ln -sfn {cur} /opt/apps/demo/current")
+            assert_live("demo", COMMIT_D, "v2026.12.12")
+        box.succeed("journalctl -t keisi-ship | grep -q 'WARNING .* is live but its record was NOT written'")
+
+    with subtest("live and the 5-word request refuse anything else, running nothing"):
+        reset_stub()
+        rec = record("demo")
+        for cmd in [
+            "live",
+            "live ",
+            "live nope",
+            "live bresson",
+            "live Demo",
+            "LIVE demo",
+            "live  demo",
+            " live demo",
+            "live demo ",
+            "live demo extra",
+            "live demo other",
+            "live demo\nid",
+            "live ../demo",
+            f"live demo {good_sha}",
+            f"demo {good_sha} {COMMIT_A}",
+            f"demo {good_sha} {COMMIT_A} v2026.12.09",
+            f"demo {good_sha} {COMMIT_A} v2026.12.09 none extra",
+            f"demo {good_sha} {COMMIT_A.upper()} v2026.12.09 none",
+            f"demo {good_sha} {COMMIT_A[:39]} v2026.12.09 none",
+            f"demo {good_sha} {COMMIT_A}0 v2026.12.09 none",
+            f"demo {good_sha} {COMMIT_A} 2026.12.09 none",
+            f"demo {good_sha} {COMMIT_A} v2026.12.9 none",
+            f"demo {good_sha} {COMMIT_A} v2026.12.09.1234 none",
+            f"demo {good_sha} {COMMIT_A} v2026.12.09-rc1 none",
+            f"demo {good_sha} {COMMIT_A} V2026.12.09 none",
+            f"demo {good_sha} {COMMIT_A} v2026.12.09 None",
+            f"demo {good_sha} {COMMIT_A} v2026.12.09 NONE",
+            f"demo {good_sha} {COMMIT_A} v2026.12.09 {COMMIT_A[:12]}",
+            f"demo {good_sha} {COMMIT_A} v2026.12.09 {COMMIT_A.upper()}",
+            f"demo {good_sha} {COMMIT_A} v2026.12.09  none",
+            f"demo {good_sha} {COMMIT_A} v2026.12.09 none\nid",
+            f"nope {good_sha} {COMMIT_A} v2026.12.09 none",
+            f"live {good_sha} {COMMIT_A} v2026.12.09 none",
+        ]:
+            refused(cmd, stdin="/root/good.bin")
+        assert not stub_ran()
+        assert record("demo") == rec
+        assert box.succeed(f"ls -A {LIVE_DIR}").split() == ["demo"]
+        no_temp_dirs()
+
     with subtest("keisi-deploy never follows an app's symlinks as root"):
+        # The stub's releases are not programs: without them the real
+        # keisi-deploy has nothing to roll back to, and does not spend
+        # minutes on failed restarts of one.
+        box.succeed("rm -rf /opt/apps/demo /opt/apps/other")
         # The app (as `apps`) points backups/ at a root-only directory.
         box.succeed(
             "install -d -o apps -g apps -m 0750 /var/lib/apps /var/lib/apps/demo /var/lib/apps/other",
