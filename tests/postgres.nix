@@ -208,8 +208,12 @@ pkgs.testers.runNixOSTest {
             box.fail(as_user(OTHER_USER, f"psql -XAt '{URL}' -c 'SELECT 1'"))
             box.fail(as_user(OTHER_USER, "psql -XAt 'postgres:///other?host=/run/postgresql&user=other' -c 'SELECT 1'"))
             box.fail("id apps")
-            ident = box.succeed("runuser -u postgres -- psql -XAtc 'SELECT map_name, sys_name, pg_username FROM pg_ident_file_mappings ORDER BY 1, 2'")
-            assert ident.split() == ["keisi|app-kirkpatrick|kirkpatrick", "keisi|postgres|kirkpatrick"], ident
+        # The `keisi` map: the app's user as its role, and `postgres` as it,
+        # which postgres-backup.nix adds (backup is on here) so the nightly
+        # pg_dump logs in as the owning role rather than the superuser. The
+        # box's other maps (pgBackRest's, nixpkgs' own) are not this test's.
+        ident = box.succeed("runuser -u postgres -- psql -XAtc \"SELECT map_name, sys_name, pg_username FROM pg_ident_file_mappings WHERE map_name = 'keisi' ORDER BY 2, 3\"")
+        assert ident.split() == [f"keisi|{APP_USER}|kirkpatrick", "keisi|postgres|kirkpatrick"], ident
         su = box.succeed("runuser -u postgres -- psql -XAtc \"SELECT rolsuper FROM pg_roles WHERE rolname = 'kirkpatrick'\"").strip()
         assert su == "f", su
 

@@ -126,9 +126,10 @@ pkgs.testers.runNixOSTest {
       };
 
       # Litestream as keisi-home runs it today (hosts/keisi-home.nix): as
-      # `apps` with the option off; with it on, as its own user, through
-      # services.keisi.dataWriters. Its replica is a directory of its own
-      # (a StateDirectory, so that it follows the unit's user too).
+      # `apps` with the option off (the nixpkgs unit's UMask, 0022); with it
+      # on, as its own user, through services.keisi.dataWriters, with the
+      # UMask=0007 that option asks writers for. Its replica is a directory
+      # of its own (a StateDirectory, so that it follows the unit's user too).
       environment.etc."keisi-test/litestream.env" = {
         mode = "0400";
         text = "LITESTREAM_TEST_SECRET=litestream-secret-value\n";
@@ -146,6 +147,7 @@ pkgs.testers.runNixOSTest {
         serviceConfig = {
           User = lib.mkForce (if on then "litestream" else "apps");
           Group = lib.mkForce (if on then "litestream" else "apps");
+          UMask = lib.mkIf on "0007";
           RestartSec = 5;
           StateDirectory = "ls-replica";
           StateDirectoryMode = "0700";
@@ -237,6 +239,28 @@ pkgs.testers.runNixOSTest {
         out = box.succeed(f"find {path} -printf '%u:%g\\n' | sort | uniq -c")
         return {l.split()[1]: int(l.split()[0]) for l in out.splitlines()}
 
+    def nothing_failed(when):
+        """No failed unit, and no word from systemd-tmpfiles about the app directories."""
+        failed = box.succeed("systemctl --failed --no-legend --plain").strip()
+        assert failed == "", (when, failed)
+        # The whole boot's systemd-tmpfiles messages (boot, and every
+        # switch's systemd-tmpfiles-resetup so far).
+        out = box.succeed("journalctl -b -t systemd-tmpfiles -o cat | grep -E '/var/lib/apps|/etc/apps' || true").strip()
+        assert out == "", (when, out)
+
+    def litestream_made_is_shared():
+        """What Litestream (UMask 0007) made in alpha's directory since the
+        switch: group app-alpha, group-writable, directories setgid, so the
+        app can change all of it too."""
+        n = int(box.succeed(f"find {D}/alpha -user litestream | wc -l").strip())
+        assert n > 0, "Litestream has made nothing in alpha's directory"
+        bad = box.succeed(
+            f"find {D}/alpha -user litestream \\( ! -group app-alpha -o -type f ! -perm -0060 -o -type d ! -perm -2070 \\) "
+            "-printf '%M %u:%g %p\\n'"
+        ).strip()
+        assert bad == "", bad
+        box.succeed(f"find {D}/alpha -user litestream -print0 | xargs -0 -r -n1 setpriv --reuid=app-alpha --regid=app-alpha --init-groups test -w")
+
     def fingerprint():
         """Every regular file of the carried-over data that must survive as it is."""
         return box.succeed(
@@ -253,6 +277,7 @@ pkgs.testers.runNixOSTest {
         assert state("alpha")["user"] == "apps" and state("beta")["user"] == "apps"
         box.wait_for_unit("litestream.service")
         assert proc_user("litestream.service") == "apps"
+        nothing_failed("booted off")
         APPS_UID = box.succeed("id -u apps").strip()
 
     with subtest("off: the threat, for the record: one app reads the other's keys"):
@@ -291,6 +316,11 @@ pkgs.testers.runNixOSTest {
         box.fail("id apps")
         box.fail("getent group apps")
         assert set(box.succeed("id -nG litestream").split()) == {"litestream", "app-alpha"}
+        # The writer is in alpha's group only, and alpha's group has no one
+        # else in it (beta's user included); Caddy gets it on its unit only.
+        assert box.succeed("getent group app-alpha | cut -d: -f4").strip() == "litestream"
+        assert box.succeed("getent group app-beta | cut -d: -f4").strip() == ""
+        assert "app-alpha" not in box.succeed("id -nG app-beta").split()
         # Caddy's unit has the app groups; its user is in none of them.
         assert set(box.succeed("id -nG caddy").split()) == {"caddy"}
         groups = box.succeed(f"grep ^Groups: /proc/{main_pid('caddy.service')}/status").split()[1:]
@@ -303,7 +333,10 @@ pkgs.testers.runNixOSTest {
             assert box.succeed(f"systemctl show -p User --value app@{app}").strip() == f"app-{app}"
             assert proc_user(f"app@{app}.service") == f"app-{app}"
             assert state(app)["user"] == f"app-{app}"
+        box.wait_for_unit("litestream.service")
         assert proc_user("litestream.service") == "litestream"
+        assert box.succeed(f"grep ^Umask: /proc/{main_pid('litestream.service')}/status").split()[1] == "0007"
+        nothing_failed("switched on")
 
     with subtest("switch on: everything carried over now belongs to the app's user (recursive chown)"):
         o = owners(f"{D}/alpha")
@@ -345,6 +378,13 @@ pkgs.testers.runNixOSTest {
         # Its carried-over directory is the app's now, and writable by it.
         assert box.succeed(f"stat -c %U {D}/alpha/.alpha.db-litestream").strip() == "app-alpha"
         box.succeed(f"runuser -u litestream -- test -w {D}/alpha/.alpha.db-litestream")
+        litestream_made_is_shared()
+
+    with subtest("a writer reaches only the app it is listed for"):
+        for cmd in [f"ls {D}/beta", f"cat {D}/beta/beta.db", f"test -r {D}/beta/beta.db",
+                    f"touch {D}/beta/x", f"ls {D}", "cat /etc/apps/beta.env"]:
+            box.fail(f"runuser -u litestream -- {cmd}")
+        box.succeed(f"runuser -u litestream -- test -r {D}/alpha/alpha.db")
 
     with subtest("setgid survives restarts"):
         for _ in range(2):
@@ -479,8 +519,8 @@ pkgs.testers.runNixOSTest {
         note("alpha", "after-backup-restart")
         # Nothing next to the database that alpha cannot write.
         box.succeed(f"for f in {D}/alpha/alpha.db*; do setpriv --reuid=app-alpha --regid=app-alpha --init-groups test -w \"$f\"; done")
-        # Litestream's own files (UMask 0022 here): group app-alpha, readable by the app.
         assert set(owners(f"{D}/alpha/.alpha.db-litestream")) <= {"app-alpha:app-alpha", "litestream:app-alpha"}
+        litestream_made_is_shared()
 
     # ── The way back ─────────────────────────────────────────────────────
     with subtest("switch back off: the apps run as apps again, with all their data"):
@@ -498,5 +538,6 @@ pkgs.testers.runNixOSTest {
         note("alpha", "off-again")
         replicated("off-again")
         assert json.loads(via_caddy("alpha"))["user"] == "apps"
+        nothing_failed("switched back off")
   '';
 }

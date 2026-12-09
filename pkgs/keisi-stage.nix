@@ -83,6 +83,22 @@ let
       '';
     }
     { from = "as_apps "; to = "as_app "; times = 18; }
+    # A data directory that is gone (deleted by hand: app@<app> makes it on
+    # every start, and a reset empties it without removing it). Off, `apps`
+    # owns /var/lib/apps and makes it; on, /var/lib/apps is root's, so root
+    # makes it, empty, and gives it to the app. Root creating an entry there
+    # is safe because no app can write /var/lib/apps (nothing app-controlled
+    # to be steered by); mkdir fails if anything is already there.
+    # app@<app> sets the directory's mode at its next start.
+    {
+      from = "    as_app mkdir -m 0750 -- \"$data\" || return 1\n";
+      to = lib.concatMapStrings (l: "    ${l}\n") [
+        "# /var/lib/apps is root's (perAppUsers): root makes the directory,"
+        "# empty, and gives it to app-<app>; app@<app> sets its mode at start."
+        "mkdir -m 0750 -- \"$data\" || return 1"
+        "chown -- \"app-$app:app-$app\" \"$data\" || return 1"
+      ];
+    }
     {
       from = ''
         # workdir <kind>: a fresh root-only directory with an apps-owned w/ inside.

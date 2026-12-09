@@ -610,5 +610,23 @@ pkgs.testers.runNixOSTest {
         box.succeed("systemctl start keisi-stage-expire.service")
         box.succeed(f"test ! -e {MARKER}")
         assert state()["db"] == "seed", state()
+
+    with subtest("a data directory deleted by hand: a reset and a load make it again, the app's"):
+        # app@demo makes it at every start and a reset only empties it, so
+        # this is the by-hand case. With perAppUsers the app cannot make it
+        # (/var/lib/apps is root's, 0711): root does, and gives it to the app.
+        for step in ("reset", "load"):
+            box.succeed(f"systemctl stop app@demo.service && rm -rf {DATA}")
+            if step == "reset":
+                box.succeed("keisi-stage-reset demo")
+                assert state()["db"] == "seed", state()
+            else:
+                status, out = load("/root/p1.db")
+                assert status == 0, (status, out)
+                assert state()["db"] == "prodcopy-1", state()
+            assert box.succeed(f"stat -c '%U %G' {DATA} {DATA}/demo.db").split() == [APP_USER] * 4
+        box.succeed("keisi-stage-reset demo")
+        never_booted_unscrubbed()
+        no_leftovers()
   '';
 }

@@ -72,6 +72,18 @@ let
         as_app() {
           setpriv --reuid="app-$app" --regid="app-$app" --clear-groups --inh-caps=-all -- "$@"
         }
+
+        # Before its first start the app has no /var/lib/apps/<app> (app@<app>
+        # makes it at each start), and /var/lib/apps is root's, so app-<app>
+        # cannot make it for the pg_dump below. Root makes it, empty, and gives
+        # it to the app: no app can write /var/lib/apps, so there is nothing of
+        # the app's to follow, and mkdir fails if anything is already there.
+        # app@<app> sets its mode at its start.
+        if ! as_app test -e "$data" && ! as_app test -L "$data"; then
+          if quiet mkdir -m 0750 -- "$data"; then
+            quiet chown -- "app-$app:app-$app" "$data" || true
+          fi
+        fi
       '';
     }
     { from = "as_apps "; to = "as_app "; times = 11; }
