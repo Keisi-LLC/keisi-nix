@@ -65,7 +65,7 @@ pkgs.testers.runNixOSTest {
     keisi.shipMaxBytes = 1048576; # 1 MiB, so "too large" is cheap to test
     services.keisi = {
       enable = true;
-      apps = [ "demo" "other" ];
+      apps = [ "demo" "other" "fresh" ]; # fresh: never deployed
       package = stubDeploy;
     };
     # apps.nix puts the caddy user in the apps group, which needs Caddy on
@@ -323,13 +323,44 @@ pkgs.testers.runNixOSTest {
         box.fail(f"sudo -u ship mkdir {LIVE_DIR}/x")
         box.succeed(f"test -z \"$(ls -A {LIVE_DIR})\"")
 
-    with subtest("live: an app with no record is none"):
-        # Earlier (legacy) deploys left `current` in place, but no record.
-        box.succeed("test -L /opt/apps/demo/current")
-        assert live("demo") == "keisi-live demo none"
-        assert live("other") == "keisi-live other none"
+    with subtest("live: none only when there is no record and nothing live"):
+        box.succeed("test ! -e /opt/apps/fresh && test ! -L /opt/apps/fresh")
+        assert live("fresh") == "keisi-live fresh none"
+        box.succeed("install -d -m 0755 /opt/apps/fresh")
+        assert live("fresh") == "keisi-live fresh none"
+        # A dangling `current`: something was deployed.
+        box.succeed("ln -s /opt/apps/fresh/releases/20260101-000000/fresh /opt/apps/fresh/current")
+        assert live("fresh") == "keisi-live fresh unknown"
+        # A release and `current` made by hand.
+        box.succeed("install -D -m 0755 /root/good.bin /opt/apps/fresh/releases/20260101-000000/fresh")
+        assert live("fresh") == "keisi-live fresh unknown"
+        # ship cannot look in the app's directory: a missing `current` proves nothing.
+        box.succeed("rm -rf /opt/apps/fresh/current /opt/apps/fresh/releases && chmod 0700 /opt/apps/fresh")
+        assert live("fresh") == "keisi-live fresh unknown"
+        box.succeed("chmod 0755 /opt/apps/fresh")
+        assert live("fresh") == "keisi-live fresh none"
+        box.succeed("rm -rf /opt/apps/fresh")
+        # Earlier (legacy) deploys left `current` in place, but no record:
+        # running for a while without a record is unknown, not none.
+        box.succeed("test -L /opt/apps/demo/current && test -L /opt/apps/other/current")
+        assert live("demo") == "keisi-live demo unknown"
+        assert live("other") == "keisi-live other unknown"
+        reset_stub()
+        cur = current("other")
+        status, out = ship5("other", COMMIT_A, "v2026.12.09", "none")
+        assert status == 76, (status, out)
+        assert "keisi-ship: other's record changed: expected none, it is unknown; nothing deployed" in out, out
+        assert not stub_ran() and current("other") == cur
+        reset_stub()
+        status, out = ship5("other", COMMIT_A, "v2026.12.09", "unknown")
+        assert status == 0 and "keisi-ship: recorded" in out, (status, out)
+        assert_live("other", COMMIT_A, "v2026.12.09")
+        no_temp_dirs()
 
     with subtest("a deploy that expects none records commit, tag and time"):
+        # Nothing live for demo any more.
+        box.succeed("rm -rf /opt/apps/demo")
+        assert live("demo") == "keisi-live demo none"
         reset_stub()
         status, out = ship5("demo", COMMIT_A, "v2026.12.09", "none")
         assert status == 0, (status, out)
@@ -340,8 +371,8 @@ pkgs.testers.runNixOSTest {
         assert_live("demo", COMMIT_A, "v2026.12.09")
         assert re.fullmatch(r"/opt/apps/demo/releases/[0-9]{8}-[0-9]{6}/demo", current("demo")), current("demo")
         assert box.succeed(f"stat -c '%U %G %a %F' {LIVE_DIR}/demo").strip() == "root root 644 regular file"
-        assert box.succeed(f"ls -A {LIVE_DIR}").split() == ["demo"]  # no temp files left
-        assert live("other") == "keisi-live other none"
+        assert box.succeed(f"ls -A {LIVE_DIR}").split() == ["demo", "other"]  # no temp files left
+        assert_live("other", COMMIT_A, "v2026.12.09")
         box.succeed(f"journalctl -t keisi-ship | grep -q 'demo: recorded {COMMIT_A} v2026.12.09'")
         no_temp_dirs()
 
@@ -484,13 +515,14 @@ pkgs.testers.runNixOSTest {
         assert "keisi-ship: WARNING demo is live but its record was NOT written" in out, out
         assert live("demo") == "keisi-live demo unknown"
         box.succeed(f"rmdir {LIVE_DIR}/demo")
-        assert box.succeed(f"ls -A {LIVE_DIR}") == "", box.succeed(f"ls -lA {LIVE_DIR}")
-        assert live("demo") == "keisi-live demo none"
+        assert box.succeed(f"ls -A {LIVE_DIR}").split() == ["other"], box.succeed(f"ls -lA {LIVE_DIR}")
+        # No record, but demo is live: unknown.
+        assert live("demo") == "keisi-live demo unknown"
         no_temp_dirs()
 
     with subtest("current that is not a release after the deploy: no record"):
         reset_stub()
-        status, out = ship5("demo", COMMIT_D, "v2026.12.12", "none")
+        status, out = ship5("demo", COMMIT_D, "v2026.12.12", "unknown")
         assert status == 0, (status, out)
         assert_live("demo", COMMIT_D, "v2026.12.12")
         cur, rec = current("demo"), record("demo")
@@ -570,7 +602,7 @@ pkgs.testers.runNixOSTest {
             refused(cmd, stdin="/root/good.bin")
         assert not stub_ran()
         assert record("demo") == rec
-        assert box.succeed(f"ls -A {LIVE_DIR}").split() == ["demo"]
+        assert box.succeed(f"ls -A {LIVE_DIR}").split() == ["demo", "other"]
         no_temp_dirs()
 
     with subtest("keisi-deploy never follows an app's symlinks as root"):

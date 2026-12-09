@@ -70,14 +70,14 @@ review. Only the ship key (through keisi-ship-deploy) and root write it
 (`/var/lib/keisi-ship-live`, 0755 root, never aged out); its commit and tag
 come from the ship request only, never from the binary or from GitHub.
 `<sha256>` is the upload's hash, checked before the deploy. An app's state is
-`none` (no record), the recorded commit while `readlink
-/opt/apps/<app>/current` is still the recorded `<release>` and the file there
-still hashes to the recorded `<sha256>`, and `unknown` otherwise: after a
+`none` when there is no record and nothing live (no `/opt/apps/<app>/current`
+at all); the recorded commit while `readlink /opt/apps/<app>/current` is still
+the recorded `<release>` and the file there still hashes to the recorded
+`<sha256>`; and `unknown` otherwise: an app deployed before it had a record, a
 legacy or manual deploy, a release file changed in place, a record that could
 not be written, or a malformed record. `live` prints only commit, tag and
-time. A deploy
-names the state it expects (`<commit>`, `none` or `unknown`), so a second
-Mac's stale view is refused instead of overwritten. `commit` is 40 lowercase
+time. A deploy names the state it expects (`<commit>`, `none` or
+`unknown`), so a second Mac's stale view is refused instead of overwritten. `commit` is 40 lowercase
 hex, `tag` is `vYYYY.MM.DD` or `vYYYY.MM.DD.N`. Exit statuses: 0 live and
 recorded (a failed record write is said loudly but stays 0), 2 refused, 75
 busy, 76 the state is not `<expect>`, 97 upload damaged, anything else

@@ -11,11 +11,13 @@
 #
 # <sha256> is the upload's hash, which keisi-ship-deploy checked before the
 # deploy. STATE:
-#   none      no record file
+#   none      no record and nothing live: no record file, and no
+#             /opt/apps/<app>/current at all (not even a dangling symlink)
 #   <commit>  the record parses, its <release> is what
 #             `readlink /opt/apps/<app>/current` prints now, and the file at
 #             <release> (a regular file, not a symlink) hashes to <sha256>
-#   unknown   anything else (an old four-field record too)
+#   unknown   anything else: also no record while something is live (a
+#             legacy or manual deploy), and an old four-field record
 live_dir=@liveDir@
 readlink_bin=@readlink@
 sha256sum_bin=@sha256sum@
@@ -62,14 +64,23 @@ release_sha() {
 # <when>"). <app> must already be one of the box's apps. Never fails.
 # shellcheck disable=SC2034 # keisi-receive uses state_line, keisi-ship-deploy both
 ship_state() {
-  local app=$1 rec content='' re r_commit r_tag r_when r_release r_sha
+  local app=$1 rec content='' re r_commit r_tag r_when r_release r_sha base
   rec=$live_dir/$app
+  base=/opt/apps/$app
   state=unknown
   state_line=unknown
 
   # If the directory cannot be looked in, a missing file proves nothing.
   if ! [ -d "$live_dir" ] || ! [ -x "$live_dir" ]; then return 0; fi
   if ! [ -e "$rec" ] && ! [ -L "$rec" ]; then
+    # No record: `none` only if nothing is live either. Again, a missing
+    # `current` proves nothing where /opt/apps or the app's directory cannot
+    # be looked in.
+    if ! [ -d /opt/apps ] || ! [ -x /opt/apps ]; then return 0; fi
+    if [ -e "$base" ] || [ -L "$base" ]; then
+      if ! [ -d "$base" ] || ! [ -x "$base" ]; then return 0; fi
+    fi
+    if [ -e "$base/current" ] || [ -L "$base/current" ]; then return 0; fi
     state=none
     state_line=none
     return 0

@@ -27,7 +27,9 @@
 # state is the recorded commit only while `readlink /opt/apps/<app>/current`
 # is still the recorded <release> and the file there still hashes to the
 # recorded <sha256> (the upload's): a legacy, manual or failed-to-record
-# deploy, or a release file changed in place, makes it `unknown`.
+# deploy, or a release file changed in place, makes it `unknown`. `none`
+# means no record and nothing live (no /opt/apps/<app>/current at all): an
+# app deployed before it had a record is `unknown`, not `none`.
 #
 # The ship key gets no shell, no pty, no forwarding and no other command:
 # its authorized_keys lines are `restrict,command="<keisi-receive>"`, and a

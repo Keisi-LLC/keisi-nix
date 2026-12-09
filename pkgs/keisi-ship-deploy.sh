@@ -10,9 +10,9 @@
 # in between the hash check and the deploy.
 #
 # With <commit> <tag> <expect> (keisi-receive's 5-word request), after taking
-# the app's lock and before reading a byte of stdin, the app's state (none,
-# unknown or a commit; keisi-ship-state.sh) must be exactly <expect>, or
-# nothing is deployed (exit 76). After keisi-deploy exits 0, the record
+# the app's lock and before reading a byte of stdin, the app's state (none:
+# no record and nothing live; unknown; or a commit; keisi-ship-state.sh)
+# must be exactly <expect>, or nothing is deployed (exit 76). After keisi-deploy exits 0, the record
 #   /var/lib/keisi-ship-live/<app>:  <commit> <tag> <when, UTC> <release> <sha256>
 # is replaced atomically (0644 root), still under the lock, with <release>
 # what `readlink /opt/apps/<app>/current` prints then and <sha256> the
