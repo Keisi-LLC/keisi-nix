@@ -82,6 +82,7 @@ type Server struct {
 	running     map[string]string // "<app> <target>" -> job id
 	createMu    sync.Mutex        // one POST /review at a time
 	problems    []string          // damaged state found (hub-written text)
+	reported    map[string]bool   // problemOnce keys already reported
 
 	jobsCtx    context.Context
 	jobsCancel context.CancelFunc
@@ -175,6 +176,20 @@ func (s *Server) problem(format string, args ...any) {
 		s.problems = s.problems[len(s.problems)-100:]
 	}
 	s.mu.Unlock()
+}
+
+// problemOnce is problem, once per key while the hub runs.
+func (s *Server) problemOnce(key, format string, args ...any) {
+	s.mu.Lock()
+	if s.reported == nil {
+		s.reported = map[string]bool{}
+	}
+	done := s.reported[key]
+	s.reported[key] = true
+	s.mu.Unlock()
+	if !done {
+		s.problem(format, args...)
+	}
 }
 
 func (s *Server) problemList() []string {

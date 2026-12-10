@@ -1385,3 +1385,27 @@ func TestNewestTagsReadsEveryPage(t *testing.T) {
 		t.Fatalf("%d tags, newest %v", len(tags), tags[:3])
 	}
 }
+
+// A damaged review does not block its release: asking again makes a new
+// review, and the damage is reported once.
+func TestDamagedReviewIsSkipped(t *testing.T) {
+	e := newEnv(t)
+	c := e.login()
+	id := c.openReview(fakegithub.ReleaseTag)
+	p := filepath.Join(e.s.reviewDir(id), "review.json")
+	b, _ := os.ReadFile(p)
+	os.WriteFile(p, []byte(strings.Replace(string(b), `"class":"a"`, `"class":"c"`, 1)), 0o600)
+	id2 := c.openReview(fakegithub.ReleaseTag)
+	if id2 == id {
+		t.Fatal("the damaged review was given again")
+	}
+	if r := c.do("GET", "/review/"+id2, nil, nil); r.Code != 200 {
+		t.Fatalf("the new review: %d", r.Code)
+	}
+	if id3 := c.openReview(fakegithub.ReleaseTag); id3 != id2 {
+		t.Fatalf("a third review %s (want %s)", id3, id2)
+	}
+	if n := strings.Count(strings.Join(e.s.problemList(), "\n"), "review "+id+" is damaged and was skipped"); n != 1 {
+		t.Fatalf("reported %d times: %v", n, e.s.problemList())
+	}
+}

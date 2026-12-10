@@ -194,7 +194,7 @@ func (s *Server) setLastError(id, msg string) {
 }
 
 // findOpenReview is the review for (app, target, commit, base) that has
-// not gone live, if any.
+// not gone live and loads (every check of loadReview), if any.
 func (s *Server) findOpenReview(app, target, commit, base string) string {
 	ents, err := os.ReadDir(filepath.Join(s.dir, "reviews"))
 	if err != nil {
@@ -208,10 +208,18 @@ func (s *Server) findOpenReview(app, target, commit, base string) string {
 		if readJSONFile(filepath.Join(s.reviewDir(e.Name()), "meta.json"), maxSmallFile, &m) != nil {
 			continue
 		}
-		if m.App == app && m.Target == target && m.Commit == commit && m.Base == base && m.ID == e.Name() {
-			if done := s.reviewDeployed(&m); !done {
-				return m.ID
-			}
+		if m.App != app || m.Target != target || m.Commit != commit || m.Base != base || m.ID != e.Name() {
+			continue
+		}
+		// A review that does not load is skipped (a new one is made), and
+		// reported once.
+		lr, err := s.loadReview(m.ID)
+		if err != nil {
+			s.problemOnce("review "+m.ID, "review %s is damaged and was skipped; a new review was made instead (%v)", m.ID, err)
+			continue
+		}
+		if !s.reviewDeployed(lr.meta) {
+			return m.ID
 		}
 	}
 	return ""
