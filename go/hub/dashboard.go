@@ -202,21 +202,21 @@ func tagLess(a, b string) bool {
 	return na < nb
 }
 
-// newestTags lists a repo's v* tags (git/matching-refs/tags/v), newest
-// first.
+// newestTags lists a repo's v* tags (git/matching-refs/tags/v, every
+// page), newest first.
 func (d *dashboard) newestTags(ctx context.Context, repo string) ([]string, error) {
-	b, err := d.s.gh.Get(ctx, repo, "git/matching-refs/tags/v", github.MediaJSON, review.MaxJSONBytes)
+	raws, err := review.ListTagRefs(ctx, d.s.gh, repo)
 	if err != nil {
 		return nil, err
 	}
-	var refs []struct {
-		Ref string `json:"ref"`
-	}
-	if err := json.Unmarshal(b, &refs); err != nil {
-		return nil, errors.New("unexpected reply listing tags")
-	}
 	var tags []string
-	for _, r := range refs {
+	for _, raw := range raws {
+		var r struct {
+			Ref string `json:"ref"`
+		}
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return nil, errors.New("unexpected reply listing tags")
+		}
 		t, ok := strings.CutPrefix(r.Ref, "refs/tags/")
 		if ok && review.ValidTag(t) {
 			tags = append(tags, t)

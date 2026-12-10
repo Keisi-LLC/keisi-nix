@@ -82,6 +82,8 @@ type Server struct {
 	runs    []run
 	fail    int
 	log     []string
+	// editDiff, if set, rewrites the diff the compare endpoint serves.
+	editDiff func(string) string
 }
 
 // New makes the fake, with BaseTag on Base and ReleaseTag (annotated) on
@@ -169,6 +171,10 @@ func (s *Server) Build(tag string) error {
 	return nil
 }
 
+// EditDiff makes the diff endpoint serve f(the diff) (nil: the diff as it
+// is), for a test of a diff that does not match the comparison's file list.
+func (s *Server) EditDiff(f func(string) string) { s.mu.Lock(); s.editDiff = f; s.mu.Unlock() }
+
 // Fail makes every API call answer status (0: normal again).
 func (s *Server) Fail(status int) { s.mu.Lock(); s.fail = status; s.mu.Unlock() }
 
@@ -236,18 +242,36 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case rel == "git/tags/"+tagObject:
 		writeJSON(w, map[string]any{"object": map[string]string{"type": "commit", "sha": s.tags[ReleaseTag]}})
 	case rel == "git/matching-refs/tags/v":
-		var out []any
 		names := make([]string, 0, len(s.tags))
 		for t := range s.tags {
 			names = append(names, t)
 		}
 		sort.Strings(names)
-		for _, t := range names {
+		// Paged as GitHub pages: per_page (default 30, at most 100) and
+		// page (from 1), with a Link header naming the next and last pages.
+		per, page := 30, 1
+		if v := r.URL.Query().Get("per_page"); v != "" {
+			per, _ = strconv.Atoi(v)
+		}
+		if v := r.URL.Query().Get("page"); v != "" {
+			page, _ = strconv.Atoi(v)
+		}
+		if per < 1 || per > 100 || page < 1 {
+			w.WriteHeader(422)
+			return
+		}
+		out := []any{}
+		for i := (page - 1) * per; i < len(names) && i < page*per; i++ {
+			t := names[i]
 			obj := map[string]string{"type": "commit", "sha": s.tags[t]}
 			if s.annot[t] {
 				obj = map[string]string{"type": "tag", "sha": tagObject}
 			}
 			out = append(out, map[string]any{"ref": "refs/tags/" + t, "object": obj})
+		}
+		if last := (len(names) + per - 1) / per; page < last {
+			u := "https://" + r.Host + r.URL.Path + "?per_page=" + strconv.Itoa(per) + "&page="
+			w.Header().Set("Link", "<"+u+strconv.Itoa(page+1)+">; rel=\"next\", <"+u+strconv.Itoa(last)+">; rel=\"last\"")
 		}
 		writeJSON(w, out)
 	case strings.HasPrefix(rel, "git/commits/"):
@@ -296,7 +320,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if accept == "application/vnd.github.diff" {
-			io.WriteString(w, s.diff(bc, hc))
+			d := s.diff(bc, hc)
+			if s.editDiff != nil {
+				d = s.editDiff(d)
+			}
+			io.WriteString(w, d)
 			return
 		}
 		writeJSON(w, s.compare(bc, hc))

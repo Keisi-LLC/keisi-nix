@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -955,5 +956,56 @@ func TestValidators(t *testing.T) {
 	}
 	if err := (Config{Apps: map[string]App{"a": {Repo: "x", Targets: []string{"t"}}}}).Validate(); err == nil {
 		t.Errorf("bad repo accepted")
+	}
+}
+
+// The tag listing is read page by page (keisi-ship reads one page): a tag
+// in range on the second page is found; an API that ignores the page
+// number stops after the first repeat; more than TagMaxPages pages is
+// "could not list".
+func TestRangeTagsPages(t *testing.T) {
+	name := "git_matching-refs_tags_v"
+	page := func(from, n int) string {
+		var refs []string
+		for i := from; i < from+n; i++ {
+			refs = append(refs, fmt.Sprintf(`{"ref":"refs/tags/v2025.%02d.%02d.%d","object":{"type":"commit","sha":"%040x"}}`, 1+i/28%12, 1+i%28, i, 0xf000+i))
+		}
+		return "[" + strings.Join(refs, ",") + "]"
+	}
+	inRange := `{"ref":"refs/tags/v2026.12.03.1","object":{"type":"commit","sha":"` + C2 + `"}}`
+
+	f := newCase(t, "", "")
+	f.set(name+".1", page(0, TagPageSize))
+	f.set(name+".2", "["+inRange+"]")
+	rv, err := plan(t, f, "sharedgrove", TAG, "keisi-ovh", liveBase, PlanOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(rv.RangeTags, []string{"v2026.12.03.1"}) || !rv.RangeTagsListed {
+		t.Fatalf("a tag on page 2: %v %v", rv.RangeTags, rv.RangeTagsListed)
+	}
+	if !f.requested("/git/matching-refs/tags/v?per_page=100&page=1") || !f.requested("/git/matching-refs/tags/v?per_page=100&page=2") ||
+		f.requested("page=3") {
+		t.Fatalf("pages asked: %v", f.requests())
+	}
+
+	// The same full page again: stop, no error.
+	f = newCase(t, "", "")
+	f.set(name, page(0, TagPageSize))
+	if _, err := ListTagRefs(t.Context(), f.reviewer(t, Options{}).gh, "Keisi-LLC/HaHRegistration"); err != nil || f.requested("page=3") {
+		t.Fatalf("repeated page: %v", err)
+	}
+
+	// Endless fresh pages: an error, so "(could not list tags)".
+	f = newCase(t, "", "")
+	for i := 1; i <= TagMaxPages+1; i++ {
+		f.set(name+"."+strconv.Itoa(i), page(i*TagPageSize, TagPageSize))
+	}
+	rv, err = plan(t, f, "sharedgrove", TAG, "keisi-ovh", liveBase, PlanOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rv.RangeTagsListed || f.requested(fmt.Sprintf("page=%d", TagMaxPages+1)) {
+		t.Fatalf("past the page cap: %v", rv.RangeTagsListed)
 	}
 }

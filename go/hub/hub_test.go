@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -1361,5 +1362,26 @@ func TestEnrolOnly(t *testing.T) {
 		if _, err := New(&cfg, e.deps); err == nil {
 			t.Errorf("%s: accepted", f)
 		}
+	}
+}
+
+// The dashboard reads every page of tags: the fake pages as GitHub does (30
+// a page unless asked), and the newest tag sorts last.
+func TestNewestTagsReadsEveryPage(t *testing.T) {
+	e := newEnv(t)
+	for i := 1; i <= 140; i++ {
+		if err := e.gh.SetTag(fmt.Sprintf("v2026.11.%02d.%d", 1+i%28, i), fakegithub.Base, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.gh.SetTag("v2026.12.20", fakegithub.Later, false); err != nil {
+		t.Fatal(err)
+	}
+	tags, err := e.s.dash.newestTags(t.Context(), testRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tags) != 143 || tags[0] != "v2026.12.20" {
+		t.Fatalf("%d tags, newest %v", len(tags), tags[:3])
 	}
 }
