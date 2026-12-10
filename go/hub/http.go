@@ -78,7 +78,8 @@ func (s *Server) headers(next http.Handler) http.Handler {
 		// same-origin, not no-referrer: under no-referrer a browser sends
 		// "Origin: null" with a form POST (Fetch, "append a request Origin
 		// header"), and sameOrigin refuses every form the hub serves. Other
-		// origins (GitHub, AppShelf) still get no Referer.
+		// origins (the dashboard's tailnet links, e.g. AppShelf) still get no
+		// Referer.
 		h.Set("Referrer-Policy", "same-origin")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")

@@ -203,7 +203,8 @@ func TestHeaders(t *testing.T) {
 		// browsers then send "Origin: null" with a form POST, and the hub
 		// refuses its own forms (Origin must be exactly the configured one).
 		if csp != cspNone {
-			if b := r.Body; strings.Contains(b, "no-referrer") || !strings.Contains(b, `<meta name="referrer" content="same-origin">`) {
+			head, _, _ := strings.Cut(r.Body, "</head>")
+			if strings.Contains(head, "no-referrer") || !strings.Contains(head, `<meta name="referrer" content="same-origin">`) {
 				t.Errorf("%s: the page's referrer policy is not same-origin", path)
 			}
 		}
