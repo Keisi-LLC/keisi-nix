@@ -21,10 +21,13 @@ can pin it. Lives here only as the authoring home.
 | Output | What it is |
 |---|---|
 | `nixosModules.base` | box baseline: ssh hardening, firewall, `deploy` sudoer, gc, sops age identity; `keisi.tailnetOnly` (`modules/tailnet.nix`) and `keisi.healthcheck` (`modules/healthcheck.nix`) |
-| `nixosModules.apps` | `services.keisi` — the templated `app@` unit + Caddy routing + `keisi-deploy`, opt-in PostgreSQL with backups (`services.keisi.postgres`, `modules/postgres.nix`, `modules/postgres-backup.nix`), keisi-ship's `ship` user (`modules/ship.nix`), `restrictedClients`, Mailpit (`modules/mailpit.nix`), `keisi.stagingCopy` for a staging box (`modules/staging-copy.nix`), an app's second listener (`services.keisi.listeners`), and RustFS object storage for a dev server (`services.keisi.rustfs`, `modules/rustfs.nix`) |
+| `nixosModules.apps` | `services.keisi` — the templated `app@` unit + Caddy routing + `keisi-deploy`, opt-in PostgreSQL with backups (`services.keisi.postgres`, `modules/postgres.nix`, `modules/postgres-backup.nix`), keisi-ship's `ship` user and keisi-hub's `shiphub` user (`modules/ship.nix`), `restrictedClients`, Mailpit (`modules/mailpit.nix`), `keisi.stagingCopy` for a staging box (`modules/staging-copy.nix`), an app's second listener (`services.keisi.listeners`), and RustFS object storage for a dev server (`services.keisi.rustfs`, `modules/rustfs.nix`) |
 | `lib.mkHost { system; hostName; modules; }` | a `nixosSystem` = base + apps + sops |
 | `packages.<sys>.keisi-deploy` | the on-box deploy tool |
 | `checks.<sys>.keisi-ship` | NixOS VM test of the `ship` user (`nix flake check`; needs KVM) |
+| `checks.<sys>.keisi-ship-hub` | NixOS VM test of the `shiphub` user: nonces, approved deploys, replays, every refusal, and the `ship` user beside it (needs KVM) |
+| `checks.<sys>.keisi-ship-hub-guard` | `keisi.shipHub` refuses bad configurations (evaluation, and `check-keys` on a point off the curve) |
+| `packages.<sys>.keisi-approve-verify` | checks a keisi-hub approval on a box (`go/approve`); `keisi-approve-testsign` is its test-only signer |
 | `checks.<sys>.staging-access` | NixOS VM test of a tailnet-only staging box: firewall, `restrictedClients` and the prodcopy flags, Mailpit's password and relay |
 | `checks.<sys>.keisi-stage` | NixOS VM test of `keisi.stagingCopy` (needs KVM) |
 | `checks.<sys>.keisi-stage-guard` | `keisi.stagingCopy` refuses to evaluate on a production box (evaluation only) |
@@ -93,12 +96,154 @@ backup as `apps` (`setpriv`), never as root, so symlinks an app leaves under
 `/var/lib/apps` cannot steer it. `services.keisi.apps`
 lists the apps a box serves (default: the names in `domains`; wildcard-only
 apps must be added). Nothing changes until `keisi.shipKeys` is set; `deploy`
-and `keisi.adminKeys` stay as they are, for `nixos-rebuild --target-host`.
+and `keisi.adminKeys` stay as they ### keisi-hub's `shiphub` user
+
+keisi-hub is the operator's web service (on its own VM, on the tailnet) for
+reviewing and shipping from a phone. Its ssh key reaches `shiphub`, a
+second non-wheel user, and that user alone cannot deploy anything. A deploy
+needs an approval: a WebAuthn assertion, made with an enrolled security key
+(a touch, and by default its PIN), over a statement that names this box,
+the app, the binary and a nonce the box issued. The box checks the approval
+itself, before it reads the binary.
+
+```
+ssh shiphub@box 'live <app>'                   as shiphub, no sudo, stdin not read: the same line as for ship
+ssh shiphub@box 'nonce <app>'                  as shiphub, no sudo, stdin not read: "keisi-nonce <app> <nonce>"
+ssh shiphub@box 'approved <app> <sha256> <commit> <tag> <expect> <notafter> <nonce> <credid> <authdata> <clientdata> <sig>' < <app>.bin
+  sshd ─ forced command ─► keisi-receive-hub     as shiphub: checks the request's syntax, <app> in services.keisi.apps
+       ─ sudo (one rule) ─► keisi-hub-deploy     as root, stdin untouched: checks the fields again, then
+                                                 keisi-approve-verify (as shiphub-verify, stdin /dev/null):
+                                                 builds the statement, checks the time, verifies the assertion;
+                                                 then consumes the nonce
+       ─ exec ───────────► keisi-ship-deploy     the ship user's deploy: lock, <expect>, SHA-256, deploy, record
+```
+
+The request is one line of ASCII, single spaces, at most 4096 bytes.
+`<expect>` is the live commit the deploy replaces; it must be a commit
+(`none` and `unknown` are refused: a first release, or a box whose state is
+unknown, is shipped from the terminal). `<notafter>` is unix seconds, ten
+digits, no leading zero. `<nonce>` is 32 lowercase hex, from `nonce <app>`.
+The last four fields are base64url without padding: the credential id, the
+authenticator data, the clientDataJSON as the browser produced it, and the
+DER ECDSA signature (at most 1024, 1024, 2048 and 256 characters). The
+signed statement is
+
+```
+keisi-approve-v1 <networking.hostName> <app> <sha256> <commit> <tag> <expect> <notafter> <nonce>
+```
+
+and the WebAuthn challenge is its SHA-256. The box builds the statement
+from its own host name and the request's fields. So `networking.hostName`
+must be unique among the boxes that share approval keys: an approval names
+one box and every other box refuses it.
+
+**Nonces.** `nonce <app>` takes 16 bytes from the kernel's random source and
+records them as an empty file `<app>.<nonce>` in
+`/var/lib/keisi-ship-hub/nonces` (0700 shiphub). Before it issues one, it
+removes nonce files older than 900 seconds; if 64 unexpired ones exist, it
+issues none (75), so a stolen hub key cannot fill the disk. After the
+approval verifies, keisi-hub-deploy (root) renames the nonce file into
+`/var/lib/keisi-ship-hub/used` (0700 root), where the name must not exist
+yet, and checks what it moved: a regular empty file owned by shiphub, made
+at most 900 seconds ago. The rename is the consumption, under a lock. Of
+two identical requests, only one gets the file. A used nonce stays recorded
+under `used/` for a day, long after any approval naming it has expired, so
+it is refused even if the file is made again. A nonce is used up whether
+or not the deploy then succeeds: a failed deploy needs a new approval.
+
+**Checks.** The box accepts the approval only if `now <= notafter <= now +
+900`; the credential id is an enrolled key's; clientDataJSON is one JSON
+object with `type` `webauthn.get`, that challenge, exactly `origin`, and
+`crossOrigin` absent or false (no duplicate members, nothing after the
+object); the authenticator data starts with SHA-256(`rpId`), has UP set,
+UV set (unless `requireUserVerification = false`), BE and BS clear (a
+hardware key, not a synced passkey), AT clear, and is exactly 37 bytes
+unless ED is set; the ES256 signature over `authenticatorData ||
+SHA-256(clientDataJSON)` verifies with that key's public key; and then the
+nonce is consumed as above. Extension data (ED) is accepted and not read:
+the signature covers it and the hub asks for no extensions. Then
+keisi-ship-deploy runs as for `ship`. keisi-approve-verify parses the
+request's bytes, so it runs as `shiphub-verify`, a user nothing else runs
+as, with no groups, no capabilities and no new privileges.
+
+Exit statuses: 0 live and recorded; 2 malformed (nothing read); 77 the
+approval is not valid, not current, or its nonce is unknown, expired or
+used (nothing read); 78 the approval could not be checked, which is the
+box's configuration (nothing read); 75 from `nonce`: too many unexpired
+nonces; otherwise keisi-ship-deploy's own: 76 the state is not `<expect>`,
+97 the upload does not match `<sha256>`, 75 busy. Approvals (with the key's
+name and the nonce) and refusals are in `journalctl -t keisi-hub`; the
+deploy itself in `journalctl -t keisi-ship`.
+
+The time and the nonce are checked before the upload. keisi-ship-deploy
+then allows up to 900 seconds for the binary to arrive, holding the app's
+lock. So a deploy can complete up to 15 minutes after its approval was
+accepted.
+
+**What this guarantees, and what it does not.** No deploy goes through
+`shiphub` without a fresh touch of an enrolled key. Each touch is good for
+one statement, once, within 15 minutes of the box issuing its nonce, and
+only on top of the live commit it names. A stolen hub key alone can ask
+`live` and `nonce`, and nothing more. A stolen hub key plus a captured,
+unused approval gives exactly the deploy that was approved, within its 15
+minutes, and nothing else.
+
+It does not guarantee that every deploy is one the operator meant. The hub
+chooses the challenge and what the operator sees when touching the key. A
+compromised hub VM can show an honest-looking review or login screen and
+get the touch for its own binary. So the hub VM is trusted for what the
+operator is shown, exactly as the operator's Mac is for keisi-ship. The key
+and its PIN stop someone who has the hub but not the key; they do not stop
+a hub that lies to the operator.
+
+After a suspected hub compromise: remove its key from `keisi.shipHub.keys`
+and rebuild every box (the hub can then do nothing on them), check what is
+live and what was deployed (`journalctl -t keisi-hub`, `-t keisi-ship`),
+rebuild the hub VM, and enrol a new hub ssh key. Rotate the approval keys
+too if their PINs could have been seen on the hub. A stronger design, not
+built: the box also requires a signature over the binary made by CI (a key
+the hub never holds), so that the hub cannot get anything deployed that CI
+did not build.
+
+The hub key gets no shell, pty, forwarding, scp or sftp (`restrict` plus a
+`Match User shiphub` ForceCommand). shiphub's only sudo rule is
+keisi-hub-deploy; it cannot run keisi-ship-deploy, and `ship` cannot run
+keisi-hub-deploy. A hub key must not also be a ship key or an admin key
+(assertions check both).
+
+The enrolled keys are in the configuration only; nothing at run time adds
+one. The box builds them into a root-owned file in the store, one per line:
+
+```
+<name> <credid-b64url> <pubkey-b64url>
+```
+
+`<name>` is `[a-z0-9-]{1,32}`; `<pubkey>` is the 65-byte uncompressed P-256
+point (0x04 || X || Y). The build fails if a key is not on the curve, or if
+a name, credential id or public key appears twice. To enrol a key, see
+keisi-infra `docs/keisi-hub.md`.
 
 ```nix
-keisi.shipKeys = [ "ssh-ed25519 AAAA... keisi-ship" ];
-services.keisi.apps = [ "sharedgrove" "events" ];
+keisi.shipHub = {
+  keys = [ "ssh-ed25519 AAAA... keisi-hub" ];
+  approvalKeys = [
+    { name = "yubikey-a"; credentialId = "<b64url>"; publicKey = "<b64url>"; }
+  ];
+  rpId = "keisi-hub.taila70b3f.ts.net";
+  origin = "https://keisi-hub.taila70b3f.ts.net";
+  # requireUserVerification = true;  (the default: the key's PIN as well as a touch)
+};
 ```
+
+`shipHub` works with or without `keisi.shipKeys`; the upload directory,
+the locks and the live records are shared and exist when either is set.
+With `keys = [ ]` (the default) nothing changes on the box. A box with only
+the hub cannot make a first release: someone has to ship it from the
+terminal (or write its record as root) before the hub can deploy on it.
+
+A box with only
+the hub cannot make a first release: someone has to ship it from the
+terminal (or write its record as root) before the hub can deploy on it.
 
 ### Production copies on the staging box (`keisi.stagingCopy`)
 
