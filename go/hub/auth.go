@@ -271,7 +271,7 @@ func (a assertionJSON) decode() (approve.Assertion, error) {
 
 func (s *Server) postLoginBegin(w http.ResponseWriter, r *http.Request) {
 	now := s.now()
-	if !s.loginRL.allow(now) {
+	if !s.beginRL.allow(clientAddr(r), now) {
 		jsonError(w, http.StatusTooManyRequests, "rate")
 		return
 	}
@@ -296,11 +296,9 @@ func (s *Server) postLoginBegin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) postLoginFinish(w http.ResponseWriter, r *http.Request) {
+	// Not rate limited: a finish needs a challenge from /login/begin, which
+	// is, and each challenge is used once.
 	now := s.now()
-	if !s.loginRL.allow(now) {
-		jsonError(w, http.StatusTooManyRequests, "rate")
-		return
-	}
 	var req struct {
 		ID string `json:"id"`
 		assertionJSON
@@ -361,7 +359,7 @@ func (s *Server) getEnroll(w http.ResponseWriter, r *http.Request) {
 // lines to paste into the NixOS configuration. It stores nothing: a key
 // works only once the operator adds it to the reviewed configuration.
 func (s *Server) postEnrollParse(w http.ResponseWriter, r *http.Request) {
-	if !s.loginRL.allow(s.now()) {
+	if !s.enrollRL.allow(clientAddr(r), s.now()) {
 		jsonError(w, http.StatusTooManyRequests, "rate")
 		return
 	}

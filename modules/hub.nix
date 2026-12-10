@@ -394,6 +394,13 @@ in
         request_body {
           max_size 1MB
         }
+        # The hub rate-limits its public POSTs per client address: the last
+        # address in X-Forwarded-For. Caddy does not trust a client's own
+        # forwarding headers (no trusted_proxies is set: do not set one): it
+        # replaces X-Forwarded-For with the connection's peer address. Even
+        # with trusted_proxies, Caddy appends that address last. Either way a
+        # forged X-Forwarded-For gets no fresh budget (tests/keisi-hub.nix
+        # checks it).
         reverse_proxy unix/${socket}
       '';
     };

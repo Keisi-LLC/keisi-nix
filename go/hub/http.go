@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -188,26 +189,83 @@ func pathN(r *http.Request) (int, bool) {
 	return n, err == nil && n > 0
 }
 
-// limiter allows max events per window, for everything together.
-type limiter struct {
-	mu     sync.Mutex
-	max    int
-	window time.Duration
-	start  time.Time
-	n      int
+// Rate limits on the public POSTs, per client address: /login/begin and
+// /enroll/parse have separate budgets; /login/finish is not charged (it
+// needs a challenge from /login/begin, which is).
+const (
+	beginPerMinute  = 30
+	enrollPerMinute = 20
+	limiterClients  = 256
+)
+
+// clientAddr is the client's address as Caddy reports it: the last address
+// in X-Forwarded-For, which Caddy sets (it does not trust a client's own
+// forwarding headers, and anything a client sent would come before the
+// address Caddy appends). "" if there is none, or it is not an IP address:
+// those requests share one budget.
+func clientAddr(r *http.Request) string {
+	v := r.Header.Values("X-Forwarded-For")
+	if len(v) == 0 {
+		return ""
+	}
+	last := v[len(v)-1]
+	if i := strings.LastIndexByte(last, ','); i >= 0 {
+		last = last[i+1:]
+	}
+	a, err := netip.ParseAddr(strings.TrimSpace(last))
+	if err != nil {
+		return ""
+	}
+	return a.Unmap().WithZone("").String()
 }
 
-func newLimiter(max int, window time.Duration) *limiter { return &limiter{max: max, window: window} }
+// limiter allows max events per window for each key; it keeps at most
+// maxKeys keys, dropping the one whose window started first.
+type limiter struct {
+	mu      sync.Mutex
+	max     int
+	window  time.Duration
+	maxKeys int
+	m       map[string]*bucket
+}
 
-func (l *limiter) allow(now time.Time) bool {
+type bucket struct {
+	start time.Time
+	n     int
+}
+
+func newLimiter(max int, window time.Duration, maxKeys int) *limiter {
+	return &limiter{max: max, window: window, maxKeys: maxKeys, m: map[string]*bucket{}}
+}
+
+func (l *limiter) allow(key string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if now.Sub(l.start) >= l.window {
-		l.start, l.n = now, 0
+	b, ok := l.m[key]
+	if !ok {
+		for k, x := range l.m {
+			if now.Sub(x.start) >= l.window {
+				delete(l.m, k)
+			}
+		}
+		for len(l.m) >= l.maxKeys {
+			oldest := ""
+			for k, x := range l.m {
+				if oldest == "" || x.start.Before(l.m[oldest].start) {
+					oldest = k
+				}
+			}
+			delete(l.m, oldest)
+		}
+		b = &bucket{start: now}
+		l.m[key] = b
 	}
-	if l.n >= l.max {
+	if now.Sub(b.start) >= l.window {
+		b.start, b.n = now, 0
+	}
+	if b.n >= l.max {
 		return false
 	}
-	l.n++
+	b.n++
 	return true
 }

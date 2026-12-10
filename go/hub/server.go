@@ -74,7 +74,8 @@ type Server struct {
 
 	sessions *sessionStore
 	logins   *loginStore
-	loginRL  *limiter
+	beginRL  *limiter
+	enrollRL *limiter
 
 	mu          sync.Mutex
 	reviewLocks map[string]*sync.Mutex
@@ -111,7 +112,8 @@ func New(cfg *Config, d Deps) (*Server, error) {
 		reviewLocks: map[string]*sync.Mutex{},
 		running:     map[string]string{},
 		logins:      newLoginStore(),
-		loginRL:     newLimiter(30, time.Minute),
+		beginRL:     newLimiter(beginPerMinute, time.Minute, limiterClients),
+		enrollRL:    newLimiter(enrollPerMinute, time.Minute, limiterClients),
 	}
 	if s.now == nil {
 		s.now = time.Now

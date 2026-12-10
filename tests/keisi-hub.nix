@@ -403,5 +403,25 @@ pkgs.testers.runNixOSTest {
         cfgfile = hub.succeed("systemctl show -p ExecStart keisi-hub | grep -o '/nix/store/[^ ]*keisi-hub.json'").strip()
         hub.fail(f"grep -q {shlex.quote('${token}')} {cfgfile}")
         print(hub.succeed("systemd-analyze security keisi-hub.service | tail -1"))
+
+    # Last: it spends this node's /login/begin budget.
+    with subtest("rate limits are per client; a forged X-Forwarded-For gets no fresh budget"):
+        def begin(xff=None):
+            args = ["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "-X", "POST", "-H", f"Origin: {BASE}",
+                    "-H", "Content-Type: application/json", "--data-binary", "{}"]
+            if xff:
+                args += ["-H", f"X-Forwarded-For: {xff}"]
+            return int(hub.succeed(" ".join(shlex.quote(a) for a in args + [BASE + "/login/begin"])))
+        codes = [begin() for _ in range(40)]
+        assert 429 in codes, codes
+        for forged in ["100.64.7.7", "100.64.7.7, 100.64.8.8", "garbage"]:
+            code = begin(forged)
+            assert code == 429, (forged, code)
+        # Another client (the github node, over eth1) still has its budget.
+        hub_ip = hub.succeed("ip -4 -o addr show eth1 | awk '{print $4}' | cut -d/ -f1").strip()
+        code = github.succeed(
+            f"curl -sS -o /dev/null -w '%{{http_code}}' --cacert ${pki}/ca.pem --resolve ${hubName}:443:{hub_ip} "
+            f"-X POST -H 'Origin: {BASE}' -H 'Content-Type: application/json' --data-binary '{{}}' {BASE}/login/begin").strip()
+        assert code == "200", code
   '';
 }

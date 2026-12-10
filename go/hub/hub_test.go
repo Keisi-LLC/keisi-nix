@@ -354,19 +354,118 @@ func TestLogin(t *testing.T) {
 func TestLoginRateLimit(t *testing.T) {
 	e := newEnv(t)
 	c := e.anon()
+	xff := func(v string) map[string]string { return map[string]string{"X-Forwarded-For": v} }
+	begin := func(addr string) resp { return c.do("POST", "/login/begin", "{}", xff(addr)) }
+	// One client spends its budget, keeping its last challenge.
+	var last map[string]any
 	n := 0
 	for i := 0; i < 100; i++ {
-		if c.do("POST", "/login/begin", "{}", nil).Code == http.StatusTooManyRequests {
+		r := begin("100.64.0.9")
+		if r.Code == http.StatusTooManyRequests {
 			break
 		}
+		last = r.json(t)
 		n++
 	}
-	if n >= 100 || n < 10 {
+	if n != beginPerMinute {
 		t.Fatalf("rate limit after %d", n)
 	}
+	// Forged addresses before the one Caddy appends change nothing.
+	if r := begin("1.2.3.4, 100.64.0.9"); r.Code != http.StatusTooManyRequests {
+		t.Fatalf("a forged X-Forwarded-For got a fresh budget: %d", r.Code)
+	}
+	// Another client (the operator) is not locked out.
+	if r := begin("100.64.0.10"); r.Code != 200 {
+		t.Fatalf("another client: %d", r.Code)
+	}
+	// /login/finish is not charged: the limited client can still finish.
+	a := sign(e.key, b64d(t, last["challenge"].(string)), softauthn.Options{})
+	if r := c.do("POST", "/login/finish", map[string]any{"id": last["id"], "credentialId": a.CredentialID,
+		"authenticatorData": a.AuthenticatorData, "clientDataJSON": a.ClientDataJSON, "signature": a.Signature},
+		xff("100.64.0.9")); r.Code != 200 {
+		t.Fatalf("finish while begin is limited: %d %s", r.Code, r.Body)
+	}
+	// /enroll/parse has its own budget.
+	if r := c.do("POST", "/enroll/parse", "{}", xff("100.64.0.9")); r.Code == http.StatusTooManyRequests {
+		t.Fatal("enroll/parse limited by login/begin's budget")
+	}
+	en := 0
+	for i := 0; i < 100; i++ {
+		if c.do("POST", "/enroll/parse", "{}", xff("100.64.0.11")).Code == http.StatusTooManyRequests {
+			break
+		}
+		en++
+	}
+	if en != enrollPerMinute {
+		t.Fatalf("enroll/parse limit after %d", en)
+	}
+	// No address (or not an IP address): one shared budget.
+	shared := 0
+	for i := 0; i < 100; i++ {
+		h := map[string]string(nil)
+		if i%2 == 1 {
+			h = xff("garbage")
+		}
+		if c.do("POST", "/login/begin", "{}", h).Code == http.StatusTooManyRequests {
+			break
+		}
+		shared++
+	}
+	if shared != beginPerMinute {
+		t.Fatalf("shared budget after %d", shared)
+	}
 	e.clk.add(2 * time.Minute)
-	if r := c.do("POST", "/login/begin", "{}", nil); r.Code != 200 {
+	if r := begin("100.64.0.9"); r.Code != 200 {
 		t.Fatalf("after the window: %d", r.Code)
+	}
+}
+
+func TestClientAddr(t *testing.T) {
+	for in, want := range map[string]string{
+		"":                       "",
+		"100.64.0.1":             "100.64.0.1",
+		"1.2.3.4, 100.64.0.1":    "100.64.0.1",
+		"1.2.3.4,100.64.0.1 ":    "100.64.0.1",
+		"100.64.0.1, junk":       "",
+		"::ffff:100.64.0.1":      "100.64.0.1",
+		"fd7a:115c:a1e0::1":      "fd7a:115c:a1e0::1",
+		"fe80::1%eth0":           "fe80::1",
+		"100.64.0.1:443":         "",
+		"[fd7a:115c:a1e0::1]:80": "",
+	} {
+		r := httptest.NewRequest("POST", "/", nil)
+		if in != "" {
+			r.Header.Set("X-Forwarded-For", in)
+		}
+		if got := clientAddr(r); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+	// Several header lines: the last line's last address.
+	r := httptest.NewRequest("POST", "/", nil)
+	r.Header.Add("X-Forwarded-For", "100.64.0.1")
+	r.Header.Add("X-Forwarded-For", "100.64.0.2")
+	if got := clientAddr(r); got != "100.64.0.2" {
+		t.Errorf("two lines: %q", got)
+	}
+}
+
+func TestLimiterTableIsBounded(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	l := newLimiter(1, time.Minute, 3)
+	for i, k := range []string{"a", "b", "c", "d"} {
+		if !l.allow(k, now.Add(time.Duration(i)*time.Second)) {
+			t.Fatalf("%s refused", k)
+		}
+	}
+	if len(l.m) != 3 {
+		t.Fatalf("table holds %d", len(l.m))
+	}
+	if _, ok := l.m["a"]; ok {
+		t.Fatal("the oldest entry was not the one dropped")
+	}
+	if l.allow("d", now.Add(5*time.Second)) {
+		t.Fatal("d allowed twice in its window")
 	}
 }
 
