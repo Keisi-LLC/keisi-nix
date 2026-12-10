@@ -51,18 +51,22 @@
 # keisi-hub's way onto the box: the `shiphub` user (keisi.shipHub). The hub,
 # a web service the operator uses from a phone, has a key that reaches
 # `shiphub`, whose forced command keisi-receive-hub answers `live <app>`
-# (exactly as for ship) and passes `approved ...` requests, through one
-# sudoers rule, to keisi-hub-deploy. That verifies, as root and before
-# reading the binary, a WebAuthn assertion by an enrolled key
-# (keisi.shipHub.approvalKeys) over the statement
+# (exactly as for ship) and `nonce <app>` (a single-use nonce, recorded in
+# /var/lib/keisi-ship-hub/nonces), and passes `approved ...` requests,
+# through one sudoers rule, to keisi-hub-deploy. That verifies (as the
+# unprivileged user shiphub-verify) and before reading the binary, a
+# WebAuthn assertion by an enrolled key (keisi.shipHub.approvalKeys) over
+# the statement
 #
-#   keisi-approve-v1 <networking.hostName> <app> <sha256> <commit> <tag> <expect> <notafter>
+#   keisi-approve-v1 <networking.hostName> <app> <sha256> <commit> <tag> <expect> <notafter> <nonce>
 #
-# and then execs the same keisi-ship-deploy as above (lock, <expect> check,
-# SHA-256, deploy, record). The hub key alone can only ask `live`. The
-# upload directory, the locks and the live records are shared by both users
-# and exist when either is on. Off until keisi.shipHub.keys is set; with
-# both lists empty this module changes nothing.
+# consumes the nonce (moving it into the root-only
+# /var/lib/keisi-ship-hub/used), and then execs the same keisi-ship-deploy as
+# above (lock, <expect> check, SHA-256, deploy, record). The hub key alone
+# can only ask `live` and `nonce`. The upload directory, the locks and the
+# live records are shared by both users and exist when either is on. Off
+# until keisi.shipHub.keys is set; with both lists empty this module changes
+# nothing.
 
 let
   inherit (lib) mkOption mkIf types;
@@ -108,7 +112,10 @@ let
   receiveHubBin = "${keisi-receive-hub}/bin/keisi-receive-hub";
 
   # The key itself (type and base64), without its comment.
-  keyBody = k: lib.concatStringsSep " " (lib.take 2 (lib.splitString " " k));
+  # A key's base64 blob, and every word of a list of key lines (with or
+  # without options or comments): a hub key's blob must be none of them.
+  keyBlob = k: builtins.elemAt (lib.splitString " " k) 1;
+  wordsOf = lib.concatMap (lib.splitString " ");
   hostRe = "[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?";
   # A 65-byte uncompressed P-256 point (0x04 || X || Y), base64url without
   # padding: 87 characters, starting "B" then A-P (0x04 and X's top bits),
@@ -149,9 +156,14 @@ in
           (`live <app>`), or deploy a binary for one of services.keisi.apps
           together with a valid, unexpired WebAuthn assertion by one of
           approvalKeys over a statement naming this box, the app and the
-          binary's SHA-256. Plain keys only (no options), and none of
-          keisi.shipKeys. Empty (the default) turns the `shiphub` user off
-          and changes nothing on the box.
+          binary's SHA-256, with a nonce this box issued (`nonce <app>`),
+          used once. Plain keys only (no options), and none of
+          keisi.shipKeys or keisi.adminKeys. Empty (the default) turns the
+          `shiphub` user off and changes nothing on the box.
+
+          The box names itself in approvals by networking.hostName, so it
+          must be unique among the boxes that share approval keys: an
+          approval for one box is then refused by every other.
         '';
       };
       approvalKeys = mkOption {
@@ -193,8 +205,12 @@ in
       };
       requireUserVerification = mkOption {
         type = types.bool;
-        default = false;
-        description = "Also require the UV flag (a PIN or biometric), not only user presence (a touch).";
+        default = true;
+        description = ''
+          Require the UV flag (the key's PIN or a biometric), not only user
+          presence (a touch). On by default, so a found key plus the hub is
+          not enough to approve a deploy.
+        '';
       };
     };
   };
@@ -289,8 +305,12 @@ in
           message = "keisi.shipHub.keys: each entry must be one plain ed25519 or ecdsa public key line (`ssh-ed25519 AAAA... keisi-hub`), with no options. RSA keys are not accepted.";
         }
         {
-          assertion = lib.all (k: !(builtins.elem (keyBody k) (map keyBody shipKeys))) hub.keys;
+          assertion = lib.all (k: builtins.match keyRe k == null || !(builtins.elem (keyBlob k) (wordsOf shipKeys))) hub.keys;
           message = "keisi.shipHub.keys: a key is also in keisi.shipKeys. The hub key must not be a ship key: as ship it could deploy without an approval.";
+        }
+        {
+          assertion = lib.all (k: builtins.match keyRe k == null || !(builtins.elem (keyBlob k) (wordsOf config.keisi.adminKeys))) hub.keys;
+          message = "keisi.shipHub.keys: a key is also in keisi.adminKeys. The hub key must not be an admin key: as deploy it has root.";
         }
         {
           assertion = hub.approvalKeys != [ ];
@@ -346,6 +366,26 @@ in
           map (k: ''restrict,command="${receiveHubBin}" ${k}'') hub.keys;
       };
       users.groups.shiphub = { };
+
+      # keisi-approve-verify runs as this user (setpriv, from
+      # keisi-hub-deploy): it parses the request's bytes, so not as root, and
+      # not as a user any other process runs as. No login, no home.
+      users.users.shiphub-verify = {
+        isSystemUser = true;
+        group = "shiphub-verify";
+        description = "keisi-approve-verify (unprivileged)";
+      };
+      users.groups.shiphub-verify = { };
+
+      # Nonces: issued by shiphub into its own directory, consumed by root
+      # into a root-only one, where a used nonce stays recorded for a day
+      # (any approval naming it expired long before).
+      systemd.tmpfiles.rules = [
+        "d /var/lib/keisi-ship-hub 0755 root root -"
+        "d /var/lib/keisi-ship-hub/nonces 0700 shiphub shiphub -"
+        "d /var/lib/keisi-ship-hub/used 0700 root root 1d"
+        "x /var/lib/keisi-ship-hub/used/.lock"
+      ];
 
       # Whatever key shiphub logs in with, and whatever it asks for, it gets
       # keisi-receive-hub and nothing else. sshd takes, for each keyword,
