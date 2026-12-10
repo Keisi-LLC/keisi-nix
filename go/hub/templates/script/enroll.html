@@ -4,8 +4,8 @@
 <header class="bar"><h1>Enrol a key</h1><a href="/login">Sign in</a></header>
 <section class="card">
 <p>This makes a new credential on your security key for <code>{{.RPID}}</code> and prints the lines to add to the NixOS configuration (the hub's and every server's).</p>
-<p class="mute">The hub stores nothing. The key works only after the reviewed configuration is rebuilt.</p>
-<p>Use a hardware security key{{if .RequireUV}} with a PIN (set one with the key maker's tool first; the browser asks for it){{end}}. Synced passkeys (iCloud Keychain, a phone, a password manager) are refused: the servers accept hardware keys only.</p>
+<p class="mute">The hub stores nothing. The key works only once its entry is in the reviewed configuration (the hub's and every server's) and that is rebuilt.</p>
+<p>Use a hardware security key{{if .RequireUV}} with a PIN (set one with the key maker's tool first; the browser asks for it){{end}}. The key must report that the credential cannot be backed up: a synced passkey (iCloud Keychain, a phone, a password manager) reports that it can, and is refused here and by the servers.</p>
 </section>
 <div id="cfg" data-rpid="{{.RPID}}" data-uv="{{if .RequireUV}}required{{else}}discouraged{{end}}" hidden></div>
 <section class="card">

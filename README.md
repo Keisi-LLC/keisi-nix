@@ -254,8 +254,12 @@ The hub runs on its own small host on the tailnet (import
    same enrolled keys as the servers; synced passkeys are refused). The login challenge is SHA-256 of
    `keisi-hub-login-v1 <random>`; an approval's is SHA-256 of a
    `keisi-approve-v1 ...` statement, so neither assertion can stand for the
-   other. Sessions last 30 days (`__Host-` cookie, CSRF token on every
-   POST, Origin checked).
+   other. Sessions last 30 days (`__Host-` cookie; every POST made with a
+   session carries its CSRF token and is Origin checked). The three public
+   POSTs (`/login/begin`, `/login/finish`, `/enroll/parse`) have no session
+   and so no CSRF token: they have the Origin check and a rate limit per
+   client address (`/login/finish` is not charged: it needs a challenge
+   from `/login/begin`, which is).
 2. **Dashboard**: for each app and server, what the server's record says is
    live (`live <app>` over ssh) and the newest tag with a finished build
    (GitHub). A push notification (Web Push; on an iPhone, add the page to
@@ -263,7 +267,10 @@ The hub runs on its own small host on the tailnet (import
 3. **Review**: keisi-ship's review (`go/review`): the release commit, the
    commits, sensitive files in full, then every file, each with a
    *Reviewed* mark bound to that file's content digest. Repo text is shown
-   only on pages that run no script (a CSP with no `script-src`).
+   only on pages that run no script (a CSP with no `script-src`). A diff
+   of more than 200000 lines, one with lines before its first file, or one
+   whose files are not the files GitHub's comparison lists is refused: use
+   keisi-ship for it.
 4. **Approve**: with every item marked, the hub checks again that the tag
    has not moved and the server still runs the reviewed base, downloads the
    build and hashes it, and only then asks the server for a nonce
@@ -272,9 +279,11 @@ The hub runs on its own small host on the tailnet (import
    asks the key (and its PIN); the hub sends the request line (as one
    argument after `--`) and the binary to `shiphub`, whose keisi-hub-deploy
    checks the signature and consumes the nonce itself. The job page shows
-   the server's output and the outcome in keisi-ship's words. The server
-   accepts each nonce once, whether or not the deploy works: after any
-   attempt, prepare again (a new nonce, a new touch).
+   the server's output and the outcome in keisi-ship's words; it says
+   "live" only when the server's record, asked afterwards, names the
+   commit. Changing a mark after prepare cancels the prepared approval. The
+   server accepts each nonce once, whether or not the deploy works: after
+   any attempt, prepare again (a new nonce, a new touch).
 
 The hub adds no guarantee of its own beyond the one above: it is trusted
 for what the operator is shown, and a compromised hub VM can show an
@@ -282,6 +291,16 @@ honest-looking review and get the touch for its own binary. Its own
 checks (login and approval assertions domain-separated and single-use,
 repo text kept off pages that run scripts, marks bound to content) make an
 honest hub hard to misuse; they do not protect against a compromised one.
+
+What it does not do, by design:
+
+- `/login/begin` gives the enrolled keys' credential ids to any tailnet
+  device that asks (a key without resident credentials needs them to
+  sign).
+- Caddy listens on every address; the firewall rule on
+  `firewallInterface` (`tailscale0` by default) is what keeps 443 to the
+  tailnet, so `firewallInterface = null` exposes the hub on whatever the
+  host's own firewall leaves open.
 
 ```nix
 imports = [ keisi-nix.nixosModules.hub ];

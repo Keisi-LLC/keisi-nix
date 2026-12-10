@@ -240,7 +240,12 @@ in
     firewallInterface = mkOption {
       type = types.nullOr types.str;
       default = "tailscale0";
-      description = "Open port 443 on this interface only (null: open nothing; the host's firewall is left to you).";
+      description = ''
+        Open port 443 on this interface only. Caddy listens on every
+        address: this firewall rule is what keeps the hub on the tailnet.
+        null opens nothing here and leaves the host's firewall to you, so
+        the hub is reachable on whatever that firewall leaves open.
+      '';
     };
 
     # FOR TESTS ONLY. Nothing in production sets these; their names say so.

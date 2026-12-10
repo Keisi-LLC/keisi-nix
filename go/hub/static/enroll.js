@@ -51,7 +51,7 @@
           btn.disabled = false;
           if (!d || d.ok !== true) {
             var code = (d && d.code) || 'error';
-            if (code === 'synced') say('This is a synced passkey (iCloud Keychain, a phone or a password manager); the servers accept hardware keys only. Use a security key.');
+            if (code === 'synced') say('This key says the credential can be backed up: a synced passkey (iCloud Keychain, a phone or a password manager). The servers refuse those. Use a security key whose credentials cannot be backed up.');
             else if (code === 'no-uv') say('The key did not verify a PIN. Set a PIN on the key and try again.');
             else say('The hub could not read this key (' + code + '). Only ES256 (P-256) hardware keys work.');
             return;

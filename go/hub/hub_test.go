@@ -1102,8 +1102,15 @@ func TestEnroll(t *testing.T) {
 	}
 	// The page says what is needed.
 	p := c.do("GET", "/enroll", nil, nil).Body
-	if !strings.Contains(p, "with a PIN") || !strings.Contains(p, "Synced passkeys") {
-		t.Fatal("the enrol page does not say a hardware key with a PIN is needed")
+	for _, want := range []string{"with a PIN", "must report that the credential cannot be backed up", "a synced passkey",
+		"only once its entry is in the reviewed configuration"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("the enrol page does not say %q", want)
+		}
+	}
+	js, _ := assets.ReadFile("static/enroll.js")
+	if strings.Contains(p, "hardware keys only") || strings.Contains(string(js), "hardware keys only") {
+		t.Error("the enrol page claims the servers check for hardware")
 	}
 	// The enrolment stored nothing.
 	ents, _ := os.ReadDir(e.cfg.StateDir)
