@@ -1,8 +1,16 @@
 {{define "title"}}Sign in{{end}}
 {{define "head"}}<link rel="manifest" href="/manifest.webmanifest">
-<script src="/static/login.js" defer></script>{{end}}
+{{if not .NoKeys}}<script src="/static/login.js" defer></script>{{end}}{{end}}
 {{define "body"}}
 <header class="bar"><h1>keisi-hub</h1><span class="mute">tailnet only</span></header>
+{{if .NoKeys}}
+<section class="card">
+<h2>No key yet</h2>
+<p class="notice">No key is enrolled on this hub yet. Enrol one, add it to the configuration, rebuild.</p>
+<p><a class="btn big" href="/enroll">Enrol a key</a></p>
+<p class="mute">Add the printed entry to services.keisi-hub.approvalKeys (and each server's keisi.shipHub.approvalKeys), rebuild, and then sign in here.</p>
+</section>
+{{else}}
 <section class="card">
 <h2>Sign in</h2>
 <p class="mute">Tap the button, then hold your security key to the top of the phone, or touch it.{{if .RequireUV}} The browser will also ask for the key's PIN.{{end}}</p>
@@ -11,4 +19,5 @@
 <p id="msg" class="notice" role="status" aria-live="polite"></p>
 <button id="signin" class="big" type="button" disabled>Sign in with security key</button>
 <p class="mute">A new security key? <a href="/enroll">Enrol it here</a>. The hub prints the lines to add to the NixOS configuration; it stores nothing.</p>
+{{end}}
 {{end}}

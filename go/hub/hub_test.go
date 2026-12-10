@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/sha256"
@@ -848,18 +849,20 @@ func TestConfig(t *testing.T) {
 		return out
 	}
 	for name, data := range map[string][]byte{
-		"unknown field":    mut(func(c map[string]any) { c["extra"] = 1 }),
-		"missing field":    mut(func(c map[string]any) { delete(c, "allowLarge") }),
-		"missing test url": mut(func(c map[string]any) { delete(c, "testGitHubBaseURL") }),
-		"public listen":    mut(func(c map[string]any) { c["listen"] = "0.0.0.0:80" }),
-		"tailnet listen":   mut(func(c map[string]any) { c["listen"] = "100.64.0.1:80" }),
-		"relative unix":    mut(func(c map[string]any) { c["listen"] = "unix:run/x" }),
-		"origin off rpId":  mut(func(c map[string]any) { c["origin"] = "https://evil.ts.net" }),
-		"http origin":      mut(func(c map[string]any) { c["origin"] = "http://hub.test.ts.net" }),
-		"relative state":   mut(func(c map[string]any) { c["stateDir"] = "state" }),
-		"short poll":       mut(func(c map[string]any) { c["pollSeconds"] = 1 }),
-		"no token":         mut(func(c map[string]any) { c["githubTokenFiles"] = map[string]string{"other": "/x"} }),
-		"http test url":    mut(func(c map[string]any) { c["testGitHubBaseURL"] = "http://x" }),
+		"unknown field":      mut(func(c map[string]any) { c["extra"] = 1 }),
+		"missing field":      mut(func(c map[string]any) { delete(c, "allowLarge") }),
+		"missing test url":   mut(func(c map[string]any) { delete(c, "testGitHubBaseURL") }),
+		"public listen":      mut(func(c map[string]any) { c["listen"] = "0.0.0.0:80" }),
+		"tailnet listen":     mut(func(c map[string]any) { c["listen"] = "100.64.0.1:80" }),
+		"relative unix":      mut(func(c map[string]any) { c["listen"] = "unix:run/x" }),
+		"origin off rpId":    mut(func(c map[string]any) { c["origin"] = "https://evil.ts.net" }),
+		"http origin":        mut(func(c map[string]any) { c["origin"] = "http://hub.test.ts.net" }),
+		"relative keys file": mut(func(c map[string]any) { c["enrolledKeysFile"] = "keys" }),
+		"missing keys file":  mut(func(c map[string]any) { delete(c, "enrolledKeysFile") }),
+		"relative state":     mut(func(c map[string]any) { c["stateDir"] = "state" }),
+		"short poll":         mut(func(c map[string]any) { c["pollSeconds"] = 1 }),
+		"no token":           mut(func(c map[string]any) { c["githubTokenFiles"] = map[string]string{"other": "/x"} }),
+		"http test url":      mut(func(c map[string]any) { c["testGitHubBaseURL"] = "http://x" }),
 		"unknown target": mut(func(c map[string]any) {
 			c["apps"] = map[string]any{"demo": map[string]any{"repo": "Keisi-LLC/demo", "targets": []string{"nope"}, "goModGuards": nil}}
 		}),
@@ -877,6 +880,10 @@ func TestConfig(t *testing.T) {
 		}
 	}
 	_ = m
+	// "" is the enrol-only state.
+	if _, err := ParseConfig(mut(func(c map[string]any) { c["enrolledKeysFile"] = "" })); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestSSHArguments(t *testing.T) {
@@ -1175,5 +1182,85 @@ func TestNonce(t *testing.T) {
 	code, _ := e.rm.Deploy(t.Context(), testTarget, e.rm.deploys[len(e.rm.deploys)-1], strings.NewReader(string(e.gh.Binary(fakegithub.Release))), &capped{max: 4096})
 	if code != 77 {
 		t.Fatalf("replay: %d", code)
+	}
+}
+
+// runBriefly runs the server's poll loop (Run) for a moment.
+func runBriefly(t *testing.T, s *Server) {
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- s.Run(ctx, s.NewHTTPServer(), func() error { <-ctx.Done(); return http.ErrServerClosed })
+	}()
+	time.Sleep(300 * time.Millisecond)
+	cancel()
+	<-done
+}
+
+// The first install: no approval key enrolled yet.
+func TestEnrolOnly(t *testing.T) {
+	e := newEnv(t)
+	old := e.login() // a session from when a key was enrolled
+	e.cfg.EnrolledKeysFile = ""
+	e.start()
+	if !e.s.enrolOnly() {
+		t.Fatal("not enrol-only")
+	}
+	c := e.anon()
+	for _, p := range []string{"/healthz", "/enroll", "/static/app.css", "/static/enroll.js", "/sw.js", "/manifest.webmanifest", "/apple-touch-icon.png"} {
+		if r := c.do("GET", p, nil, nil); r.Code != 200 {
+			t.Errorf("GET %s: %d", p, r.Code)
+		}
+	}
+	a, _ := softauthn.New()
+	r := c.do("POST", "/enroll/parse", map[string]string{"name": "yubikey-a", "credentialId": approve.EncodeB64(a.CredentialID),
+		"publicKey": "", "attestationObject": approve.EncodeB64(attestationObject(t, a, testRPID))}, nil)
+	if r.Code != 200 || r.json(t)["ok"] != true {
+		t.Fatalf("enroll/parse: %d %s", r.Code, r.Body)
+	}
+	lp := c.do("GET", "/login", nil, nil)
+	if lp.Code != 200 || !strings.Contains(lp.Body, "No key is enrolled on this hub yet. Enrol one, add it to the configuration, rebuild.") ||
+		!strings.Contains(lp.Body, `href="/enroll"`) || strings.Contains(lp.Body, "login.js") {
+		t.Fatalf("login page: %s", lp.Body)
+	}
+	r = c.do("POST", "/login/begin", "{}", nil)
+	if m := r.json(t); r.Code != http.StatusConflict || m["code"] != "no-keys" || m["challenge"] != nil {
+		t.Fatalf("login/begin: %d %s", r.Code, r.Body)
+	}
+	if r := c.do("POST", "/login/finish", map[string]any{"id": strings.Repeat("a", 32)}, nil); r.Code == 200 {
+		t.Fatal("login/finish accepted")
+	}
+	// Everything else needs a session, and the old one no longer counts.
+	for _, p := range []string{"/", "/history", "/problems"} {
+		if r := old.do("GET", p, nil, nil); r.Code != http.StatusSeeOther {
+			t.Errorf("GET %s with a session from before: %d", p, r.Code)
+		}
+	}
+	if r := old.form("/refresh", nil); r.Code != http.StatusUnauthorized {
+		t.Errorf("POST /refresh: %d", r.Code)
+	}
+	// The poller does not run.
+	ghBefore := len(e.gh.Requests())
+	runBriefly(t, e.s)
+	if e.rm.liveN != 0 || e.rm.nonceN != 0 || len(e.gh.Requests()) != ghBefore {
+		t.Fatalf("enrol-only polled: live %d, nonce %d, github %d", e.rm.liveN, e.rm.nonceN, len(e.gh.Requests())-ghBefore)
+	}
+	// With a key it does (the check above means something).
+	e.cfg.EnrolledKeysFile = filepath.Join(filepath.Dir(e.cfg.StateDir), "keys")
+	e.start()
+	runBriefly(t, e.s)
+	if e.rm.liveN == 0 || len(e.gh.Requests()) == ghBefore {
+		t.Fatal("the poller did not run with a key enrolled")
+	}
+	// A configured keys file must load: missing or empty is an error.
+	for _, f := range []string{filepath.Join(t.TempDir(), "missing"), filepath.Join(t.TempDir(), "empty")} {
+		if strings.HasSuffix(f, "empty") {
+			os.WriteFile(f, nil, 0o600)
+		}
+		cfg := *e.cfg
+		cfg.EnrolledKeysFile = f
+		if _, err := New(&cfg, e.deps); err == nil {
+			t.Errorf("%s: accepted", f)
+		}
 	}
 }

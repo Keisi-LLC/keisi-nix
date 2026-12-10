@@ -29,6 +29,12 @@
 #
 # Each server then needs keisi.shipHub with the hub's public ssh key, the
 # same approvalKeys, rpId = hostName and origin = "https://${hostName}".
+#
+# First install (no key exists yet; a key can only be enrolled on a page at
+# the hub's own origin): install with approvalKeys = [ ]; open
+# https://<hostName>/enroll and enrol each key; add the printed entries to
+# approvalKeys here and on the servers; rebuild. Until then the hub serves
+# only /enroll.
 
 let
   inherit (lib) mkOption mkEnableOption mkIf types mapAttrsToList concatStringsSep;
@@ -43,7 +49,8 @@ let
   credDir = "/run/credentials/keisi-hub.service";
 
   # The enrolled keys, in go/approve's file format, checked at build time
-  # with the servers' own verifier.
+  # with the servers' own verifier. Only built when there is a key:
+  # check-keys (rightly) refuses an empty file.
   keysText = lib.concatMapStrings (k: "${k.name} ${k.credentialId} ${k.publicKey}\n") cfg.approvalKeys;
   keysFile = pkgs.runCommand "keisi-hub-approval-keys" { } ''
     cp ${pkgs.writeText "keisi-hub-approval-keys-unchecked" keysText} $out
@@ -64,7 +71,8 @@ let
     ssh = "${pkgs.openssh}/bin/ssh";
     sshKeyFile = "${credDir}/ssh-key";
     githubTokenFiles = lib.mapAttrs (owner: _: "${credDir}/github-${owner}") cfg.githubTokenFiles;
-    enrolledKeysFile = "${keysFile}";
+    # "" with no keys: the enrol-only state (go/hub, Config.EnrolledKeysFile).
+    enrolledKeysFile = if cfg.approvalKeys == [ ] then "" else "${keysFile}";
     testGitHubBaseURL = if test.testGitHubBaseURL == null then "" else test.testGitHubBaseURL;
   });
 
@@ -160,6 +168,13 @@ in
         hub. The same list as each server's keisi.shipHub.approvalKeys
         (which is what decides whether a deploy is approved). The hub's
         /enroll page prints an entry for a new key.
+
+        Empty is the first-install state: a WebAuthn credential can only be
+        made on a page at the hub's own origin, so install the hub with no
+        keys, enrol each key at https://<hostName>/enroll, add the printed
+        entries here (and to each server's keisi.shipHub.approvalKeys), and
+        rebuild. Until then the hub serves only /enroll (and a /login page
+        that says so); nobody can sign in and nothing is polled.
       '';
     };
 
@@ -283,10 +298,6 @@ in
         message = "services.keisi-hub.targets.<name>.hostKey must be one ed25519 or ecdsa ssh public key line.";
       }
       {
-        assertion = cfg.approvalKeys != [ ];
-        message = "services.keisi-hub.approvalKeys is empty: nobody could sign in. Enroll a key at https://<hostName>/enroll first (that page works without one).";
-      }
-      {
         assertion = lib.all (o: cfg.githubTokenFiles ? ${o}) owners;
         message = "services.keisi-hub.githubTokenFiles needs a token file for each repository owner: ${concatStringsSep ", " owners}.";
       }
@@ -303,6 +314,9 @@ in
         message = "services.keisi-hub.caddy gets its certificate from Tailscale: turn on services.tailscale.";
       }
     ];
+
+    warnings = lib.optional (cfg.approvalKeys == [ ])
+      "services.keisi-hub: no approval keys: the hub serves only /enroll until one is added (enrol at https://${cfg.hostName}/enroll, add the entry to services.keisi-hub.approvalKeys, rebuild).";
 
     users.users.keisi-hub = {
       isSystemUser = true;

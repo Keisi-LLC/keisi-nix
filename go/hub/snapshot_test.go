@@ -59,4 +59,8 @@ func TestSnapshots(t *testing.T) {
 	save("history", c.do("GET", "/history", nil, nil))
 	e.rm.live[testApp+" "+testTarget] = "none"
 	save("review-refused", c.form("/review", url.Values{"app": {testApp}, "target": {testTarget}, "tag": {fakegithub.ReleaseTag}}))
+	// A first install: no key enrolled.
+	e.cfg.EnrolledKeysFile = ""
+	e.start()
+	save("login-no-keys", e.anon().do("GET", "/login", nil, nil))
 }

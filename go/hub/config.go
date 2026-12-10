@@ -35,7 +35,11 @@ type Config struct {
 	SSHKeyFile string `json:"sshKeyFile"` // the shiphub key (a systemd credential)
 	// GitHubTokenFiles maps a repository owner to the file holding its token.
 	GitHubTokenFiles map[string]string `json:"githubTokenFiles"`
-	EnrolledKeysFile string            `json:"enrolledKeysFile"`
+	// EnrolledKeysFile is the enrolled keys file (go/approve's format), or
+	// "" for none: the enrol-only state of a first install, where the hub
+	// serves /enroll and nothing that needs a session. A configured file
+	// that is missing, unreadable, empty or malformed is an error.
+	EnrolledKeysFile string `json:"enrolledKeysFile"`
 
 	// PollSeconds: how often each server is asked `live`; GitHubPollSeconds:
 	// how often each repo's tags and builds are looked at.
@@ -155,9 +159,12 @@ func (c *Config) Validate() error {
 	if !absClean(c.StateDir) || c.StateDir == "/" {
 		return bad("stateDir must be an absolute, clean path")
 	}
-	for _, p := range []string{c.SSH, c.SSHKeyFile, c.EnrolledKeysFile} {
+	if c.EnrolledKeysFile != "" && !absClean(c.EnrolledKeysFile) {
+		return bad("enrolledKeysFile must be \"\" (no keys yet) or an absolute, clean path")
+	}
+	for _, p := range []string{c.SSH, c.SSHKeyFile} {
 		if !absClean(p) {
-			return bad("ssh, sshKeyFile and enrolledKeysFile must be absolute, clean paths")
+			return bad("ssh and sshKeyFile must be absolute, clean paths")
 		}
 	}
 	if c.PollSeconds < 30 || c.PollSeconds > 86400 || c.GitHubPollSeconds < 30 || c.GitHubPollSeconds > 86400 {

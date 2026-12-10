@@ -120,11 +120,17 @@ func New(cfg *Config, d Deps) (*Server, error) {
 		s.logf = log.Printf
 	}
 	s.start = s.now()
-	keys, err := approve.LoadKeys(cfg.EnrolledKeysFile)
-	if err != nil {
-		return nil, fmt.Errorf("hub: enrolled keys: %w", err)
+	// No keys file configured: enrol-only (s.keys is empty). A configured
+	// one must load; approve.LoadKeys refuses an empty file.
+	if cfg.EnrolledKeysFile != "" {
+		keys, err := approve.LoadKeys(cfg.EnrolledKeysFile)
+		if err != nil {
+			return nil, fmt.Errorf("hub: enrolled keys: %w", err)
+		}
+		s.keys = keys
+	} else {
+		s.logf("keisi-hub: no approval keys are enrolled: serving only /enroll (and /login, which says so) until one is added to the configuration")
 	}
-	s.keys = keys
 	rc, err := cfg.reviewConfig()
 	if err != nil {
 		return nil, err
@@ -175,6 +181,9 @@ func (s *Server) problemList() []string {
 	return append([]string(nil), s.problems...)
 }
 
+// enrolOnly reports the first-install state: no approval key enrolled.
+func (s *Server) enrolOnly() bool { return len(s.keys) == 0 }
+
 // Handler is the hub's HTTP handler.
 func (s *Server) Handler() http.Handler { return s.handler }
 
@@ -184,8 +193,14 @@ func (s *Server) Handler() http.Handler { return s.handler }
 func (s *Server) Run(ctx context.Context, srv *http.Server, serve func() error) error {
 	pollCtx, stopPoll := context.WithCancel(ctx)
 	var pollWG sync.WaitGroup
-	pollWG.Add(1)
-	go func() { defer pollWG.Done(); s.dash.loop(pollCtx) }()
+	// Enrol-only: nobody can sign in to see the dashboard, so nothing is
+	// polled (no ssh to the servers, no GitHub calls).
+	if s.enrolOnly() {
+		s.logf("keisi-hub: enrol-only: not polling")
+	} else {
+		pollWG.Add(1)
+		go func() { defer pollWG.Done(); s.dash.loop(pollCtx) }()
+	}
 
 	errc := make(chan error, 1)
 	go func() { errc <- serve() }()

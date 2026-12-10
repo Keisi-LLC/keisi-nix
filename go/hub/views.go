@@ -19,6 +19,7 @@ type scriptView interface{ scriptView() }
 type loginView struct {
 	SignedIn  bool
 	RequireUV bool
+	NoKeys    bool // enrol-only: nobody can sign in yet
 }
 
 type enrollView struct {

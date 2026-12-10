@@ -162,7 +162,22 @@ func (s *Server) sessionFor(r *http.Request) *session {
 	if n != 1 {
 		return nil
 	}
-	return s.sessions.lookup(val)
+	sess := s.sessions.lookup(val)
+	// A session lasts only while the key that opened it is enrolled (and
+	// in the enrol-only state there is none).
+	if sess == nil || !s.keyEnrolled(sess.Key) {
+		return nil
+	}
+	return sess
+}
+
+func (s *Server) keyEnrolled(name string) bool {
+	for _, k := range s.keys {
+		if k.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func setSessionCookie(w http.ResponseWriter, v string, maxAge int) {
@@ -260,6 +275,10 @@ func (s *Server) postLoginBegin(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusTooManyRequests, "rate")
 		return
 	}
+	if s.enrolOnly() {
+		jsonError(w, http.StatusConflict, "no-keys")
+		return
+	}
 	id := newID()
 	text := LoginPrefix + randomHex(32)
 	ch := sha256.Sum256([]byte(text))
@@ -324,7 +343,7 @@ func (s *Server) postLogout(w http.ResponseWriter, r *http.Request, sess *sessio
 }
 
 func (s *Server) getLogin(w http.ResponseWriter, r *http.Request) {
-	s.renderScript(w, http.StatusOK, pageLogin, loginView{SignedIn: s.sessionFor(r) != nil, RequireUV: s.cfg.RequireUserVerification})
+	s.renderScript(w, http.StatusOK, pageLogin, loginView{SignedIn: s.sessionFor(r) != nil, RequireUV: s.cfg.RequireUserVerification, NoKeys: s.enrolOnly()})
 }
 
 // ---- enrolment ----------------------------------------------------------------

@@ -93,6 +93,34 @@ let
     rm -f "$2"
     echo "keisi-deploy: stub deployed $1"
   '';
+  # The hub node, with the given approval keys ([ ]: a first install).
+  hubNode = enrolled: { nodes, ... }: {
+    imports = [ self.nixosModules.hub ];
+    services.keisi-hub = {
+      enable = true;
+      hostName = hubName;
+      apps.demo = { repo = "Keisi-LLC/demo"; targets = [ "box" ]; };
+      # Same server, wrong host key: the hub's ssh must refuse it.
+      apps.other = { repo = "Keisi-LLC/demo"; targets = [ "imposter" ]; };
+      targets.box = { host = "box"; hostKey = keys.snakeOilEd25519PublicKey; };
+      targets.imposter = { host = "box"; hostKey = hubKey.public; };
+      approvalKeys = enrolled;
+      githubTokenFiles."Keisi-LLC" = "/etc/keisi-hub-test/github-token";
+      sshKeyFile = "/etc/keisi-hub-test/ssh-key";
+      firewallInterface = "eth1";
+      internal.testGitHubBaseURL = "https://api.github.test";
+      internal.testTLSCertificate = { cert = "${pki}/hub.pem"; key = "${pki}/hub.key"; };
+    };
+    environment.etc."keisi-hub-test/github-token" = { text = token + "\n"; mode = "0400"; };
+    environment.etc."keisi-hub-test/ssh-key" = { source = hubKey.private; mode = "0400"; };
+    security.pki.certificateFiles = [ "${pki}/ca.pem" ];
+    networking.hosts = {
+      "${nodes.github.networking.primaryIPAddress}" = [ "api.github.test" "storage.github.test" ];
+      "127.0.0.1" = [ hubName ];
+    };
+    environment.systemPackages = [ pkgs.curl pkgs.jq ];
+  };
+
 in
 pkgs.testers.runNixOSTest {
   name = "keisi-hub";
@@ -132,32 +160,9 @@ pkgs.testers.runNixOSTest {
     environment.etc."ssh/test_host_ed25519_key" = { source = keys.snakeOilEd25519PrivateKey; mode = "0400"; };
   };
 
-  nodes.hub = { nodes, ... }: {
-    imports = [ self.nixosModules.hub ];
-    services.keisi-hub = {
-      enable = true;
-      hostName = hubName;
-      apps.demo = { repo = "Keisi-LLC/demo"; targets = [ "box" ]; };
-      # Same server, wrong host key: the hub's ssh must refuse it.
-      apps.other = { repo = "Keisi-LLC/demo"; targets = [ "imposter" ]; };
-      targets.box = { host = "box"; hostKey = keys.snakeOilEd25519PublicKey; };
-      targets.imposter = { host = "box"; hostKey = hubKey.public; };
-      approvalKeys = [ approvalA.key ];
-      githubTokenFiles."Keisi-LLC" = "/etc/keisi-hub-test/github-token";
-      sshKeyFile = "/etc/keisi-hub-test/ssh-key";
-      firewallInterface = "eth1";
-      internal.testGitHubBaseURL = "https://api.github.test";
-      internal.testTLSCertificate = { cert = "${pki}/hub.pem"; key = "${pki}/hub.key"; };
-    };
-    environment.etc."keisi-hub-test/github-token" = { text = token + "\n"; mode = "0400"; };
-    environment.etc."keisi-hub-test/ssh-key" = { source = hubKey.private; mode = "0400"; };
-    security.pki.certificateFiles = [ "${pki}/ca.pem" ];
-    networking.hosts = {
-      "${nodes.github.networking.primaryIPAddress}" = [ "api.github.test" "storage.github.test" ];
-      "127.0.0.1" = [ hubName ];
-    };
-    environment.systemPackages = [ pkgs.curl pkgs.jq ];
-  };
+  nodes.hub = hubNode [ approvalA.key ];
+  # A first install: the same hub with no key enrolled yet.
+  nodes.fresh = hubNode [ ];
 
   testScript = ''
     import base64, hashlib, json, re, shlex
@@ -167,6 +172,9 @@ pkgs.testers.runNixOSTest {
     github.wait_for_open_port(443)
     box.wait_for_unit("sshd.service")
     hub.wait_for_unit("keisi-hub.service")
+    fresh.wait_for_unit("keisi-hub.service")
+    fresh.wait_for_unit("caddy.service")
+    fresh.wait_for_open_port(443)
     hub.wait_for_unit("caddy.service")
     hub.wait_for_open_port(443)
     hub.succeed("install -m600 ${approvalA.private} /root/approval_a")
@@ -248,6 +256,25 @@ pkgs.testers.runNixOSTest {
 
     def control(path, body):
         hub.succeed(f"curl -sS --fail -X POST -H 'Content-Type: application/json' --data-binary {shlex.quote(json.dumps(body))} https://api.github.test/_control/{path}")
+
+    with subtest("first install: no key enrolled, the hub serves /enroll only and polls nothing"):
+        def fcurl(method, path):
+            out = fresh.succeed(f"curl -sS -o /root/body -w '%{{http_code}}' -X {method} -H 'Origin: {BASE}' "
+                                f"-H 'Content-Type: application/json' " + ("--data-binary '{}' " if method == "POST" else "") + f"{BASE}{path}")
+            return int(out), fresh.succeed("cat /root/body")
+        assert fcurl("GET", "/healthz") == (200, "ok\n")
+        code, body = fcurl("GET", "/enroll")
+        assert code == 200 and "Enrol a key" in body, body
+        code, body = fcurl("GET", "/login")
+        assert code == 200 and "No key is enrolled on this hub yet." in body, body
+        code, body = fcurl("POST", "/login/begin")
+        assert code == 409 and json.loads(body)["code"] == "no-keys" and "challenge" not in body, (code, body)
+        code, _ = fcurl("GET", "/")
+        assert code == 303, code
+        journal = fresh.succeed("journalctl -u keisi-hub --no-pager")
+        assert "enrol-only: not polling" in journal, journal
+        cfgfile = fresh.succeed("systemctl show -p ExecStart keisi-hub | grep -o '/nix/store/[^ ]*keisi-hub.json'").strip()
+        assert json.loads(fresh.succeed(f"cat {cfgfile}"))["enrolledKeysFile"] == ""
 
     with subtest("TLS, headers and the two kinds of page"):
         assert curl("GET", "/healthz", expect=200)[1] == "ok\n"
