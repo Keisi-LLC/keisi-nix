@@ -40,13 +40,14 @@ func baseStatement() approve.Statement {
 		Tag:      "v2026.12.09",
 		Expect:   strings.Repeat("e", 40),
 		NotAfter: testNow.Unix() + 600,
+		Nonce:    "0123456789abcdef0123456789abcdef",
 	}
 }
 
 func requestFor(st approve.Statement, a softauthn.Assertion) approve.Request {
 	return approve.Request{
 		App: st.App, SHA256: st.SHA256, Commit: st.Commit, Tag: st.Tag, Expect: st.Expect,
-		NotAfter: st.NotAfter,
+		NotAfter: st.NotAfter, Nonce: st.Nonce,
 		Assertion: approve.Assertion{
 			CredentialID:      a.CredentialID,
 			AuthenticatorData: a.AuthenticatorData,
@@ -86,8 +87,15 @@ func TestVerifyRequest(t *testing.T) {
 		{name: "valid, a TYPE member is not type", opts: func(o *softauthn.Options) { o.Extra = `,"TYPE":"webauthn.create","Challenge":"x"` }},
 		{name: "valid, UV clear when not required", opts: func(o *softauthn.Options) { o.Flags = approve.FlagUP }},
 		{name: "valid, UV set when required", cfg: func(c *approve.Config) { c.RequireUserVerification = true }},
-		{name: "valid, other flag bits set", opts: func(o *softauthn.Options) { o.Flags = 0xc5 }},
-		{name: "valid, longer authData (extension bytes)", opts: func(o *softauthn.Options) { o.AuthDataExtra = []byte{0xa0} }},
+		{name: "valid, reserved flag bits set (ignored)", opts: func(o *softauthn.Options) { o.Flags = 0x27 }},
+		{name: "valid, ED with extension bytes", opts: func(o *softauthn.Options) { o.Flags = 0x85; o.AuthDataExtra = []byte{0xa0} }},
+		{name: "BE set (synced passkey)", opts: func(o *softauthn.Options) { o.Flags = 0x0d }, want: approve.ErrBackup},
+		{name: "BE and BS set", opts: func(o *softauthn.Options) { o.Flags = 0x1d }, want: approve.ErrBackup},
+		{name: "BS set alone", opts: func(o *softauthn.Options) { o.Flags = 0x15 }, want: approve.ErrBackup},
+		{name: "AT set", opts: func(o *softauthn.Options) { o.Flags = 0x45 }, want: approve.ErrAttestedData},
+		{name: "AT set with data", opts: func(o *softauthn.Options) { o.Flags = 0x45; o.AuthDataExtra = make([]byte, 80) }, want: approve.ErrAttestedData},
+		{name: "ED set, no extension bytes", opts: func(o *softauthn.Options) { o.Flags = 0x85 }, want: approve.ErrAuthDataLength},
+		{name: "extra bytes without ED", opts: func(o *softauthn.Options) { o.AuthDataExtra = []byte{0xa0} }, want: approve.ErrAuthDataLength},
 
 		// The statement signed differs from the one the server builds.
 		{name: "signed for another target", signed: func(s *approve.Statement) { s.Target = "keisi-home" }, want: approve.ErrChallenge},
@@ -97,6 +105,10 @@ func TestVerifyRequest(t *testing.T) {
 		{name: "signed for another tag", signed: func(s *approve.Statement) { s.Tag = "v2026.12.09.1" }, want: approve.ErrChallenge},
 		{name: "signed for another expect", signed: func(s *approve.Statement) { s.Expect = strings.Repeat("f", 40) }, want: approve.ErrChallenge},
 		{name: "signed for another notafter", signed: func(s *approve.Statement) { s.NotAfter++ }, want: approve.ErrChallenge},
+		{name: "signed for another nonce", signed: func(s *approve.Statement) { s.Nonce = "f123456789abcdef0123456789abcdef" }, want: approve.ErrChallenge},
+		{name: "request with another nonce than signed", req: func(r *approve.Request) { r.Nonce = "00000000000000000000000000000000" }, want: approve.ErrChallenge},
+		{name: "nonce upper case", req: func(r *approve.Request) { r.Nonce = strings.ToUpper(r.Nonce) }, want: approve.ErrNonce, also: approve.ErrMalformed},
+		{name: "nonce missing", req: func(r *approve.Request) { r.Nonce = "" }, want: approve.ErrNonce, also: approve.ErrMalformed},
 		{name: "request for another app than signed", req: func(r *approve.Request) { r.App = "other" }, want: approve.ErrChallenge},
 		{name: "wrong challenge", opts: func(o *softauthn.Options) { o.Challenge = make([]byte, 32) }, want: approve.ErrChallenge},
 		{name: "challenge with padding", opts: func(o *softauthn.Options) {
@@ -264,7 +276,7 @@ func TestVerifyRequest(t *testing.T) {
 func TestStatementText(t *testing.T) {
 	st := baseStatement()
 	want := "keisi-approve-v1 keisi-ovh demo " + strings.Repeat("ab", 32) + " " + strings.Repeat("c", 40) +
-		" v2026.12.09 " + strings.Repeat("e", 40) + " 1800000600"
+		" v2026.12.09 " + strings.Repeat("e", 40) + " 1800000600 0123456789abcdef0123456789abcdef"
 	if st.String() != want {
 		t.Fatalf("statement %q, want %q", st.String(), want)
 	}
@@ -282,6 +294,8 @@ func TestStatementText(t *testing.T) {
 		func(s *approve.Statement) { s.NotAfter = 999_999_999 },
 		func(s *approve.Statement) { s.NotAfter = 10_000_000_000 },
 		func(s *approve.Statement) { s.NotAfter = -1 },
+		func(s *approve.Statement) { s.Nonce = "0123456789abcdef0123456789abcde" },
+		func(s *approve.Statement) { s.Nonce = "0123456789abcdef0123456789abcdeg" },
 	} {
 		s := baseStatement()
 		bad(&s)

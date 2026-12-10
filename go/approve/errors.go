@@ -42,6 +42,7 @@ var (
 	ErrTag              = malformed("bad tag")
 	ErrExpect           = malformed("bad expect: a hub deploy expects a commit (none and unknown are terminal only)")
 	ErrNotAfter         = malformed("bad notafter")
+	ErrNonce            = malformed("bad nonce")
 	ErrTarget           = malformed("bad target")
 	ErrCredentialID     = malformed("bad credential id encoding")
 	ErrAuthDataEncoding = malformed("bad authenticator data encoding")
@@ -65,6 +66,9 @@ var (
 	ErrRPIDHash            = invalid("rpId hash does not match")
 	ErrUserPresence        = invalid("user presence flag not set")
 	ErrUserVerification    = invalid("user verification flag not set")
+	ErrBackup              = invalid("backup flag set: a synced passkey, not a hardware key")
+	ErrAttestedData        = invalid("attested credential data flag set in an assertion")
+	ErrAuthDataLength      = invalid("authenticator data length does not match its extension flag")
 	ErrSignature           = invalid("signature does not verify")
 )
 

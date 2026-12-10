@@ -3,24 +3,27 @@
 // by the Nix build to check an enrolled keys file.
 //
 //	keisi-approve-verify verify-v1 <keys-file> <rp-id> <origin> <require-uv> <target> \
-//	    <app> <sha256> <commit> <tag> <expect> <notafter> <credid> <authdata> <clientdata> <sig>
+//	    <app> <sha256> <commit> <tag> <expect> <notafter> <nonce> <credid> <authdata> <clientdata> <sig>
 //	keisi-approve-verify check-keys <keys-file>
 //
 // Every argument is positional, in a fixed order, and there are no options:
 // nothing is parsed as a flag, so a request field starting with "-" is just
 // a (malformed) value. The first five after verify-v1 are the server's
 // configuration, fixed when keisi-hub-deploy is built (keisi.shipHub and
-// networking.hostName); <require-uv> is 0 or 1. The ten after them are the
+// networking.hostName); <require-uv> is 0 or 1. The eleven after them are the
 // request's fields, in request order; no argument is ever opened as a path
 // except <keys-file>. Standard input is not read.
 //
 // verify-v1 builds the statement from <target> and the fields, checks now <=
-// notafter <= now + 900, and verifies the assertion (package approve).
+// notafter <= now + 900, and verifies the assertion (package approve). It
+// does not look at the nonce beyond its syntax: keisi-hub-deploy consumes
+// it, after this succeeds. It needs no privileges and is run as an
+// unprivileged user.
 //
 //	exit 0   valid: prints "ok <key name>" on stdout
 //	exit 77  well formed, but not a valid, current approval
 //	exit 2   malformed request (or wrong number of arguments)
-//	exit 1   the configuration is wrong (key file, rpId, origin, target)
+//	exit 78  the configuration is wrong (key file, rpId, origin, target)
 //
 // Any failure prints one line, "keisi-approve-verify: <reason>", on stderr.
 package main
@@ -36,7 +39,7 @@ import (
 
 const (
 	exitValid     = 0
-	exitConfig    = 1
+	exitConfig    = 78
 	exitMalformed = 2
 	exitInvalid   = 77
 )
@@ -49,7 +52,7 @@ func fail(code int, err error) {
 func main() {
 	args := os.Args[1:]
 	if len(args) == 0 {
-		fail(exitMalformed, errors.New("usage: keisi-approve-verify verify-v1 <15 arguments> | check-keys <keys-file>"))
+		fail(exitMalformed, errors.New("usage: keisi-approve-verify verify-v1 <16 arguments> | check-keys <keys-file>"))
 	}
 	switch args[0] {
 	case "check-keys":
@@ -69,8 +72,8 @@ func main() {
 }
 
 func verify(a []string, now time.Time) int {
-	if len(a) != 15 {
-		fail(exitMalformed, errors.New("verify-v1 takes exactly 15 arguments"))
+	if len(a) != 16 {
+		fail(exitMalformed, errors.New("verify-v1 takes exactly 16 arguments"))
 	}
 	keysFile, rpID, origin, uv, target := a[0], a[1], a[2], a[3], a[4]
 	cfg := approve.Config{RPID: rpID, Origin: origin}

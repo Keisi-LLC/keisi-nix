@@ -46,6 +46,7 @@ func TestParseRequest(t *testing.T) {
 		iTag
 		iExpect
 		iNotAfter
+		iNonce
 		iCred
 		iAuthData
 		iClient
@@ -86,6 +87,11 @@ func TestParseRequest(t *testing.T) {
 		{"notafter leading zero", with(iNotAfter, "0180000060"), approve.ErrNotAfter},
 		{"notafter sign", with(iNotAfter, "+180000060"), approve.ErrNotAfter},
 		{"notafter dash", with(iNotAfter, "-180000060"), approve.ErrNotAfter},
+		{"nonce short", with(iNonce, f[iNonce][:31]), approve.ErrNonce},
+		{"nonce long", with(iNonce, f[iNonce]+"0"), approve.ErrNonce},
+		{"nonce upper", with(iNonce, strings.ToUpper(f[iNonce])), approve.ErrNonce},
+		{"nonce base64", with(iNonce, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), approve.ErrNonce},
+		{"nonce missing (ten fields)", "approved " + strings.Join(append(append([]string{}, f[:iNonce]...), f[iNonce+1:]...), " "), approve.ErrRequestSyntax},
 		{"credid padding", with(iCred, f[iCred]+"="), approve.ErrCredentialID},
 		{"credid standard alphabet", with(iCred, f[iCred][:len(f[iCred])-1]+"+"), approve.ErrCredentialID},
 		{"credid leading dash", with(iCred, "-"+f[iCred][1:]), nil}, // "-" is base64url

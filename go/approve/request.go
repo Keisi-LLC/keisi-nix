@@ -7,13 +7,15 @@
 // The request, as sent to the server's shiphub user (one line, ASCII,
 // single spaces, at most 4096 bytes):
 //
-//	approved <app> <sha256> <commit> <tag> <expect> <notafter> <credid> <authdata> <clientdata> <sig>
+//	approved <app> <sha256> <commit> <tag> <expect> <notafter> <nonce> <credid> <authdata> <clientdata> <sig>
 //
 // The statement the key signs:
 //
-//	keisi-approve-v1 <target> <app> <sha256> <commit> <tag> <expect> <notafter>
+//	keisi-approve-v1 <target> <app> <sha256> <commit> <tag> <expect> <notafter> <nonce>
 //
-// and the WebAuthn challenge is SHA-256(statement).
+// and the WebAuthn challenge is SHA-256(statement). <nonce> is issued by the
+// server (`nonce <app>`) and consumed by it, once; this package only checks
+// its syntax and that the signature covers it.
 package approve
 
 import (
@@ -34,6 +36,7 @@ var (
 	// Ten digits, no leading zero: one spelling per value, so the statement
 	// rebuilt from the parsed number is the text that was signed.
 	notAfterRe = regexp.MustCompile(`^[1-9][0-9]{9}$`)
+	nonceRe    = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	b64urlRe   = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 	// A host name label sequence, lower case: networking.hostName.
 	targetRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -69,6 +72,7 @@ type Statement struct {
 	Tag      string // vYYYY.MM.DD or vYYYY.MM.DD.N
 	Expect   string // the live commit it replaces, 40 lowercase hex
 	NotAfter int64  // unix seconds, 10 digits, no leading zero
+	Nonce    string // issued by the server for this app, 32 lowercase hex
 }
 
 // ValidTarget reports whether t is a valid statement target: a lower-case
@@ -92,6 +96,8 @@ func (s Statement) Validate() error {
 		return ErrExpect
 	case !notAfterRe.MatchString(strconv.FormatInt(s.NotAfter, 10)):
 		return ErrNotAfter
+	case !nonceRe.MatchString(s.Nonce):
+		return ErrNonce
 	}
 	return nil
 }
@@ -101,7 +107,7 @@ func (s Statement) Validate() error {
 func (s Statement) String() string {
 	return strings.Join([]string{
 		StatementPrefix, s.Target, s.App, s.SHA256, s.Commit, s.Tag, s.Expect,
-		strconv.FormatInt(s.NotAfter, 10),
+		strconv.FormatInt(s.NotAfter, 10), s.Nonce,
 	}, " ")
 }
 
@@ -124,6 +130,7 @@ type Assertion struct {
 type Request struct {
 	App, SHA256, Commit, Tag, Expect string
 	NotAfter                         int64
+	Nonce                            string
 	Assertion                        Assertion
 }
 
@@ -131,15 +138,15 @@ type Request struct {
 func (r Request) Statement(target string) Statement {
 	return Statement{
 		Target: target, App: r.App, SHA256: r.SHA256, Commit: r.Commit,
-		Tag: r.Tag, Expect: r.Expect, NotAfter: r.NotAfter,
+		Tag: r.Tag, Expect: r.Expect, NotAfter: r.NotAfter, Nonce: r.Nonce,
 	}
 }
 
-// Fields is the request's ten words after "approved", in order.
+// Fields is the request's eleven words after "approved", in order.
 func (r Request) Fields() []string {
 	return []string{
 		r.App, r.SHA256, r.Commit, r.Tag, r.Expect,
-		strconv.FormatInt(r.NotAfter, 10),
+		strconv.FormatInt(r.NotAfter, 10), r.Nonce,
 		b64.EncodeToString(r.Assertion.CredentialID),
 		b64.EncodeToString(r.Assertion.AuthenticatorData),
 		b64.EncodeToString(r.Assertion.ClientDataJSON),
@@ -152,26 +159,26 @@ func (r Request) Line() string {
 	return RequestVerb + " " + strings.Join(r.Fields(), " ")
 }
 
-// ParseRequest parses a whole request line: "approved" and ten fields,
+// ParseRequest parses a whole request line: "approved" and eleven fields,
 // single spaces, at most MaxRequestBytes bytes.
 func ParseRequest(line string) (Request, error) {
 	if len(line) > MaxRequestBytes {
 		return Request{}, ErrRequestTooLong
 	}
 	words := strings.Split(line, " ")
-	if len(words) != 11 || words[0] != RequestVerb {
+	if len(words) != 12 || words[0] != RequestVerb {
 		return Request{}, ErrRequestSyntax
 	}
 	return ParseFields(words[1:])
 }
 
-// ParseFields parses the ten fields after "approved", checking each one's
+// ParseFields parses the eleven fields after "approved", checking each one's
 // syntax and length and decoding the base64url ones (without padding,
 // canonical). It accepts nothing else: an empty field, a space or any other
 // byte outside a field's alphabet is an error.
 func ParseFields(f []string) (Request, error) {
 	var r Request
-	if len(f) != 10 {
+	if len(f) != 11 {
 		return r, ErrRequestSyntax
 	}
 	r.App, r.SHA256, r.Commit, r.Tag, r.Expect = f[0], f[1], f[2], f[3], f[4]
@@ -194,17 +201,21 @@ func ParseFields(f []string) (Request, error) {
 		return Request{}, ErrNotAfter
 	}
 	r.NotAfter = n
+	if !nonceRe.MatchString(f[6]) {
+		return Request{}, ErrNonce
+	}
+	r.Nonce = f[6]
 	var a Assertion
-	if a.CredentialID, err = decodeField(f[6], MaxCredentialIDChars); err != nil {
+	if a.CredentialID, err = decodeField(f[7], MaxCredentialIDChars); err != nil {
 		return Request{}, ErrCredentialID
 	}
-	if a.AuthenticatorData, err = decodeField(f[7], MaxAuthDataChars); err != nil {
+	if a.AuthenticatorData, err = decodeField(f[8], MaxAuthDataChars); err != nil {
 		return Request{}, ErrAuthDataEncoding
 	}
-	if a.ClientDataJSON, err = decodeField(f[8], MaxClientDataChars); err != nil {
+	if a.ClientDataJSON, err = decodeField(f[9], MaxClientDataChars); err != nil {
 		return Request{}, ErrClientDataEnc
 	}
-	if a.Signature, err = decodeField(f[9], MaxSignatureChars); err != nil {
+	if a.Signature, err = decodeField(f[10], MaxSignatureChars); err != nil {
 		return Request{}, ErrSignatureEnc
 	}
 	r.Assertion = a

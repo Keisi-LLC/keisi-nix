@@ -20,6 +20,10 @@ type Config struct {
 const (
 	FlagUP = 0x01 // user present
 	FlagUV = 0x04 // user verified
+	FlagBE = 0x08 // backup eligible: the credential can be synced (a passkey)
+	FlagBS = 0x10 // backed up
+	FlagAT = 0x40 // attested credential data included (registration only)
+	FlagED = 0x80 // extension data included
 )
 
 var (
@@ -75,7 +79,12 @@ func VerifyRequest(cfg Config, keys []Key, target string, r Request, now time.Ti
 //     exactly, whose origin is cfg.Origin exactly, and whose crossOrigin,
 //     if present, is false;
 //   - authenticatorData is at least 37 bytes, starts with SHA-256(rpId),
-//     and has UP set (and UV, if cfg.RequireUserVerification);
+//     and has UP set (and UV, if cfg.RequireUserVerification); BE and BS
+//     clear (a hardware key, not a synced passkey whose private key lives
+//     in a cloud account); AT clear (it belongs in registrations); and it is
+//     exactly 37 bytes unless ED is set, then longer. Extension data (ED) is
+//     accepted and not interpreted: it is covered by the signature, the hub
+//     requests no extensions, and nothing here depends on it;
 //   - the signature is ASN.1 DER ECDSA P-256 with SHA-256, by that key, over
 //     authenticatorData || SHA-256(clientDataJSON); high and low S are both
 //     accepted, as WebAuthn allows.
@@ -121,6 +130,15 @@ func Verify(cfg Config, keys []Key, challenge []byte, a Assertion) (Key, error) 
 	}
 	if cfg.RequireUserVerification && flags&FlagUV == 0 {
 		return Key{}, ErrUserVerification
+	}
+	if flags&(FlagBE|FlagBS) != 0 {
+		return Key{}, ErrBackup
+	}
+	if flags&FlagAT != 0 {
+		return Key{}, ErrAttestedData
+	}
+	if (flags&FlagED != 0) != (len(ad) > 37) {
+		return Key{}, ErrAuthDataLength
 	}
 
 	cdHash := sha256.Sum256(a.ClientDataJSON)
