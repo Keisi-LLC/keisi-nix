@@ -287,6 +287,11 @@ func (s *Server) postReview(w http.ResponseWriter, r *http.Request, sess *sessio
 		refused(err)
 		return
 	}
+	if code, msg := diffRefusal(rv); code != "" {
+		s.renderText(w, http.StatusUnprocessableEntity, pageRefused, refusedView{textCommon: textCommon{CSRF: sess.CSRF},
+			App: app, Target: target, Tag: tag, Code: code, Message: msg})
+		return
+	}
 	if id := s.findOpenReview(app, target, rv.Commit, rv.Base); id != "" {
 		http.Redirect(w, r, "/review/"+id, http.StatusSeeOther)
 		return

@@ -1630,3 +1630,76 @@ func TestGetApproveHasNoSideEffects(t *testing.T) {
 		t.Fatal("prepare kept the stray download")
 	}
 }
+
+// Text no file page would show is refused: a diff preamble, and a diff
+// whose files are not the comparison's.
+func TestDiffMustMatchTheFileList(t *testing.T) {
+	e := newEnv(t)
+	c := e.login()
+	try := func(edit func(string) string) resp {
+		e.gh.EditDiff(edit)
+		return c.form("/review", url.Values{"app": {testApp}, "target": {testTarget}, "tag": {fakegithub.ReleaseTag}})
+	}
+	for name, tc := range map[string]struct {
+		edit func(string) string
+		code string
+		says []string
+	}{
+		"preamble": {func(d string) string { return "hidden text\n" + d }, "diff-preamble", []string{"1 line(s) before its first file"}},
+		"extra file": {func(d string) string {
+			return d + "diff --git a/hidden.go b/hidden.go\n--- a/hidden.go\n+++ b/hidden.go\n@@ -1 +1 @@\n-a\n+b\n"
+		}, "diff-files", []string{"Not matched to a file GitHub lists: diff --git a/hidden.go b/hidden.go"}},
+		"renamed in the diff": {func(d string) string {
+			return strings.Replace(d, "diff --git a/main.go b/main.go", "diff --git a/main.go b/other.go", 1)
+		}, "diff-files", []string{"GitHub lists main.go; the diff has no such file.", "diff --git a/main.go b/other.go"}},
+		"file missing": {func(d string) string {
+			i := strings.Index(d, "diff --git a/main.go")
+			j := strings.Index(d[i+1:], "diff --git ")
+			return d[:i] + d[i+1+j:]
+		}, "diff-files", []string{"GitHub lists main.go; the diff has no such file."}},
+	} {
+		r := try(tc.edit)
+		if r.Code != http.StatusUnprocessableEntity || !strings.Contains(r.Body, tc.code) {
+			t.Errorf("%s: %d %s", name, r.Code, r.Body)
+			continue
+		}
+		for _, s := range tc.says {
+			if !strings.Contains(r.Body, s) {
+				t.Errorf("%s: the page does not say %q: %s", name, s, r.Body)
+			}
+		}
+	}
+	ents, _ := os.ReadDir(filepath.Join(e.cfg.StateDir, "reviews"))
+	if len(ents) != 0 {
+		t.Fatal("a refused review was stored")
+	}
+	e.gh.EditDiff(nil)
+	c.openReview(fakegithub.ReleaseTag)
+}
+
+func TestDiffMismatchNames(t *testing.T) {
+	long := strings.Repeat("d/", 60) + "f.go" // the header wraps
+	diff := "diff --git a/" + long + " b/" + long + "\n@@ -1 +1 @@\n-a\n+b\n" +
+		"diff --git a/old.go b/new.go\nsimilarity index 100%\n" +
+		"diff --git \"a/sp\\303\\251cial\" \"b/sp\\303\\251cial\"\n@@ -1 +1 @@\n-a\n+b\n"
+	rv := &review.Review{Diff: review.SplitDiff(review.Scrub([]byte(diff), "| ", true)), Compare: &review.Comparison{Files: []review.File{
+		{Name: review.Text(long)},
+		{Name: "new.go", PreviousName: "old.go", Renamed: true},
+		{Name: "sp??cial"},
+	}}}
+	if !rv.Diff.Files[0].Continues {
+		t.Fatal("the long header does not wrap")
+	}
+	if m := diffMismatch(rv); len(m) != 0 {
+		t.Fatalf("matching lists: %v", m)
+	}
+	rv.Compare.Files = append(rv.Compare.Files, review.File{Name: "also weird"})
+	if m := diffMismatch(rv); len(m) != 2 || !strings.Contains(m[0], "cannot be compared") || !strings.Contains(m[1], `"a/sp\303\251cial"`) {
+		t.Fatalf("one unplain name too many: %v", m)
+	}
+	rv.Compare.Truncated = "GitHub lists at most 300 changed files"
+	rv.Compare.Files = rv.Compare.Files[:1]
+	if m := diffMismatch(rv); len(m) != 0 {
+		t.Fatalf("a truncated list is not compared: %v", m)
+	}
+}

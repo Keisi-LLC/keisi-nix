@@ -183,20 +183,19 @@ type itemRow struct {
 
 type reviewPageView struct {
 	textCommon
-	ID         string
-	Meta       *reviewMeta
-	Review     *review.Review
-	Sensitive  []itemRow
-	Files      []itemRow
-	Items      int
-	Marked     int
-	AllMarked  bool
-	NextHref   string
-	LastError  string
-	JobID      string
-	JobState   string
-	JobSpent   bool
-	OtherNames []review.Text // compare files that are not in the diff (should be none)
+	ID        string
+	Meta      *reviewMeta
+	Review    *review.Review
+	Sensitive []itemRow
+	Files     []itemRow
+	Items     int
+	Marked    int
+	AllMarked bool
+	NextHref  string
+	LastError string
+	JobID     string
+	JobState  string
+	JobSpent  bool
 }
 
 type itemPageView struct {
