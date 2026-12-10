@@ -231,10 +231,11 @@ func (s *Server) findOpenReview(app, target, commit, base string) string {
 	return ""
 }
 
-// reviewDeployed: one of the review's jobs went live.
+// reviewDeployed: one of the review's jobs went live, as the server's
+// record confirmed afterwards.
 func (s *Server) reviewDeployed(m *reviewMeta) bool {
 	for _, j := range m.Jobs {
-		if jr, err := s.loadJob(j); err == nil && jr.State == jobLive {
+		if jr, err := s.loadJob(j); err == nil && jobConfirmed(jr) {
 			return true
 		}
 	}
@@ -388,6 +389,9 @@ func (s *Server) getReview(w http.ResponseWriter, r *http.Request, sess *session
 		v.JobID = lr.meta.Jobs[n-1]
 		if jr, err := s.loadJob(v.JobID); err == nil {
 			v.JobState = jr.State
+			if jr.State == jobLive && !jobConfirmed(jr) {
+				v.JobState = "ended (exit 0), not confirmed live"
+			}
 			v.JobSpent = nonceSpent(jr)
 		}
 	}

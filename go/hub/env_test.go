@@ -64,6 +64,8 @@ type fakeRemote struct {
 	exit int
 	// hold, if set, keeps a deploy running until it is closed or ctx ends.
 	hold chan struct{}
+	// afterDeploy, if set, runs after a deploy that worked.
+	afterDeploy func()
 }
 
 func (f *fakeRemote) Live(ctx context.Context, target, app string) ([]byte, error) {
@@ -159,6 +161,9 @@ func (f *fakeRemote) Deploy(ctx context.Context, target, line string, bin io.Rea
 	fmt.Fprintf(out, "keisi-deploy: \x1b[31mdeployed\x1b[0m <b>%s</b>\n", req.App)
 	f.setLive(req.App, target, req.Commit, req.Tag)
 	fmt.Fprintf(out, "keisi-ship: recorded %s %s as live for %s\n", req.Commit, req.Tag, req.App)
+	if f.afterDeploy != nil {
+		f.afterDeploy()
+	}
 	return 0, nil
 }
 

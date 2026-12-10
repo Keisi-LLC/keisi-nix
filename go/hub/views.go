@@ -218,20 +218,23 @@ type itemPageView struct {
 
 type jobPageView struct {
 	textCommon
-	Job      *jobRecord
-	Running  bool
-	Output   []review.Text
-	Lost     bool
-	Outcome  string
-	Steps    []jobStep
-	ReviewID string
-	Again    bool // the approval is spent: prepare again for another try
+	Job     *jobRecord
+	Running bool
+	// Confirmed: live, as the server's record said afterwards.
+	Confirmed bool
+	Output    []review.Text
+	Lost      bool
+	Outcome   string
+	Steps     []jobStep
+	ReviewID  string
+	Again     bool // the approval is spent: prepare again for another try
 }
 
 type jobStep struct {
-	Done  bool
-	Fail  bool
-	Label string
+	Done   bool
+	Fail   bool
+	Unsure bool // ended, outcome not confirmed
+	Label  string
 }
 
 type historyPageView struct {

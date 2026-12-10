@@ -1439,3 +1439,61 @@ func TestReviewSizeCaps(t *testing.T) {
 		t.Fatal("no review stored")
 	}
 }
+
+// Exit 0 is not "live": only a live record that names the commit, asked
+// afterwards, ticks the last step, colours the outcome as good, counts the
+// review as done and makes a plain history entry.
+func TestJobLiveNotConfirmed(t *testing.T) {
+	e := newEnv(t)
+	c := e.login()
+	ship := func() (string, string) {
+		id := c.openReview(fakegithub.ReleaseTag)
+		c.markAll(id)
+		m := c.prepare(id)
+		r := c.approve(id, sign(e.key, b64d(t, m["challenge"].(string)), softauthn.Options{}))
+		if r.Code != 200 {
+			t.Fatalf("approve: %d %s", r.Code, r.Body)
+		}
+		return id, r.json(t)["job"].(string)
+	}
+	check := func(name, rid, jid, note, step string, history bool) {
+		t.Helper()
+		j := e.waitJob(jid)
+		if j.State != jobLive || j.Note != note {
+			t.Fatalf("%s: %+v", name, j)
+		}
+		b := c.do("GET", "/job/"+jid, nil, nil).Body
+		if !strings.Contains(b, "NOT confirmed live") || strings.Contains(b, `class="notice ok"`) ||
+			strings.Contains(b, "&#10003; Deployed and recorded as live") || !strings.Contains(b, step) ||
+			!strings.Contains(b, "box reported: approval and upload checked") {
+			t.Errorf("%s: job page: %s", name, b)
+		}
+		lr, _ := e.s.loadReview(rid)
+		if e.s.reviewDeployed(lr.meta) {
+			t.Errorf("%s: the review counts as deployed", name)
+		}
+		if !strings.Contains(c.do("GET", "/review/"+rid, nil, nil).Body, "not confirmed live") {
+			t.Errorf("%s: the review page says the job is live", name)
+		}
+		h := c.do("GET", "/history", nil, nil).Body
+		if strings.Contains(h, "/job/"+jid) != history {
+			t.Errorf("%s: in history: %v", name, !history)
+		}
+		if history && !strings.Contains(h, "Not confirmed:</strong> demo") {
+			t.Errorf("%s: history entry not marked: %s", name, h)
+		}
+	}
+	// The server cannot be asked afterwards.
+	e.rm.afterDeploy = func() { e.rm.mu.Lock(); e.rm.down[testTarget] = true; e.rm.mu.Unlock() }
+	rid, jid := ship()
+	check("live-unchecked", rid, jid, "live-unchecked", "? Deployed (exit 0); not confirmed live: box could not be asked afterwards", true)
+
+	// The server's record names something else afterwards.
+	e.rm.mu.Lock()
+	e.rm.down[testTarget] = false
+	e.rm.live[testApp+" "+testTarget] = fakegithub.Base + " " + fakegithub.BaseTag
+	e.rm.mu.Unlock()
+	e.rm.afterDeploy = func() { e.rm.setLive(testApp, testTarget, fakegithub.Later, "v2026.12.11") }
+	rid, jid = ship()
+	check("live-differs", rid, jid, "live-differs", "&#10007; Deployed (exit 0); not confirmed live: box&#39;s record names something else", false)
+}

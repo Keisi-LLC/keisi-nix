@@ -176,7 +176,9 @@ func (s *Server) runJob(j *jobRecord, line string, release func()) {
 		if err := os.RemoveAll(binDir); err != nil {
 			s.logf("keisi-hub: job %s: cannot remove the binary: %v", j.ID, err)
 		}
-		if state == jobLive && note != "live-differs" {
+		// Confirmed live: a history entry. Not checked: an entry marked
+		// not confirmed. Something else live: none.
+		if state == jobLive && (note == "" || note == "live-unchecked") {
 			s.appendHistory(j)
 		}
 		release()
@@ -326,6 +328,9 @@ type historyEntry struct {
 	SHA256  string    `json:"sha256"`
 	Signer  string    `json:"signer"`
 	Job     string    `json:"job"`
+	// Unconfirmed: the deploy exited 0 but the hub could not ask the
+	// server what is live afterwards.
+	Unconfirmed bool `json:"unconfirmed,omitempty"`
 }
 
 func (h *historyEntry) check() bool {
@@ -337,7 +342,7 @@ func (h *historyEntry) check() bool {
 
 func (s *Server) appendHistory(j *jobRecord) {
 	b, _ := json.Marshal(historyEntry{Version: 1, Time: j.Ended, App: j.App, Target: j.Target, Tag: j.Tag, Commit: j.Commit,
-		Base: j.Base, SHA256: j.SHA256, Signer: j.Signer, Job: j.ID})
+		Base: j.Base, SHA256: j.SHA256, Signer: j.Signer, Job: j.ID, Unconfirmed: j.Note != ""})
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := appendLine(filepath.Join(s.dir, "history.jsonl"), b); err != nil {
@@ -415,9 +420,13 @@ func exitMeaning(j *jobRecord) string {
 	case j.Note == "binary-changed":
 		return "The downloaded binary is not the one that was approved (or is gone); nothing was sent. Prepare again."
 	case j.State == jobLive && j.Note == "live-differs":
-		return "The deploy exited 0, but " + j.Target + "'s record of what is live for " + j.App + " does not name " + j.Commit + ". Check the server."
+		return "NOT confirmed live. The deploy exited 0, but afterwards " + j.Target + "'s record of what is live for " + j.App +
+			" does not name " + j.Commit + ": something else may be live. Check the server (journalctl -t keisi-deploy) and the dashboard."
 	case j.State == jobLive && j.Note == "live-unchecked":
-		return j.App + " " + j.Tag + " was deployed to " + j.Target + " (exit 0), but the hub could not ask it what is live afterwards. Check the dashboard."
+		return "NOT confirmed live. The deploy exited 0, but the hub could not ask " + j.Target + " what is live afterwards, so it does not know whether " +
+			j.App + " " + j.Tag + " is live. Check the dashboard (it asks again) or the server."
+	case j.State == jobLive && j.Note != "":
+		return "NOT confirmed live (" + j.Note + "). Check the server."
 	case j.State == jobLive:
 		return j.App + " " + j.Tag + " (" + j.Commit + ") is live on " + j.Target + "."
 	}
@@ -465,7 +474,8 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request, sess *session) {
 		s.textError(w, r, 500, "This job's record is damaged; see /problems. Check the server.")
 		return
 	}
-	v := jobPageView{textCommon: textCommon{CSRF: sess.CSRF}, Job: j, Running: j.State == jobRunning, Outcome: exitMeaning(j), ReviewID: j.Review, Again: nonceSpent(j)}
+	v := jobPageView{textCommon: textCommon{CSRF: sess.CSRF}, Job: j, Running: j.State == jobRunning, Confirmed: jobConfirmed(j),
+		Outcome: exitMeaning(j), ReviewID: j.Review, Again: nonceSpent(j)}
 	if raw, err := readCapped(filepath.Join(s.jobDir(id), "output.log"), maxJobOutput); err == nil {
 		v.Lost = len(raw) >= maxJobOutput
 		for _, l := range strings.Split(strings.TrimSuffix(string(review.Scrub(raw, "", false)), "\n"), "\n") {
@@ -482,10 +492,27 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request, sess *session) {
 	v.Steps = []jobStep{
 		{Done: true, Label: "The hub verified the approval (signed by " + j.Signer + ")"},
 		{Done: verified || j.State == jobLive, Fail: !verified && j.State != jobRunning && j.State != jobLive,
-			Label: j.Target + " checked the approval and the upload"},
-		{Done: j.State == jobLive, Fail: j.State == jobFailed || j.State == jobUnknown, Label: "Deployed and recorded as live"},
+			Label: j.Target + " reported: approval and upload checked"},
+		lastStep(j),
 	}
 	s.renderText(w, http.StatusOK, pageJob, v)
+}
+
+// jobConfirmed: the deploy exited 0 and the server's record, asked
+// afterwards, names the commit.
+func jobConfirmed(j *jobRecord) bool { return j.State == jobLive && j.Note == "" }
+
+// lastStep is the job page's last step: ticked only when confirmed.
+func lastStep(j *jobRecord) jobStep {
+	switch {
+	case jobConfirmed(j):
+		return jobStep{Done: true, Label: "Deployed and recorded as live"}
+	case j.State == jobLive && j.Note == "live-unchecked":
+		return jobStep{Unsure: true, Label: "Deployed (exit 0); not confirmed live: " + j.Target + " could not be asked afterwards"}
+	case j.State == jobLive:
+		return jobStep{Fail: true, Label: "Deployed (exit 0); not confirmed live: " + j.Target + "'s record names something else"}
+	}
+	return jobStep{Fail: j.State == jobFailed || j.State == jobUnknown, Label: "Deployed and recorded as live"}
 }
 
 func textStrings(t []review.Text) []string {
