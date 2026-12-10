@@ -34,6 +34,7 @@ var (
 	keyRe    = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
 	b64Re    = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 	codeRe   = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
+	labelRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`)
 	hostRe   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
 )
 
@@ -179,6 +180,20 @@ func ParseKeyName(s string) (KeyName, error) {
 
 func (v KeyName) String() string { return v.s }
 
+// Label is a link's name on the dashboard ("AppShelf"):
+// [A-Za-z0-9][A-Za-z0-9._-]{0,31}.
+type Label struct{ s string }
+
+// ParseLabel checks a label.
+func ParseLabel(s string) (Label, error) {
+	if err := check(labelRe, s); err != nil {
+		return Label{}, err
+	}
+	return Label{s}, nil
+}
+
+func (v Label) String() string { return v.s }
+
 // B64 is base64url without padding (a credential id, a challenge, a public
 // key), at most 4096 characters.
 type B64 struct{ s string }
@@ -296,6 +311,7 @@ func (v ID) MarshalText() ([]byte, error)      { return []byte(v.s), nil }
 func (v Nonce) MarshalText() ([]byte, error)   { return []byte(v.s), nil }
 func (v Token) MarshalText() ([]byte, error)   { return []byte(v.s), nil }
 func (v KeyName) MarshalText() ([]byte, error) { return []byte(v.s), nil }
+func (v Label) MarshalText() ([]byte, error)   { return []byte(v.s), nil }
 func (v B64) MarshalText() ([]byte, error)     { return []byte(v.s), nil }
 func (v Host) MarshalText() ([]byte, error)    { return []byte(v.s), nil }
 func (v Code) MarshalText() ([]byte, error)    { return []byte(v.s), nil }

@@ -193,6 +193,7 @@ func testConfig(dir, keysFile string) *Config {
 		RequireUserVerification: true,
 		PollSeconds:             300,
 		GitHubPollSeconds:       300,
+		Links:                   []LinkConfig{},
 	}
 }
 

@@ -565,6 +565,14 @@ func (s *Server) postRefresh(w http.ResponseWriter, r *http.Request, sess *sessi
 func (s *Server) getDashboard(w http.ResponseWriter, r *http.Request, sess *session) {
 	now := s.now()
 	v := dashboardView{AllowLarge: s.cfg.AllowLarge, Problems: len(s.problemList()), TestGitHub: s.cfg.TestGitHubBaseURL != ""}
+	for _, l := range s.cfg.Links {
+		// Checked by ParseConfig; a link that does not check is left out.
+		name, err1 := safe.ParseLabel(l.Name)
+		host, err2 := safe.ParseHost(l.Host)
+		if err1 == nil && err2 == nil && l.Port >= 0 && l.Port <= 65535 {
+			v.Links = append(v.Links, linkView{Name: name, Host: host, Port: l.Port})
+		}
+	}
 	v.CSRF, _ = safe.ParseToken(sess.CSRF)
 	v.VAPIDKey, _ = safe.ParseB64(approve.EncodeB64(s.vapid.Public()))
 

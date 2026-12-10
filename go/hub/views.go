@@ -69,6 +69,15 @@ type dashboardView struct {
 	AllowLarge bool
 	// TestGitHub: as loginView's.
 	TestGitHub bool
+	// Links: other tailnet tools (configuration).
+	Links []linkView
+}
+
+// linkView is https://<Host>[:<Port>]/ named Name; Port 0 is 443.
+type linkView struct {
+	Name safe.Label
+	Host safe.Host
+	Port int
 }
 
 type dashAppView struct {

@@ -263,7 +263,9 @@ The hub runs on its own small host on the tailnet (import
 2. **Dashboard**: for each app and server, what the server's record says is
    live (`live <app>` over ssh) and the newest tag with a finished build
    (GitHub). A push notification (Web Push; on an iPhone, add the page to
-   the Home Screen first) when a new build is ready.
+   the Home Screen first) when a new build is ready. `links` adds plain
+   links to other tailnet tools (AppShelf, for iPhone and Mac builds); the
+   hub never contacts them.
 3. **Review**: keisi-ship's review (`go/review`): the release commit, the
    commits, sensitive files in full, then every file, each with a
    *Reviewed* mark bound to that file's content digest. Repo text is shown

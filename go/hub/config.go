@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"keisi.dev/keisi-nix/go/approve"
+	"keisi.dev/keisi-nix/go/hub/safe"
 	"keisi.dev/keisi-nix/go/review"
 )
 
@@ -56,7 +57,22 @@ type Config struct {
 	// trust store. Empty in production; modules/hub.nix sets it only from
 	// services.keisi-hub.internal.testGitHubBaseURL.
 	TestGitHubBaseURL string `json:"testGitHubBaseURL"`
+
+	// Links are other tailnet tools the dashboard links to (AppShelf):
+	// https://<host>[:<port>]/, at most maxLinks. The hub never contacts
+	// them; the browser follows the link.
+	Links []LinkConfig `json:"links"`
 }
+
+// LinkConfig is one dashboard link: a label, a host name and a port (0:
+// the default, 443).
+type LinkConfig struct {
+	Name string `json:"name"`
+	Host string `json:"host"`
+	Port int    `json:"port"`
+}
+
+const maxLinks = 8
 
 // AppConfig is one app: its repo, the targets it ships to and its go.mod
 // guards (review.App).
@@ -129,7 +145,7 @@ func requireFields(data []byte) error {
 	}
 	for _, k := range []string{"listen", "origin", "rpId", "requireUserVerification", "stateDir", "apps", "targets",
 		"ssh", "sshKeyFile", "githubTokenFiles", "enrolledKeysFile", "pollSeconds", "githubPollSeconds", "allowLarge",
-		"testGitHubBaseURL"} {
+		"testGitHubBaseURL", "links"} {
 		if _, ok := m[k]; !ok {
 			return fmt.Errorf("config: %q is missing", k)
 		}
@@ -207,6 +223,20 @@ func (c *Config) Validate() error {
 			if _, ok := c.Targets[t]; !ok {
 				return bad("app %s: target %s is not in targets", name, t)
 			}
+		}
+	}
+	if len(c.Links) > maxLinks {
+		return bad("at most %d links", maxLinks)
+	}
+	for _, l := range c.Links {
+		if _, err := safe.ParseLabel(l.Name); err != nil {
+			return bad("link %q: bad name", l.Name)
+		}
+		if _, err := safe.ParseHost(l.Host); err != nil || len(l.Host) > 253 || !strings.Contains(l.Host, ".") {
+			return bad("link %s: host must be a full host name", l.Name)
+		}
+		if l.Port < 0 || l.Port > 65535 {
+			return bad("link %s: port must be 0 (443) to 65535", l.Name)
 		}
 	}
 	if c.TestGitHubBaseURL != "" {

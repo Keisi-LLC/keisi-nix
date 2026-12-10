@@ -1011,6 +1011,22 @@ func TestConfig(t *testing.T) {
 		}),
 		"trailing data": append(append([]byte{}, b...), []byte(" {}")...),
 		"wrong type":    mut(func(c map[string]any) { c["allowLarge"] = "yes" }),
+		"missing links": mut(func(c map[string]any) { delete(c, "links") }),
+		"link label": mut(func(c map[string]any) {
+			c["links"] = []any{map[string]any{"name": "App Shelf", "host": "a.ts.net", "port": 0}}
+		}),
+		"link host": mut(func(c map[string]any) {
+			c["links"] = []any{map[string]any{"name": "A", "host": "evil.test/x", "port": 0}}
+		}),
+		"link bare host": mut(func(c map[string]any) {
+			c["links"] = []any{map[string]any{"name": "A", "host": "localhost", "port": 0}}
+		}),
+		"link port": mut(func(c map[string]any) {
+			c["links"] = []any{map[string]any{"name": "A", "host": "a.ts.net", "port": 70000}}
+		}),
+		"link extra": mut(func(c map[string]any) {
+			c["links"] = []any{map[string]any{"name": "A", "host": "a.ts.net", "port": 1, "url": "javascript:x"}}
+		}),
 	} {
 		if _, err := ParseConfig(data); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -1748,6 +1764,21 @@ func TestDiffMismatchNames(t *testing.T) {
 	rv.Compare.FilesListed = review.CompareMaxFiles
 	if m := diffMismatch(rv); len(m) != 0 {
 		t.Fatalf("a cut file list is not compared: %v", m)
+	}
+}
+
+// Configured links are on the dashboard, built from checked parts.
+func TestDashboardLinks(t *testing.T) {
+	e := newEnv(t)
+	c := e.login()
+	if strings.Contains(c.do("GET", "/", nil, nil).Body, "Also on the tailnet") {
+		t.Fatal("links line with no links")
+	}
+	e.cfg.Links = []LinkConfig{{Name: "AppShelf", Host: "keisi-forge.taila70b3f.ts.net", Port: 4160}, {Name: "Other", Host: "x.ts.net"}}
+	e.start()
+	b := c.do("GET", "/", nil, nil).Body
+	if !strings.Contains(b, `<a href="https://keisi-forge.taila70b3f.ts.net:4160/">AppShelf</a>`) || !strings.Contains(b, `<a href="https://x.ts.net/">Other</a>`) {
+		t.Fatalf("dashboard links: %s", b)
 	}
 }
 
