@@ -17,6 +17,7 @@
       nixosModules = {
         base = import ./modules/base.nix; # ssh/firewall/deploy-user/gc/sops age; keisi.tailnetOnly, keisi.healthcheck
         apps = import ./modules/apps.nix; # the managed app runner (app@ + Caddy) + keisi-ship's `ship` user + Mailpit + opt-in PostgreSQL
+        hub = import ./modules/hub.nix; # keisi-hub: review and approve ships from a phone (its own host; not with base/apps)
       };
 
       # `keisi-nix.lib.mkHost { system; hostName; modules; }` → a nixosSystem.
@@ -29,6 +30,8 @@
         # logins: go/approve), and a software authenticator for tests only.
         keisi-approve-verify = pkgs.callPackage ./pkgs/keisi-approve-verify.nix { };
         keisi-approve-testsign = pkgs.callPackage ./pkgs/keisi-approve-testsign.nix { };
+        # The hub itself (services.keisi-hub, modules/hub.nix).
+        keisi-hub = pkgs.callPackage ./pkgs/keisi-hub.nix { };
       });
 
       # Scaffolds: `nix flake init -t github:<owner>/keisi-nix#app|#infra`
