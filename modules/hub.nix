@@ -74,6 +74,7 @@ let
     # "" with no keys: the enrol-only state (go/hub, Config.EnrolledKeysFile).
     enrolledKeysFile = if cfg.approvalKeys == [ ] then "" else "${keysFile}";
     testGitHubBaseURL = if test.testGitHubBaseURL == null then "" else test.testGitHubBaseURL;
+    links = map (l: { inherit (l) name host; port = if l.port == null then 0 else l.port; }) cfg.links;
   });
 
   nameRe = "[a-z][a-z0-9-]{0,31}";
@@ -215,6 +216,36 @@ in
       description = "keisi-ship's --allow-large for every review: show a review GitHub truncated (saying what was not shown) instead of refusing it.";
     };
 
+    links = mkOption {
+      type = types.listOf (types.submodule {
+        options = {
+          name = mkOption {
+            type = types.strMatching "[A-Za-z0-9][A-Za-z0-9._-]{0,31}";
+            example = "AppShelf";
+            description = "The link's text on the dashboard.";
+          };
+          host = mkOption {
+            type = types.strMatching hostRe;
+            example = "keisi-forge.taila70b3f.ts.net";
+            description = "The host name the link opens over https.";
+          };
+          port = mkOption {
+            type = types.nullOr types.port;
+            default = null;
+            example = 4160;
+            description = "The port (null: 443).";
+          };
+        };
+      });
+      default = [ ];
+      example = lib.literalExpression ''[ { name = "AppShelf"; host = "keisi-forge.taila70b3f.ts.net"; port = 4160; } ]'';
+      description = ''
+        Other tailnet tools the dashboard links to, as https://<host>[:<port>]/
+        (at most 8). The hub never contacts them: only the browser follows
+        the link.
+      '';
+    };
+
     pollSeconds = mkOption {
       type = types.ints.between 30 86400;
       default = 300;
@@ -276,6 +307,10 @@ in
 
   config = mkIf cfg.enable {
     assertions = [
+      {
+        assertion = lib.length cfg.links <= 8 && lib.all (l: lib.hasInfix "." l.host && lib.stringLength l.host <= 253) cfg.links;
+        message = "services.keisi-hub.links: at most 8, each host a full host name (with a dot).";
+      }
       {
         assertion = builtins.match hostRe cfg.hostName != null && lib.hasInfix "." cfg.hostName;
         message = "services.keisi-hub.hostName must be the hub's full lower-case tailnet name, e.g. \"keisi-hub.taila70b3f.ts.net\".";

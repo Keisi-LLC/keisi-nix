@@ -24,6 +24,7 @@ func TestParsers(t *testing.T) {
 		"nonce":  {func(s string) (string, error) { v, e := ParseNonce(s); return v.String(), e }, []string{strings.Repeat("0", 32)}, []string{"", strings.Repeat("0", 31), strings.Repeat("F", 32), strings.Repeat("0", 32) + "\n"}},
 		"token":  {func(s string) (string, error) { v, e := ParseToken(s); return v.String(), e }, []string{strings.Repeat("f", 64)}, []string{"", strings.Repeat("f", 65), "\"" + strings.Repeat("f", 63)}},
 		"key":    {func(s string) (string, error) { v, e := ParseKeyName(s); return v.String(), e }, []string{"yubikey-a"}, []string{"", "Key A", "k\"", "k<"}},
+		"label":  {func(s string) (string, error) { v, e := ParseLabel(s); return v.String(), e }, []string{"AppShelf", "a.b_c-1"}, []string{"", "App Shelf", "-x", "a<b", "a\"b", "a&b", "a/b", "abcdefghijklmnopqrstuvwxyz0123456"}},
 		"b64":    {func(s string) (string, error) { v, e := ParseB64(s); return v.String(), e }, []string{"AAAA", "a-_Z"}, []string{"", "AA==", "a+b/", "a b", "a\"", strings.Repeat("A", 4097)}},
 		"host":   {func(s string) (string, error) { v, e := ParseHost(s); return v.String(), e }, []string{"keisi-hub.tail1234.ts.net"}, []string{"", "Hub.ts.net", "hub..ts.net", "-hub.ts.net", "hub.ts.net/", "hub ts"}},
 	}

@@ -100,6 +100,7 @@ let
       enable = true;
       hostName = hubName;
       apps.demo = { repo = "Keisi-LLC/demo"; targets = [ "box" ]; };
+      links = [ { name = "AppShelf"; host = "keisi-forge.taila70b3f.ts.net"; port = 4160; } ];
       # Same server, wrong host key: the hub's ssh must refuse it.
       apps.other = { repo = "Keisi-LLC/demo"; targets = [ "imposter" ]; };
       targets.box = { host = "box"; hostKey = keys.snakeOilEd25519PublicKey; };
@@ -310,6 +311,7 @@ pkgs.testers.runNixOSTest {
         assert "testGitHubBaseURL is set" in journal, journal
         # The pages say so too, and the configuration warns at build time.
         assert "This hub talks to a test GitHub" in d, d
+        assert '<a href="https://keisi-forge.taila70b3f.ts.net:4160/">AppShelf</a>' in d, d
         with open("${pkgs.writeText "hub-warnings.json" (builtins.toJSON nodes.hub.warnings)}") as f:
             warnings = json.load(f)
         assert any("testGitHubBaseURL is set (TEST ONLY)" in w for w in warnings), warnings
