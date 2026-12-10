@@ -75,7 +75,12 @@ func (s *Server) headers(next http.Handler) http.Handler {
 		// The hub is only ever https (Caddy, a tailnet certificate).
 		h.Set("Strict-Transport-Security", "max-age=63072000")
 		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("Referrer-Policy", "no-referrer")
+		// same-origin, not no-referrer: under no-referrer a browser sends
+		// "Origin: null" with a form POST (Fetch, "append a request Origin
+		// header"), and sameOrigin refuses every form the hub serves. Other
+		// origins (the dashboard's tailnet links, e.g. AppShelf) still get no
+		// Referer.
+		h.Set("Referrer-Policy", "same-origin")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")
 		h.Set("Cross-Origin-Resource-Policy", "same-origin")

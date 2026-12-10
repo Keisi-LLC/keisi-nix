@@ -195,9 +195,18 @@ func TestHeaders(t *testing.T) {
 		h := r.Header
 		if h.Get("Content-Security-Policy") != csp || h.Get("Cache-Control") != "no-store" ||
 			h.Get("Strict-Transport-Security") != "max-age=63072000" ||
-			h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Referrer-Policy") != "no-referrer" ||
+			h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Referrer-Policy") != "same-origin" ||
 			!strings.Contains(h.Get("Content-Security-Policy"), "frame-ancestors 'none'") {
 			t.Errorf("%s: headers %v", path, h)
+		}
+		// A page must not ask for no-referrer, in its header or a meta tag:
+		// browsers then send "Origin: null" with a form POST, and the hub
+		// refuses its own forms (Origin must be exactly the configured one).
+		if csp != cspNone {
+			head, _, _ := strings.Cut(r.Body, "</head>")
+			if strings.Contains(head, "no-referrer") || !strings.Contains(head, `<meta name="referrer" content="same-origin">`) {
+				t.Errorf("%s: the page's referrer policy is not same-origin", path)
+			}
 		}
 	}
 	// Errors and redirects too.
