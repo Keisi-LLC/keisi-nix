@@ -194,9 +194,16 @@ func TestHeaders(t *testing.T) {
 		}
 		h := r.Header
 		if h.Get("Content-Security-Policy") != csp || h.Get("Cache-Control") != "no-store" ||
+			h.Get("Strict-Transport-Security") != "max-age=63072000" ||
 			h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Referrer-Policy") != "no-referrer" ||
 			!strings.Contains(h.Get("Content-Security-Policy"), "frame-ancestors 'none'") {
 			t.Errorf("%s: headers %v", path, h)
+		}
+	}
+	// Errors and redirects too.
+	for _, r := range []resp{c.do("GET", "/nope", nil, nil), e.anon().do("GET", "/", nil, nil), e.anon().do("POST", "/login/begin", "{}", map[string]string{"Origin": "-"})} {
+		if r.Header.Get("Strict-Transport-Security") != "max-age=63072000" {
+			t.Errorf("%d: no HSTS", r.Code)
 		}
 	}
 	if !strings.Contains(cspText, "default-src 'none'") || strings.Contains(cspText, "script-src") {
@@ -1720,5 +1727,46 @@ func TestTestGitHubBanner(t *testing.T) {
 	}
 	if strings.Contains(c.do("GET", "/", nil, nil).Body, e.ghsrv.URL) {
 		t.Fatal("the page shows the configured URL")
+	}
+}
+
+// A panic while the dashboard is built (net/http recovers it) must not
+// leave the dashboard's lock held.
+func TestDashboardLockReleasedOnPanic(t *testing.T) {
+	e := newEnv(t)
+	c := e.login()
+	e.s.dash.mu.Lock()
+	e.s.dash.f.Cells = append([]*cellState{nil}, e.s.dash.f.Cells...)
+	e.s.dash.mu.Unlock()
+	func() {
+		defer func() { recover() }()
+		c.do("GET", "/", nil, nil)
+		t.Fatal("no panic")
+	}()
+	if !e.s.dash.mu.TryLock() {
+		t.Fatal("the dashboard lock is still held")
+	}
+	e.s.dash.f.Cells = e.s.dash.f.Cells[1:]
+	e.s.dash.mu.Unlock()
+	if r := c.do("GET", "/", nil, nil); r.Code != 200 {
+		t.Fatal(r.Code)
+	}
+}
+
+// A logout whose save fails says so (500), clears the cookie anyway, and
+// logs it.
+func TestLogoutSaveFails(t *testing.T) {
+	e := newEnv(t)
+	c := e.login()
+	e.s.sessions.path = filepath.Join(t.TempDir(), "gone", "sessions.json")
+	r := c.form("/logout", nil)
+	if r.Code != http.StatusInternalServerError || !strings.Contains(r.Header.Get("Set-Cookie"), "Max-Age=0") {
+		t.Fatalf("%d %v", r.Code, r.Header)
+	}
+	if !strings.Contains(e.logs.String(), "logout: cannot save sessions.json") {
+		t.Fatal("not logged")
+	}
+	if r := c.do("GET", "/", nil, nil); r.Code != http.StatusSeeOther {
+		t.Fatal("the session still works in this run")
 	}
 }

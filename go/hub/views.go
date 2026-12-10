@@ -112,6 +112,8 @@ type historyRowView struct {
 	Commit safe.Commit
 	Signer safe.KeyName
 	Job    safe.ID
+	// Unconfirmed: exit 0, live not confirmed afterwards.
+	Unconfirmed bool
 }
 
 type approveView struct {

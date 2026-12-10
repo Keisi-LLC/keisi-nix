@@ -563,23 +563,47 @@ func (s *Server) postRefresh(w http.ResponseWriter, r *http.Request, sess *sessi
 // ---- the dashboard page -------------------------------------------------------------
 
 func (s *Server) getDashboard(w http.ResponseWriter, r *http.Request, sess *session) {
-	d := s.dash
 	now := s.now()
-	staleLive := time.Duration(2*s.cfg.PollSeconds+60) * time.Second
-	staleGH := time.Duration(2*s.cfg.GitHubPollSeconds+60) * time.Second
 	v := dashboardView{AllowLarge: s.cfg.AllowLarge, Problems: len(s.problemList()), TestGitHub: s.cfg.TestGitHubBaseURL != ""}
 	v.CSRF, _ = safe.ParseToken(sess.CSRF)
 	v.VAPIDKey, _ = safe.ParseB64(approve.EncodeB64(s.vapid.Public()))
 
+	v.Polled, v.Apps = s.dashApps(now)
+	rows, _, _ := s.readHistory()
+	for i, h := range rows {
+		if i == 5 {
+			break
+		}
+		hv := historyRowView{Time: safe.At(h.Time), Unconfirmed: h.Unconfirmed}
+		hv.App, _ = safe.ParseApp(h.App)
+		hv.Target, _ = safe.ParseTarget(h.Target)
+		hv.Tag, _ = safe.ParseTag(h.Tag)
+		hv.Commit, _ = safe.ParseCommit(h.Commit)
+		hv.Signer, _ = safe.ParseKeyName(h.Signer)
+		hv.Job, _ = safe.ParseID(h.Job)
+		v.History = append(v.History, hv)
+	}
+	s.renderScript(w, http.StatusOK, pageDashboard, v)
+}
+
+// dashApps is the dashboard's apps and when the servers were last asked,
+// read under the dashboard's lock.
+func (s *Server) dashApps(now time.Time) (safe.Time, []dashAppView) {
+	d := s.dash
+	staleLive := time.Duration(2*s.cfg.PollSeconds+60) * time.Second
+	staleGH := time.Duration(2*s.cfg.GitHubPollSeconds+60) * time.Second
 	apps := make([]string, 0, len(s.cfg.Apps))
 	for a := range s.cfg.Apps {
 		apps = append(apps, a)
 	}
 	sort.Strings(apps)
 	d.mu.Lock()
+	defer d.mu.Unlock()
+	var polled safe.Time
 	if !d.f.Polled.IsZero() {
-		v.Polled = safe.At(d.f.Polled)
+		polled = safe.At(d.f.Polled)
 	}
+	var out []dashAppView
 	for _, app := range apps {
 		av := dashAppView{}
 		av.App, _ = safe.ParseApp(app)
@@ -621,22 +645,7 @@ func (s *Server) getDashboard(w http.ResponseWriter, r *http.Request, sess *sess
 			}
 			av.Cells = append(av.Cells, cv)
 		}
-		v.Apps = append(v.Apps, av)
+		out = append(out, av)
 	}
-	d.mu.Unlock()
-	rows, _, _ := s.readHistory()
-	for i, h := range rows {
-		if i == 5 {
-			break
-		}
-		hv := historyRowView{Time: safe.At(h.Time)}
-		hv.App, _ = safe.ParseApp(h.App)
-		hv.Target, _ = safe.ParseTarget(h.Target)
-		hv.Tag, _ = safe.ParseTag(h.Tag)
-		hv.Commit, _ = safe.ParseCommit(h.Commit)
-		hv.Signer, _ = safe.ParseKeyName(h.Signer)
-		hv.Job, _ = safe.ParseID(h.Job)
-		v.History = append(v.History, hv)
-	}
-	s.renderScript(w, http.StatusOK, pageDashboard, v)
+	return polled, out
 }

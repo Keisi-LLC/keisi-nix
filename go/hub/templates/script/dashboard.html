@@ -33,7 +33,7 @@
 <section class="card">
 <h2><span>Recent ships</span><a href="/history">History</a></h2>
 {{if .History}}<table class="hist"><tbody>
-{{range .History}}<tr><td>{{.Time}}</td><td>{{.App}} {{.Tag}} to {{.Target}}<br><span class="mute">by {{.Signer}}, <a href="/job/{{.Job}}">job</a></span></td></tr>{{end}}
+{{range .History}}<tr><td>{{.Time}}</td><td>{{if .Unconfirmed}}<strong>Not confirmed:</strong> {{end}}{{.App}} {{.Tag}} to {{.Target}}<br><span class="mute">by {{.Signer}}, <a href="/job/{{.Job}}">job</a></span></td></tr>{{end}}
 </tbody></table>{{else}}<p class="mute">Nothing shipped through the hub yet.</p>{{end}}
 </section>
 <section class="card">

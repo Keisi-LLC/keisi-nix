@@ -142,11 +142,13 @@ func (st *sessionStore) lookup(v string) *session {
 	return x
 }
 
-func (st *sessionStore) delete(hash string) {
+// delete ends a session; it is gone from memory at once, and the error is
+// that of saving the file.
+func (st *sessionStore) delete(hash string) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	delete(st.byID, hash)
-	st.saveLocked()
+	return st.saveLocked()
 }
 
 // sessionFor is the request's session, or nil. Exactly one cookie of the
@@ -356,8 +358,16 @@ func (s *Server) postLoginFinish(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) postLogout(w http.ResponseWriter, r *http.Request, sess *session) {
-	s.sessions.delete(sess.Hash)
+	err := s.sessions.delete(sess.Hash)
 	setSessionCookie(w, "", -1)
+	if err != nil {
+		// Ended for this run of the hub, but the file still holds it: it
+		// would come back at the next start.
+		s.logf("keisi-hub: logout: cannot save sessions.json: %v", err)
+		s.problem("sessions.json could not be saved at a logout; the session may come back when the hub restarts (%v)", err)
+		s.textError(w, r, http.StatusInternalServerError, "You are signed out here, but the hub could not save that; the session may come back when the hub restarts. See /problems.")
+		return
+	}
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
