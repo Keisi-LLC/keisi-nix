@@ -1,0 +1,1396 @@
+#!/bin/sh
+# shellcheck disable=SC2016 # the single-quoted $... below are jq programs, not shell
+# keisi-ship [options] <app> <tag> <target> — ship a tagged release to a
+# production or private server. The only way those servers receive app releases.
+#
+# Runs on the Mac Studio or the MacBook Air, in the operator's own macOS
+# account (never the agents' Dev account), from its installed path
+# /usr/local/bin/keisi-ship.
+# GitHub only builds: a `v*` tag runs the app repo's
+# .github/workflows/release.yml, which uploads the static binary as an Actions
+# artifact named <app>-<commit sha> holding one file, <app>.bin. GitHub holds
+# no deploy secrets. The SSH key is the operator's own keisi-ship key, which
+# the target accepts only as the `ship` user, whose forced command can only
+# say what is live and hand a binary to keisi-deploy (keisi-nix modules/ship.nix).
+#
+#   0. ask the target, as `ship`, what is live for the app (`live <app>`):
+#      the commit and tag it recorded after its last successful deploy (if
+#      that release, with that binary, is still the one live), `none` (the
+#      app was never deployed there) or `unknown` (live with no record, or
+#      not the release the record names)
+#   1. resolve the tag to a commit SHA once (annotated tags dereferenced)
+#   2. show what changed since the commit the target says is live (not tags,
+#      not anything in the repo: agents can create and delete tags and write
+#      code), with the full patch of every changed dependency, CI, deploy,
+#      vendored, symlink or submodule file, found by comparing the two git trees
+#   3. ask the operator to type the first 7 characters of the SHA, which the
+#      prompt shows (or d, to page through the full diff first, or g to read
+#      it as a static page in Safari)
+#   4. re-resolve the tag; refuse if it moved
+#   5. find that SHA's artifact in a successful `push` run of release.yml
+#   6. download it to a private temp dir, check it, print its SHA-256
+#   7. over one ssh connection, as `ship`, send
+#      `<app> <sha256> <commit> <tag> <expect>` with the binary on stdin; the
+#      target refuses (exit 76) unless what is live is still <expect>, reads
+#      the binary into a fresh root-only directory, checks its SHA-256, runs
+#      keisi-deploy in its own systemd unit, so a dropped connection cannot
+#      stop a deploy or rollback, and on success records the commit as live
+#   8. on success, also log it on this Mac
+#
+# Apps, repos and targets are built in below on purpose: nothing an app repo
+# contains (deploy/targets.yml included) can choose where a release goes.
+# See tools/README.md.
+
+set -eu
+umask 077
+
+# BEGIN TOOLS
+# Every program and fixed path keisi-ship relies on, by absolute path, all
+# root-owned parts of macOS (checked below, up to /). Nothing here reads the
+# environment. The test (tools/tests/keisi-ship-test.sh) runs a copy in which
+# only the lines between BEGIN TOOLS and END TOOLS are replaced by stubs.
+SYS_PATH=/usr/bin:/bin:/usr/sbin:/sbin
+TRUSTED_UIDS=0
+ENV_BIN=/usr/bin/env
+SH_BIN=/bin/sh
+CURL=/usr/bin/curl
+JQ=/usr/bin/jq
+UNZIP=/usr/bin/unzip
+SHASUM=/usr/bin/shasum
+DIFF=/usr/bin/diff
+SSH=/usr/bin/ssh
+SECURITY=/usr/bin/security
+LESS_BIN=/usr/bin/less
+OPEN_BIN=/usr/bin/open
+# Safari as macOS installs it, in the App cryptex (/System/Cryptexes/App is
+# believed to be a symlink into /System/Volumes/Preboot/Cryptexes/App; every
+# resolved directory is checked like the tools), never /Applications/Safari.app,
+# which admins can write. Checked only for g.
+SAFARI_APP=/System/Cryptexes/App/System/Applications/Safari.app
+KNOWN_HOSTS=/usr/local/etc/keisi-ship/known_hosts
+TTY=/dev/tty
+# END TOOLS
+
+# Start again with an empty environment, keeping only what ssh and the
+# SSH agent need, so nothing inherited (DYLD_*, CURL_HOME, PERL5LIB,
+# SSH_ASKPASS, ...) can change how the tools behave. TMPDIR is kept: on macOS
+# it is your private per-user temp directory.
+if [ "${KEISI_SHIP_ENV-}" != clean ]; then
+	exec "$ENV_BIN" -i KEISI_SHIP_ENV=clean \
+		${HOME+"HOME=$HOME"} ${USER+"USER=$USER"} ${LOGNAME+"LOGNAME=$LOGNAME"} \
+		${TERM+"TERM=$TERM"} ${SSH_AUTH_SOCK+"SSH_AUTH_SOCK=$SSH_AUTH_SOCK"} \
+		${LANG+"LANG=$LANG"} ${TMPDIR+"TMPDIR=$TMPDIR"} \
+		"$SH_BIN" "$0" "$@"
+fi
+PATH=$SYS_PATH
+LC_ALL=C
+export PATH LC_ALL
+
+WORKFLOW_PATH=.github/workflows/release.yml
+API=https://api.github.com
+# Review limits. Past them keisi-ship refuses unless --allow-large.
+SENS_MAX_FILES=60   # sensitive files whose patch is printed
+SENS_MAX_LINES=4000 # patch lines printed for them, in all
+LINE_MAX=200        # characters per printed line of repo text
+SENS_MAX_BYTES=1048576 # a sensitive file larger than this is not diffed here
+DIFF_MAX_BYTES=16777216 # a full diff (d) larger than this is not shown here
+PAGE_MAX_LINES=200000  # a full diff longer than this is not made into a page (g)
+PAGE_MARK_FILES=500    # the page's file list marks ticked files for this many files at most
+
+die() {
+	printf 'keisi-ship: %s\n' "$*" >&2
+	exit 1
+}
+
+usage() {
+	cat <<'EOF'
+usage: keisi-ship [--base <sha> | --first] [--allow-large] [--allow-diverged] [--dry-run] <app> <tag> <target>
+
+  app     sharedgrove citadel kirkpatrick events purse bresson weight
+  tag     vYYYY.MM.DD or vYYYY.MM.DD.N (N: 1 to 3 digits)
+  target  keisi-ovh keisi-home
+
+Asks <target> what is live for <app> (the commit it recorded after its last
+deploy), shows what changed since then, asks you to type the first 7
+characters of the commit SHA (the prompt shows them), then copies the
+release.yml artifact for that commit to the target and runs keisi-deploy
+there; the target records it. Your Mac keeps a log under
+~/Library/Application Support/keisi-ship.
+
+  --base <sha>    the full 40-character SHA of a commit you reviewed yourself
+                  (never one taken from a tag or a workflow run); the review
+                  starts there. Needed when the target says `unknown` (live,
+                  but no record of which commit)
+  --first         <app> has never been deployed to <target> (it says `none`
+                  and this Mac has no record): review every sensitive file
+                  in the tree instead of a diff
+  --allow-large   go on when GitHub's comparison or the sensitive-file patches
+                  are too large to show in full (read them on GitHub first)
+  --allow-diverged  go on when the base is not an ancestor, i.e. this release
+                  drops commits that are live now (they are listed first)
+  --dry-run       do everything except deploy; it asks the target what is
+                  live, which changes nothing there, and records nothing
+EOF
+}
+
+# ---- allowlists -------------------------------------------------------------
+
+app_repo() {
+	case $1 in
+	sharedgrove) echo Keisi-LLC/HaHRegistration ;;
+	citadel) echo Keisi-LLC/Citadel ;;
+	kirkpatrick) echo Keisi-LLC/kirkpatrick ;;
+	events) echo Keisi-LLC/EventsApp ;;
+	purse) echo Keisi-LLC/Purse ;;
+	bresson) echo Keisi-LLC/Bresson ;;
+	weight) echo kcfancher/weighttracking ;;
+	*) return 1 ;;
+	esac
+}
+
+# The targets an app may ship to. Bresson's production is its own box
+# (bresson-prod), never keisi-ovh; until keisi-ship knows that box, Bresson
+# ships only to keisi-home, as staging.
+app_targets() {
+	case $1 in
+	weight | bresson) echo keisi-home ;;
+	*) echo keisi-ovh keisi-home ;;
+	esac
+}
+
+# The login keychain item holding the GitHub token for a repo. A fine-grained
+# token has one resource owner, so each owner has its own token.
+keychain_item() {
+	case ${1%%/*} in
+	Keisi-LLC) echo keisi-ship-github ;;
+	kcfancher) echo keisi-ship-github-kcfancher ;;
+	*) return 1 ;;
+	esac
+}
+
+# Prints the SSH destination; an empty line means "known, not configured yet".
+target_host() {
+	case $1 in
+	keisi-ovh) echo ship@147.135.115.28 ;;
+	# Its MagicDNS name: reachable only over the tailnet. known_hosts must
+	# pin this exact name (tools/README.md, "Host keys").
+	keisi-home) echo ship@keisi-home.taila70b3f.ts.net ;;
+	*) return 1 ;;
+	esac
+}
+
+# vYYYY.MM.DD or vYYYY.MM.DD.N with N of 1 to 3 digits (TAG_RE below matches the same).
+valid_tag() {
+	case $1 in
+	v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]) return 0 ;;
+	v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9]) return 0 ;;
+	v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9][0-9]) return 0 ;;
+	v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9]) return 0 ;;
+	esac
+	return 1
+}
+TAG_RE='^v[0-9]{4}[.][0-9]{2}[.][0-9]{2}([.][0-9]{1,3})?$'
+
+valid_sha() {
+	[ "${#1}" -eq 40 ] || return 1
+	case $1 in *[!0-9a-f]*) return 1 ;; esac
+	return 0
+}
+
+# YYYY-MM-DDTHH:MM:SSZ, as the target writes it.
+valid_when() {
+	case $1 in
+	[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) return 0 ;;
+	esac
+	return 1
+}
+
+# ---- trust checks -------------------------------------------------------------
+
+# trusted_node <path>: owned by one of TRUSTED_UIDS (root) and not writable by
+# group or others; a sticky directory owned by root (like /tmp) is allowed.
+trusted_node() {
+	tn_own=''
+	for tn_u in $TRUSTED_UIDS; do
+		tn_own=$(find "$1" -prune -user "$tn_u" -print) || return 1
+		[ -z "$tn_own" ] || break
+	done
+	[ -n "$tn_own" ] || return 1
+	tn_bad=$(find "$1" -prune \( -perm -0020 -o -perm -0002 \) ! \( -type d -perm -1000 \) -print) || return 1
+	[ -z "$tn_bad" ]
+}
+
+# trusted_dirs <physical directory>: it and every directory above it.
+trusted_dirs() {
+	td_d=$1
+	while :; do
+		trusted_node "$td_d" || return 1
+		[ "$td_d" != / ] || return 0
+		td_d=${td_d%/*}
+		[ -n "$td_d" ] || td_d=/
+	done
+}
+
+# trusted_path <absolute path>: the file, and every directory on the way to it
+# (each one resolved, and again after following a symlink), is trusted. So
+# nobody but root can replace it, or any directory that leads to it.
+trusted_path() {
+	tp_f=$1 tp_hops=0
+	while :; do
+		case $tp_f in /*) ;; *) return 1 ;; esac
+		tp_rest=${tp_f#/} tp_pre=''
+		while :; do
+			tp_dir=$(cd -P "$tp_pre/" 2>/dev/null && pwd -P) || return 1
+			trusted_dirs "$tp_dir" || return 1
+			case $tp_rest in */*) ;; *) break ;; esac
+			tp_pre=$tp_pre/${tp_rest%%/*}
+			tp_rest=${tp_rest#*/}
+		done
+		case $tp_rest in '') return 0 ;; . | ..) return 1 ;; esac
+		tp_leaf=${tp_dir%/}/$tp_rest
+		if [ -L "$tp_leaf" ]; then
+			tp_hops=$((tp_hops + 1))
+			[ "$tp_hops" -le 8 ] || return 1
+			tp_t=$(readlink "$tp_leaf") || return 1
+			case $tp_t in /*) tp_f=$tp_t ;; *) tp_f=${tp_dir%/}/$tp_t ;; esac
+			continue
+		fi
+		[ -e "$tp_leaf" ] || return 1
+		trusted_node "$tp_leaf"
+		return
+	done
+}
+
+# private_dir <dir>: a real directory owned by you and writable only by you.
+private_dir() {
+	[ -d "$1" ] && [ ! -L "$1" ] || return 1
+	pd_ok=$(find "$1" -prune -type d -user "$MY_UID" ! -perm -0020 ! -perm -0002 -print) || return 1
+	[ -n "$pd_ok" ]
+}
+
+# ---- output -------------------------------------------------------------------
+
+# scrub <prefix> [wrap]: make repo text safe to print. Every byte outside
+# printable ASCII (NUL, escape sequences, carriage returns, Unicode bidi
+# controls, ...) becomes '?', tabs become two spaces, runs of more than 32
+# spaces are summarised, and long lines are cut, so nothing can hide, rewrite
+# or wrap into what looks like keisi-ship's own output. With "wrap" (used for
+# sensitive patches) long lines are continued on '+'-prefixed lines instead
+# of cut, so every byte of the change is shown.
+scrub() {
+	tr -c '\011\012\040-\176' '?' | awk -v pre="$1" -v max="$LINE_MAX" -v wrap="${2-}" '
+	BEGIN { run = sprintf("%33s", "") }
+	{
+		gsub(/\t/, "  ")
+		s = $0; out = ""
+		while ((i = index(s, run)) > 0) {
+			j = i
+			while (substr(s, j, 1) == " ") j++
+			out = out substr(s, 1, i - 1) "[" (j - i) " spaces]"
+			s = substr(s, j)
+		}
+		s = out s
+		if (wrap != "") {
+			cont = substr(pre, 1, length(pre) - 2) "+ "
+			p = pre
+			# By offset: re-slicing s each time is quadratic on long lines.
+			n = length(s); pos = 1
+			while (n - pos + 1 > max) { print p substr(s, pos, max); pos += max; p = cont }
+			print p substr(s, pos)
+			next
+		}
+		if (length(s) > max) s = substr(s, 1, max) " [cut: +" (length(s) - max) " chars]"
+		print pre s
+	}'
+}
+
+# Prints arguments as a shell command line, quoting where needed.
+show_cmd() {
+	sc_sep=''
+	for sc_a in "$@"; do
+		case $sc_a in
+		'' | *[!A-Za-z0-9_./:=@,+-]*)
+			sc_q=$(printf '%s' "$sc_a" | sed "s/'/'\\\\''/g")
+			printf "%s'%s'" "$sc_sep" "$sc_q"
+			;;
+		*) printf '%s%s' "$sc_sep" "$sc_a" ;;
+		esac
+		sc_sep=' '
+	done
+	printf '\n'
+}
+
+# shellcheck disable=SC2329 # called through with_ssh
+run() { "$@"; }
+
+# with_ssh <remote command> <cmd...>: runs <cmd...> (run, or show_cmd to
+# print it) followed by the one ssh command line keisi-ship uses, for both
+# `live <app>` and the deploy, with <remote command> as its last argument.
+# No multiplexing (a master connection would skip the key prompt), the key
+# never added to an agent (so each run asks for it again), no forwarding,
+# host keys only from the root-owned known_hosts file, keepalives so a dead
+# link is noticed within a minute.
+with_ssh() {
+	ws_remote=$1
+	shift
+	"$@" "$SSH" -T -o ControlMaster=no -o ControlPath=none -o ForwardAgent=no -o ForwardX11=no -o AddKeysToAgent=no \
+		-o ClearAllForwardings=yes -o PermitLocalCommand=no \
+		-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o GlobalKnownHostsFile=/dev/null \
+		-o UpdateHostKeys=no -o KnownHostsCommand=none -o VerifyHostKeyDNS=no \
+		-o ProxyCommand=none -o RemoteCommand=none -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+		"$HOST" "$ws_remote"
+}
+
+# ---- GitHub REST API, through /usr/bin/curl ------------------------------------
+
+# gh_get <path> [accept] — GET $API/<path>, body on stdout. The token reaches
+# curl on its stdin as a config line (-K -), never on a command line that `ps`
+# would show. -q: ignore ~/.curlrc. curl drops the Authorization header on a
+# redirect to another host.
+gh_get() {
+	printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" |
+		"$CURL" -q -sS -f -K - --proto =https --proto-redir =https --tlsv1.2 \
+			--connect-timeout 15 --max-time 120 -A keisi-ship \
+			-H "Accept: ${2:-application/vnd.github+json}" -H 'X-GitHub-Api-Version: 2022-11-28' \
+			"$API/$1"
+}
+
+# gh_download <path> <file> — like gh_get, following GitHub's redirect to the
+# artifact storage, into <file>.
+gh_download() {
+	printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" |
+		"$CURL" -q -sS -f -K - --proto =https --proto-redir =https --tlsv1.2 \
+			--connect-timeout 15 --max-time 900 -L --max-redirs 3 -A keisi-ship \
+			-H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' \
+			-o "$2" "$API/$1"
+}
+
+# gh_jq <path> <jq args...> — GET and filter; fails if either step fails.
+gh_jq() {
+	gj_body=$(gh_get "$1") || return 1
+	shift
+	printf '%s\n' "$gj_body" | "$JQ" -r "$@"
+}
+
+# resolve_tag <tag> — prints the commit SHA the tag points at.
+resolve_tag() {
+	rt_out=$(gh_jq "repos/$REPO/git/ref/tags/$1" '[.ref, .object.type, .object.sha] | join(" ")') ||
+		die "cannot resolve tag $1 in $REPO"
+	rt_ref='' rt_type='' rt_sha=''
+	read -r rt_ref rt_type rt_sha <<EOF
+$rt_out
+EOF
+	[ "$rt_ref" = "refs/tags/$1" ] || die "GitHub returned a different ref for tag $1"
+	rt_depth=0
+	while [ "$rt_type" = tag ]; do
+		rt_depth=$((rt_depth + 1))
+		[ "$rt_depth" -le 5 ] || die "tag $1: too many nested annotated tags"
+		valid_sha "$rt_sha" || die "tag $1: bad tag object id"
+		rt_out=$(gh_jq "repos/$REPO/git/tags/$rt_sha" '[.object.type, .object.sha] | join(" ")') ||
+			die "cannot read annotated tag $1"
+		read -r rt_type rt_sha <<EOF
+$rt_out
+EOF
+	done
+	[ "$rt_type" = commit ] || die "tag $1 does not point at a commit"
+	valid_sha "$rt_sha" || die "tag $1: bad commit id"
+	printf '%s\n' "$rt_sha"
+}
+
+# commit_tree <sha> <out json>: the commit's recursive tree listing.
+commit_tree() {
+	ct_tree=$(gh_jq "repos/$REPO/git/commits/$1" '.tree.sha') || die "cannot read commit $1"
+	valid_sha "$ct_tree" || die "cannot read the tree of commit $1"
+	gh_get "repos/$REPO/git/trees/$ct_tree?recursive=1" >"$2" || die "cannot list the files of commit $1"
+	ct_trunc=$("$JQ" -r '.truncated' "$2") || die "cannot list the files of commit $1"
+	[ "$ct_trunc" = false ] ||
+		die "GitHub truncated the file list of commit $1, so keisi-ship cannot check its sensitive files; refusing"
+}
+
+# fetch_blob <sha> — prints the path of a local copy of the blob.
+fetch_blob() {
+	valid_sha "$1" || die "bad blob id"
+	fb_f=$TMP/blobs/$1
+	if [ ! -f "$fb_f" ]; then
+		gh_get "repos/$REPO/git/blobs/$1" application/vnd.github.raw+json >"$fb_f.part" ||
+			die "cannot read blob $1"
+		mv "$fb_f.part" "$fb_f"
+	fi
+	printf '%s\n' "$fb_f"
+}
+
+# ---- review ---------------------------------------------------------------------
+
+# Sensitive: what decides how the binary is built or what it pulls in, and
+# what CI and deploy run. Matched on the full git trees, so padding the change
+# with unrelated files cannot push these out of view.
+SENS_DEF='
+def sensitive:
+	test("(^|/)(go\\.mod|go\\.sum|go\\.work|go\\.work\\.sum|\\.gitmodules|\\.gitattributes)$")
+	or test("^(server/)?(\\.github|deploy)(/|$)")
+	or test("(^|/)vendor(/|$)");
+def disp: gsub("[\\p{Cc}\\p{Cf}]"; "?") | if length > 200 then .[0:200] + "..." else . end;
+'
+
+# Input: -n, $old and $new are recursive tree listings. Output, one line per
+# changed sensitive entry: status oldmode oldtype oldsha newmode newtype newsha path.
+SENS_JQ=$SENS_DEF'
+def ent: [.tree[] | select(.type != "tree") | {key: .path, value: {mode, type, sha}}] | from_entries;
+($old[0] | ent) as $o | ($new[0] | ent) as $n
+| ([($o | keys[]), ($n | keys[])] | unique[]) as $p
+| $o[$p] as $a | $n[$p] as $b
+| select($a != $b)
+| select(($p | sensitive) or ([$a.mode, $b.mode] | any(. == "120000" or . == "160000")))
+| [ (if $a == null then "added" elif $b == null then "deleted" elif $a.sha == $b.sha then "mode" else "modified" end),
+    ($a.mode // "-"), ($a.type // "-"), ($a.sha // "-"),
+    ($b.mode // "-"), ($b.type // "-"), ($b.sha // "-"),
+    ($p | disp) ]
+| join(" ")
+'
+
+# Input: the compare API's reply. S: summary; C: commits; F: files; H: commit SHAs.
+COMPARE_JQ=$SENS_DEF'
+def oneline($n): gsub("[\\p{Cc}\\p{Cf}]"; "?") | gsub("\\s+"; " ") | if length > $n then .[0:$n] + "..." else . end;
+"S \(.status) \(.ahead_by) \(.behind_by) \(.commits | length) \(.files // [] | length) \([.files // [] | .[].additions] | add // 0) \([.files // [] | .[].deletions] | add // 0)",
+(.commits[] | "C \(.sha[0:12]) \(.commit.author.date[0:10]) \(.commit.author.name | oneline(40)): \(.commit.message | split("\n")[0] | oneline(100))"),
+(.files // [] | .[] | "F \(if ((.filename | sensitive) or ((.previous_filename // "") | sensitive)) then "!!" else "--" end) \(.status) +\(.additions) -\(.deletions) \(.filename | disp)\(if .previous_filename then " (was \(.previous_filename | disp))" else "" end)"),
+(.commits[] | "H \(.sha)")
+'
+
+# sensitive_patch status oldmode oldtype oldsha newmode newtype newsha — the
+# change to one sensitive entry, scrubbed, on stdout.
+sensitive_patch() {
+	if [ "$3" = commit ] || [ "$6" = commit ]; then
+		printf 'submodule commit: %s -> %s\n' "$4" "$7" | scrub '    | '
+		return 0
+	fi
+	if [ "$1" = modified ] || [ "$1" = mode ]; then
+		[ "$2" = "$5" ] || printf 'file mode: %s -> %s\n' "$2" "$5" | scrub '    | '
+	fi
+	[ "$1" != mode ] || return 0
+	sp_old=/dev/null sp_new=/dev/null
+	if [ "$3" = blob ]; then sp_old=$(fetch_blob "$4") || exit 1; fi
+	if [ "$6" = blob ]; then sp_new=$(fetch_blob "$7") || exit 1; fi
+	case "$2 $5" in *120000*) printf '(a symlink; its content is the path it points to)\n' | scrub '    | ' ;; esac
+	if [ "$(($(wc -c <"$sp_old")))" -gt "$SENS_MAX_BYTES" ] || [ "$(($(wc -c <"$sp_new")))" -gt "$SENS_MAX_BYTES" ]; then
+		printf 'TOO LARGE TO SHOW HERE: %s bytes -> %s bytes; read it on GitHub\n' "$(($(wc -c <"$sp_old")))" "$(($(wc -c <"$sp_new")))" | scrub '    | '
+		printf 'large\n' >>"$TMP/sens-large"
+		return 0
+	fi
+	# -a: always a text diff. A NUL byte must not turn the change into a
+	# one-line "binary files differ"; scrub shows such bytes as '?'.
+	sp_rc=0
+	"$DIFF" -a -u "$sp_old" "$sp_new" >"$TMP/diff" || sp_rc=$?
+	[ "$sp_rc" -le 1 ] || die "diff failed"
+	tail -n +3 "$TMP/diff" | scrub '    | ' wrap
+}
+
+# show_sensitive <old tree> <new tree>
+show_sensitive() {
+	"$JQ" -n -r --slurpfile old "$1" --slurpfile new "$2" "$SENS_JQ" >"$TMP/sens" ||
+		die "cannot compare the file trees"
+	ss_n=$(($(wc -l <"$TMP/sens")))
+	if [ "$ss_n" -eq 0 ]; then
+		printf '\nSensitive files: no changes (go.mod, go.sum, go.work, vendor/, .github/, deploy/, .gitmodules, .gitattributes, symlinks, submodules).\n'
+		return 0
+	fi
+	printf '\n!! %s sensitive file(s) changed (dependencies, CI, deploy config, vendored code, symlinks, submodules):\n' "$ss_n"
+	while read -r ss_st _ _ _ _ _ _ ss_p; do
+		printf '%-8s %s\n' "$ss_st" "$ss_p"
+	done <"$TMP/sens" | scrub '!!   '
+	printf '\nTheir changes follow. Read every line.\n'
+	ss_files=0 ss_lines=0
+	while read -r ss_st ss_am ss_at ss_as ss_bm ss_bt ss_bs ss_p; do
+		ss_files=$((ss_files + 1))
+		if [ "$ss_files" -gt "$SENS_MAX_FILES" ]; then
+			SENS_CUT="more than $SENS_MAX_FILES sensitive files changed; only the first $SENS_MAX_FILES are shown"
+			break
+		fi
+		sensitive_patch "$ss_st" "$ss_am" "$ss_at" "$ss_as" "$ss_bm" "$ss_bt" "$ss_bs" </dev/null >"$TMP/patch"
+		if [ -s "$TMP/sens-large" ] && [ -z "$SENS_CUT" ]; then
+			SENS_CUT="a sensitive file is larger than $SENS_MAX_BYTES bytes and is not shown"
+		fi
+		ss_pl=$(($(wc -l <"$TMP/patch")))
+		printf '\n---- %s (%s) ----\n' "$ss_p" "$ss_st" | scrub ''
+		if [ $((ss_lines + ss_pl)) -gt "$SENS_MAX_LINES" ]; then
+			[ $((SENS_MAX_LINES - ss_lines)) -le 0 ] || head -n $((SENS_MAX_LINES - ss_lines)) "$TMP/patch"
+			SENS_CUT="the sensitive changes run past $SENS_MAX_LINES lines; the rest is not shown"
+			printf '%s\n' "---- cut here: past $SENS_MAX_LINES lines ----"
+			break
+		fi
+		cat "$TMP/patch"
+		ss_lines=$((ss_lines + ss_pl))
+		printf '%s\n' "---- end $ss_p ----" | scrub ''
+	done <"$TMP/sens"
+}
+
+# show_changes: the compare API's commits and files from BASE to SHA, the v*
+# tags in between (information only), then the sensitive files.
+show_changes() {
+	gh_get "repos/$REPO/compare/$BASE...$SHA" >"$TMP/compare.json" || die "cannot compare $BASE...$SHA"
+	"$JQ" -r "$COMPARE_JQ" "$TMP/compare.json" >"$TMP/compare" || die "unexpected reply comparing $BASE...$SHA"
+	sed -n 's/^H //p' "$TMP/compare" >"$TMP/range"
+	read -r _ CMP_STATUS CMP_AHEAD CMP_BEHIND CMP_NC CMP_NF CMP_ADD CMP_DEL <"$TMP/compare"
+	for v in "$CMP_AHEAD" "$CMP_BEHIND" "$CMP_NC" "$CMP_NF" "$CMP_ADD" "$CMP_DEL"; do
+		case $v in '' | *[!0-9]*) die "unexpected reply comparing $BASE...$SHA" ;; esac
+	done
+	printf '\nChanges since the base: %s commit(s), %s file(s), +%s -%s\n' "$CMP_AHEAD" "$CMP_NF" "$CMP_ADD" "$CMP_DEL"
+	case $CMP_STATUS in
+	ahead) ;;
+	identical) printf '  The base is this same commit: nothing changed.\n' ;;
+	*)
+		printf '\n!! WARNING: the base %s is NOT an ancestor of %s (%s: ahead %s, behind %s).\n' \
+			"$BASE" "$SHA" "$CMP_STATUS" "$CMP_AHEAD" "$CMP_BEHIND"
+		printf '!! Shipping it replaces %s live commit(s) that this release does not contain.\n' "$CMP_BEHIND"
+		printf '!! The lists below start from where the two histories split, not from what is live.\n'
+		printf '!! Full difference from what is live: https://github.com/%s/compare/%s..%s\n' "$REPO" "$BASE" "$SHA"
+		DIVERGED=$CMP_BEHIND
+		if gh_get "repos/$REPO/compare/$SHA...$BASE" >"$TMP/dropped.json" &&
+			"$JQ" -r "$COMPARE_JQ" "$TMP/dropped.json" >"$TMP/dropped"; then
+			printf '\nLive commits this release DROPS:\n'
+			sed -n 's/^C //p' "$TMP/dropped" | scrub '!!  '
+			dr_n=$(($(grep -c '^C ' "$TMP/dropped") + 0))
+			[ "$dr_n" -ge "$CMP_BEHIND" ] ||
+				printf '!!  (GitHub listed %s of %s; see the link above for all)\n' "$dr_n" "$CMP_BEHIND"
+		else
+			printf '\n!! (could not list the dropped commits; read the link above)\n'
+		fi
+		;;
+	esac
+	if [ "$CMP_NF" -ge 300 ]; then
+		TRUNC="GitHub lists at most 300 changed files and this comparison has $CMP_NF"
+	fi
+	if [ "$CMP_NC" -lt "$CMP_AHEAD" ]; then
+		TRUNC="${TRUNC:+$TRUNC; }GitHub listed only $CMP_NC of $CMP_AHEAD commits"
+	fi
+	if grep -q '^C ' "$TMP/compare"; then
+		printf '\nCommits:\n'
+		sed -n 's/^C //p' "$TMP/compare" | scrub '  '
+	fi
+	if grep -q '^F ' "$TMP/compare"; then
+		printf '\nFiles (as GitHub lists them; !! = sensitive):\n'
+		sed -n 's/^F !! /!! /p; s/^F -- /   /p' "$TMP/compare" | scrub '  '
+	fi
+	show_range_tags
+	[ -z "$TRUNC" ] || printf '\n!! WARNING: %s. Read the full comparison on GitHub (link above).\n' "$TRUNC"
+}
+
+# show_range_tags: v* tags on the commits listed above, for information only;
+# anyone with push access can create, move or delete tags.
+show_range_tags() {
+	if ! srt_list=$(gh_jq "repos/$REPO/git/matching-refs/tags/v" --arg re "$TAG_RE" \
+		'.[] | (.ref | ltrimstr("refs/tags/")) as $t | select($t | test($re)) | "\($t) \(.object.type) \(.object.sha)"'); then
+		printf '\nOther v* tags in this range: (could not list tags)\n'
+		return 0
+	fi
+	srt_list=$(printf '%s\n' "$srt_list" | sort -r)
+	srt_found='' srt_deref=0
+	while read -r srt_t srt_type srt_sha; do
+		[ -n "$srt_t" ] && [ "$srt_t" != "$TAG" ] || continue
+		if [ "$srt_type" = tag ]; then
+			# Annotated: one lookup each, for the 30 highest-named only.
+			srt_deref=$((srt_deref + 1))
+			[ "$srt_deref" -le 30 ] || continue
+			valid_sha "$srt_sha" || continue
+			srt_sha=$(gh_jq "repos/$REPO/git/tags/$srt_sha" 'select(.object.type == "commit") | .object.sha' </dev/null) || continue
+		fi
+		valid_sha "$srt_sha" || continue
+		if grep -F -x -q "$srt_sha" "$TMP/range"; then srt_found="$srt_found $srt_t"; fi
+	done <<EOF
+$srt_list
+EOF
+	printf '\nOther v* tags in this range (information only; tags prove nothing):%s\n' "${srt_found:- none}"
+}
+
+# confirm: the operator types the first 7 characters of the SHA, as shown.
+flush_tty() {
+	ft_saved=$(stty -g <"$TTY" 2>/dev/null) || return 0
+	stty -icanon min 0 time 0 <"$TTY" 2>/dev/null || return 0
+	ft_i=0
+	while [ "$ft_i" -lt 100 ] && [ "$(($(dd bs=1024 count=1 <"$TTY" 2>/dev/null | wc -c)))" -gt 0 ]; do
+		ft_i=$((ft_i + 1))
+	done
+	stty "$ft_saved" <"$TTY" 2>/dev/null || true
+}
+
+# fetch_full_diff: the whole diff BASE...SHA, scrubbed, into $TMP/full.diff,
+# for d and g alike. Fetched once. If there is nothing to show (a first
+# release, GitHub will not produce it (too large) or the request fails, or it
+# is empty) it says so, and where to read it instead, and returns 1; that does
+# not stop the run.
+fetch_full_diff() {
+	if [ -z "$BASE" ]; then
+		printf '\nNo diff for a first release (--first); read the code at https://github.com/%s/tree/%s\n' "$REPO" "$SHA"
+		return 1
+	fi
+	# This is BASE...SHA: from where the histories split. On a diverged
+	# release (or a rollback) it leaves out the live commits being dropped.
+	[ -z "$DIVERGED" ] ||
+		printf '\n!! This release drops %s live commit(s). The diff below starts where the histories split and does NOT show\n!! them being removed; the full difference from what is live: https://github.com/%s/compare/%s..%s\n' \
+			"$DIVERGED" "$REPO" "$BASE" "$SHA"
+	if [ ! -f "$TMP/full.diff" ]; then
+		rm -f "$TMP/full.raw" "$TMP/full.part"
+		if gh_get "repos/$REPO/compare/$BASE...$SHA" application/vnd.github.diff >"$TMP/full.raw" &&
+			[ "$(($(wc -c <"$TMP/full.raw")))" -le "$DIFF_MAX_BYTES" ] &&
+			scrub '| ' wrap <"$TMP/full.raw" >"$TMP/full.part" &&
+			mv "$TMP/full.part" "$TMP/full.diff"; then
+			rm -f "$TMP/full.raw"
+		else
+			rm -f "$TMP/full.raw" "$TMP/full.part"
+			printf '\nGitHub did not give the full diff, or it is too large to show here; read it at https://github.com/%s/compare/%s...%s\n' "$REPO" "$BASE" "$SHA"
+			return 1
+		fi
+	fi
+	if [ ! -s "$TMP/full.diff" ]; then
+		printf '\nThe diff from where the histories split is empty.\n'
+		return 1
+	fi
+}
+
+# show_full_diff (d): page through the full diff in less. Returns 0 only if
+# less showed it (and exited 0).
+show_full_diff() {
+	fetch_full_diff || return 1
+	# Secure mode (no shell, pipe, editor, log file, lesskey or history), no
+	# LESSOPEN/LESSCLOSE or LESS options from anywhere, no -R: what was
+	# scrubbed to printable ASCII is shown as it is. A Ctrl-C inside less
+	# (to stop a search) must not end keisi-ship when less exits: the shell
+	# catches INT while less runs (less, exec'd, gets its own handling).
+	trap ':' INT
+	sf_rc=0
+	"$ENV_BIN" -i LESSSECURE=1 LESSCHARSET=ascii LC_ALL=C ${TERM+"TERM=$TERM"} \
+		"$LESS_BIN" -- "$TMP/full.diff" || sf_rc=$?
+	trap on_int INT
+	[ "$sf_rc" -eq 0 ] || { printf '\n(less exited %s)\n' "$sf_rc"; return 1; }
+}
+
+# review_page: $TMP/review.html, the full diff as one static page, made once
+# per run from $TMP/full.diff only. keisi-ship writes every tag and attribute;
+# repo text is HTML-escaped (& < > " ') and appears only as the text of an
+# element, never in a tag, attribute, URL, style or comment. The only links
+# are to the page's own numbered anchors. That escaping is the guarantee. The
+# Content-Security-Policy (default-src 'none'; styles only with this run's
+# random nonce) is a second layer: it stops scripts, styles and loads of
+# anything else, but not, say, a meta refresh, a link or markup that hides
+# text without styles, were any of that ever to get in. Every line keeps its number in full.diff and its exact text;
+# colours (from a small hunk state machine) are never the only signal, and
+# nothing in the style can hide diff text. Each file is a section with a
+# Reviewed tick box, a reading aid only: keisi-ship never sees it, and a tick
+# hides nothing (it marks the file, its entry in the list, and is counted in
+# the bar; only keisi-ship's own words "ticked" and "reviewed" appear with
+# it). The style holds no repo text: per-file rules are built from numbers
+# keisi-ship counted, as are all ids. Returns 1 if /dev/urandom gives no
+# nonce, 2 if the page cannot be written: no page either way.
+review_page() {
+	[ ! -f "$TMP/review.html" ] || return 0
+	rp_nonce=$(od -A n -t x1 -N 16 /dev/urandom 2>/dev/null | tr -d ' \n') || return 1
+	[ "${#rp_nonce}" -eq 32 ] || return 1
+	case $rp_nonce in *[!0-9a-f]*) return 1 ;; esac
+	rm -f "$TMP/review.txt" "$TMP/review.part"
+	# full.diff is printable ASCII already; this keeps it so whatever happens.
+	tr -c '\012\040-\176' '?' <"$TMP/full.diff" >"$TMP/review.txt" || return 2
+	awk -v nonce="$rp_nonce" -v q="'" -v app="$APP" -v repo="$REPO" -v tag="$TAG" -v sha="$SHA" \
+		-v sha7="$SHA7" -v base="$BASE" -v target="$TARGET" -v host="$HOST" -v div="$DIVERGED" \
+		-v markmax="$PAGE_MARK_FILES" \
+		-v cmp="https://github.com/$REPO/compare/$BASE...$SHA" -v live="https://github.com/$REPO/compare/$BASE..$SHA" '
+	function esc(s) {
+		gsub(/&/, "\\&amp;", s)
+		gsub(/</, "\\&lt;", s)
+		gsub(/>/, "\\&gt;", s)
+		gsub(/"/, "\\&quot;", s)
+		gsub(q, "\\&#39;", s)
+		return s
+	}
+	function field(k, v) { print "<dt>" k "</dt><dd>" esc(v) "</dd>" }
+	# endfile(): closes file fno: its rows, then a second place to tick it,
+	# next to the last line read, so the nearest thing to tick there belongs
+	# to the file just read, not to the next one.
+	function endfile() {
+		print "</div>"
+		print "<div class=\"fe\">end of file " fno " of " nf ": <label for=\"c" fno "\">Reviewed</label><span class=\"rv\"> ticked</span></div>"
+		print "</section>"
+	}
+	# classify(line): its class, h k a d or c, the same in both passes.
+	# Before the first "| @@ " of a file every line is a header line. In a
+	# hunk a line is added (+), removed (-) or else context: a context line
+	# may start with anything ("[40 spaces]" from scrub, or nothing), so only
+	# the next "| diff --git ", which repo text cannot produce there, ends the
+	# hunk. A "+ " line continues the one before and keeps its class.
+	function classify(s) {
+		if (substr(s, 1, 2) == "+ ") cls = prev
+		else if (substr(s, 1, 13) == "| diff --git ") { hunk = 0; cls = "h" }
+		else if (substr(s, 1, 5) == "| @@ ") { hunk = 1; cls = "k" }
+		else if (!hunk) cls = "h"
+		else {
+			c = substr(s, 3, 1)
+			if (c == "+") cls = "a"
+			else if (c == "-") cls = "d"
+			else cls = "c"
+		}
+		prev = cls
+		return cls
+	}
+	# Everything below that is not repo text (esc()aped) is written by keisi-ship:
+	# fixed text and numbers it counted. Ids are fN (a file), cN (its tick
+	# box), eN (its entry in the list), LN (a line) and files (the list).
+	# size(i): what the diff holds for file i. A file with no hunk (binary,
+	# or only renamed or its mode changed) has no +/- lines to count: say so,
+	# not "+0 -0".
+	function size(i) { return fk[i] ? "+" fa[i] " -" fd[i] : "no text hunks" }
+	function head(i) {
+		print "<!DOCTYPE html>"
+		print "<html lang=\"en\">"
+		print "<head>"
+		print "<meta charset=\"utf-8\">"
+		print "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src " q "none" q "; style-src " q "nonce-" nonce q "; base-uri " q "none" q "; form-action " q "none" q "\">"
+		print "<meta name=\"referrer\" content=\"no-referrer\">"
+		print "<meta name=\"color-scheme\" content=\"light dark\">"
+		print "<title>keisi-ship review: " esc(app) " " esc(tag) " " esc(sha7) "</title>"
+		print "<style nonce=\"" nonce "\">"
+		print ":root { --fg: #1f2328; --bg: #ffffff; --mute: #59636e; --line: #d1d9e0; --head: #eef1f4; --hunk: #ddf4ff; --add: #dafbe1; --del: #ffebe9; --warn: #cf222e; --ok: #1a7f37; }"
+		print "@media (prefers-color-scheme: dark) { :root { --fg: #e6edf3; --bg: #0d1117; --mute: #9198a1; --line: #30363d; --head: #1c2128; --hunk: #0c2d4a; --add: #12361f; --del: #42161a; --warn: #ff7b72; --ok: #3fb950; } }"
+		print "html { background: var(--bg); color: var(--fg); }"
+		print "body { margin: 0; padding: 16px; font: 13px/1.45 ui-monospace, Menlo, monospace; white-space: normal; overflow-wrap: anywhere; counter-reset: rv; }"
+		print "h1 { font-size: 16px; margin: 0 0 8px; }"
+		print "h2 { font-size: 14px; margin: 16px 0 4px; }"
+		print ".note, dt, .at, .fn, .n { color: var(--mute); }"
+		print "dl { display: grid; grid-template-columns: max-content auto; gap: 2px 2ch; margin: 8px 0; }"
+		print "dd { margin: 0; }"
+		print ".warn { color: var(--warn); font-weight: bold; }"
+		print "a { color: inherit; }"
+		print "label { cursor: pointer; text-decoration: underline; }"
+		print "main { margin-top: 16px; border-top: 1px solid var(--line); }"
+		print ".f { margin-top: 16px; }"
+		print ".fh { position: sticky; top: 0; padding: 4px 0; border-top: 2px solid var(--line); border-bottom: 1px solid var(--line); background: var(--bg); }"
+		print ".nm { font-weight: bold; }"
+		print ".fh a { margin-left: 1ch; }"
+		print ".so { margin: 0 4px 0 2ch; vertical-align: middle; }"
+		print ".fe { padding: 4px 0; border-top: 1px solid var(--line); color: var(--mute); }"
+		print ".r { display: flex; }"
+		print ".n { flex: none; min-width: 8ch; padding-right: 2ch; text-align: right; }"
+		print ".t { flex: 1 1 auto; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }"
+		print ".h { background: var(--head); font-weight: bold; }"
+		print ".k { background: var(--hunk); }"
+		print ".a { background: var(--add); }"
+		print ".d { background: var(--del); }"
+		print "footer { margin-top: 12px; border-top: 1px solid var(--line); font-weight: bold; }"
+		# The tick boxes. A tick hides nothing: it shows words keisi-ship
+		# wrote (.rv, .done), strikes the name in the list, and is counted.
+		print ".rv, .done { color: var(--ok); font-weight: bold; }"
+		print ".rv, .done { display: none; }"
+		print ".f:has(> .fh .so:checked) .rv { display: inline; }"
+		print ".so:checked { counter-increment: rv; }"
+		print ".cnt::before { content: counter(rv); }"
+		print "body:not(:has(.so:not(:checked))) .done { display: inline; }"
+		print ".bar { position: sticky; bottom: 0; margin-top: 12px; padding: 8px 0; border-top: 2px solid var(--line); background: var(--bg); font-weight: bold; }"
+		for (i = 1; i <= nf && i <= markmax; i++)
+			print "body:has(#c" i ":checked) #e" i " > a { text-decoration: line-through; } body:has(#c" i ":checked) #e" i " .rv { display: inline; }"
+		print "</style>"
+		print "</head>"
+		print "<body>"
+		print "<header>"
+		print "<h1>keisi-ship: the full diff, to read</h1>"
+		print "<p class=\"note\">A static page written by keisi-ship; it cannot run, load or send anything. Each line of the diff has its number, then | (or + where a long line goes on). The answer is typed in the terminal, not here.</p>"
+		print "<p class=\"note\">Tick Reviewed on each file as you finish it, in its header (which stays at the top of the window while you read the file) or at its end: its entry in the file list is marked, and the bar at the bottom counts. A tick hides nothing. The tick boxes are only a reading aid kept in this page: keisi-ship cannot see them, and they do not confirm anything.</p>"
+		print "<dl>"
+		field("App", app " (" repo ")")
+		field("Tag", tag)
+		field("Commit", sha)
+		field("Base", base)
+		field("Target", target " (" host ")")
+		field("Compare", cmp)
+		field("Lines", n)
+		print "</dl>"
+		if (div != "") {
+			print "<p class=\"warn\">!! This release drops " esc(div) " live commit(s). The diff below starts where the histories split and does NOT show<br>"
+			print "!! them being removed; the full difference from what is live: " esc(live) "</p>"
+		}
+		print "</header>"
+		print "<nav>"
+		print "<h2 id=\"files\">Files: " nf "</h2>"
+		if (nf > markmax) print "<p class=\"note\">This list marks ticked files only for the first " markmax " of the " nf " files; every file can still be ticked, and the bar counts them all.</p>"
+		print "<ol>"
+		for (i = 1; i <= nf; i++)
+			print "<li id=\"e" i "\"><a href=\"#f" i "\">" ft[i] "</a> <span class=\"at\">line " fl[i] fc[i] ", " size(i) "</span><span class=\"rv\"> reviewed</span></li>"
+		print "</ol>"
+		print "</nav>"
+		print "<main>"
+	}
+	pass == 1 {
+		n = FNR
+		# A file header longer than a line goes on on "+ " lines: say so.
+		if (substr($0, 1, 2) == "+ " && FNR == fl[nf] + 1) fc[nf] = " [continues]"
+		classify($0)
+		if (substr($0, 1, 13) == "| diff --git ") { nf++; fl[nf] = FNR; ft[nf] = esc(substr($0, 14)); fz[nf] = 0; fa[nf] = 0; fd[nf] = 0; fk[nf] = 0 }
+		if (nf) {
+			fz[nf]++
+			if (cls == "k") fk[nf] = 1
+			# A "+ " line goes on with the line before: not a line of its own.
+			if (substr($0, 1, 2) != "+ ") {
+				if (cls == "a") fa[nf]++
+				else if (cls == "d") fd[nf]++
+			}
+		}
+		next
+	}
+	FNR == 1 { hunk = 0; prev = ""; head() }
+	{
+		classify($0)
+		# Lines before the first file (normally none) are shown outside any section.
+		if (substr($0, 1, 13) == "| diff --git ") {
+			if (fno) endfile()
+			fno++
+			at = fz[fno] " lines, " size(fno)
+			if (fc[fno] != "") at = "[continues], " at
+			nx = ""
+			if (fno < nf) nx = " <a href=\"#f" (fno + 1) "\">next file</a>"
+			# The fields keisi-ship writes come first, on a line of their own;
+			# the name (repo text) after them, so it cannot pose as one.
+			print "<section class=\"f\" id=\"f" fno "\">"
+			print "<div class=\"fh\"><div><span class=\"fn\">file " fno " of " nf "</span> <span class=\"at\">" at "</span> <input type=\"checkbox\" class=\"so\" id=\"c" fno "\" autocomplete=\"off\"><label for=\"c" fno "\">Reviewed</label><span class=\"rv\"> ticked</span>" nx " <a href=\"#files\">file list</a></div><div class=\"nm\">" ft[fno] "</div></div>"
+			print "<div class=\"rows\">"
+		}
+		print "<div class=\"r " cls "\" id=\"L" FNR "\"><span class=\"n\">" FNR "</span><span class=\"t\">" esc($0) "</span></div>"
+		shown = FNR
+	}
+	END {
+		if (shown != n || n == 0 || fno != nf) exit 1
+		if (fno) endfile()
+		print "</main>"
+		print "<footer>end of diff: " shown " lines</footer>"
+		# After main, so the counter has counted every ticked box.
+		if (nf) print "<div class=\"bar\">Files reviewed: <span class=\"cnt\"></span> of " nf ". <span class=\"done\">Every file is ticked. That confirms nothing: the confirmation is typed in the terminal, not here.</span> <a href=\"#files\">file list</a></div>"
+		print "</body>"
+		print "</html>"
+	}' pass=1 "$TMP/review.txt" pass=2 "$TMP/review.txt" >"$TMP/review.part" || return 2
+	mv "$TMP/review.part" "$TMP/review.html" || return 2
+	rm -f "$TMP/review.txt"
+}
+
+# show_review_page (g): the full diff as that page, in Safari, named by its
+# system path (never the default browser). It does not wait for Safari: the
+# answer is still typed here. Returns 0 only if Safari was asked to open it.
+show_review_page() {
+	fetch_full_diff || return 1
+	sr_n=$(($(wc -l <"$TMP/full.diff")))
+	if [ "$sr_n" -gt "$PAGE_MAX_LINES" ]; then
+		printf '\nThe diff is %s lines, too long for a page (over %s); use d instead.\n' "$sr_n" "$PAGE_MAX_LINES"
+		return 1
+	fi
+	if [ ! -d "$SAFARI_APP" ]; then
+		printf '\nSafari is not at %s; use d instead.\n' "$SAFARI_APP"
+		return 1
+	fi
+	if ! trusted_path "$SAFARI_APP"; then
+		printf '\nrefusing %s: it, or a directory above it, is not owned by root or can be written by other users; use d instead.\n' "$SAFARI_APP"
+		return 1
+	fi
+	sr_rc=0
+	review_page || sr_rc=$?
+	case $sr_rc in
+	0) ;;
+	1) printf '\ncannot read a random nonce from /dev/urandom, so no page; use d instead.\n'; return 1 ;;
+	*) printf '\ncannot write the page; use d instead.\n'; return 1 ;;
+	esac
+	sr_rc=0
+	"$OPEN_BIN" -a "$SAFARI_APP" "$TMP/review.html" || sr_rc=$?
+	if [ "$sr_rc" -ne 0 ]; then
+		printf '\n%s could not open Safari (exit %s; over ssh there is no screen for it); use d instead.\n' "$OPEN_BIN" "$sr_rc"
+		return 1
+	fi
+	sr_nf=$(grep -c '^| diff --git ' "$TMP/full.diff") || sr_nf=0
+	sr_s=s sr_tick=' Tick each file there as you finish it.'
+	[ "$sr_nf" -ne 1 ] || sr_s=''
+	[ "$sr_nf" -ne 0 ] || sr_tick=''
+	printf '\nThe full diff (%s lines, %s file%s) is open in Safari.%s The confirmation is here, in this terminal.\n' "$sr_n" "$sr_nf" "$sr_s" "$sr_tick"
+}
+
+# confirm_sha <question>: asks until the answer is neither d nor g; true if
+# it is SHA7. If there is a diff to read (a base, and GitHub listed changed
+# files) and neither d nor g showed it in this run, the first SHA7 is not
+# taken yet: it asks once more, once per run.
+confirm_sha() {
+	cf_seen='' cf_nudged='' cf_diff=''
+	case $CMP_NF in
+	'' | *[!0-9]*) ;;
+	*) [ -z "$BASE" ] || [ -z "$CMP_STATUS" ] || [ "$CMP_NF" -eq 0 ] || cf_diff=1 ;;
+	esac
+	while :; do
+		flush_tty
+		# Appending: /dev/tty, or a plain file in the tests, which also holds the answer.
+		# SHA7 is printed as it is: SHA passed valid_sha (40 lowercase hex).
+		printf '%s\nType d to page through the full diff first, or g to read it in Safari.\nBoth come back here. Anything other than d, g or the characters below stops.\nType %s to confirm: ' "$1" "$SHA7" >>"$TTY" 2>/dev/null ||
+			die "cannot open $TTY to confirm; run keisi-ship from a terminal"
+		cf_ans=''
+		IFS= read -r cf_ans <"$TTY" || true
+		case $cf_ans in
+		d) show_full_diff && cf_seen=1; continue ;;
+		g) show_review_page && cf_seen=1; continue ;;
+		esac
+		if [ "$cf_ans" = "$SHA7" ] && [ -n "$cf_diff" ] && [ -z "$cf_seen" ] && [ -z "$cf_nudged" ]; then
+			cf_nudged=1
+			flush_tty
+			printf 'You have not opened the full diff in this run (d or g).\nType d or g to read it now, or %s again to ship without reading it. Anything else stops: ' "$SHA7" >>"$TTY" 2>/dev/null ||
+				die "cannot open $TTY to confirm; run keisi-ship from a terminal"
+			cf_ans=''
+			IFS= read -r cf_ans <"$TTY" || true
+			case $cf_ans in
+			d) show_full_diff && cf_seen=1; continue ;;
+			g) show_review_page && cf_seen=1; continue ;;
+			esac
+		fi
+		break
+	done
+	[ "$cf_ans" = "$SHA7" ]
+}
+
+# ---- arguments --------------------------------------------------------------
+
+BASE_GIVEN='' BASE_OPT='' FIRST='' ALLOW_LARGE='' ALLOW_DIVERGED='' DRY_RUN=''
+while [ "$#" -gt 0 ]; do
+	case $1 in
+	-h | --help) usage; exit 0 ;;
+	--base)
+		[ "$#" -ge 2 ] || { usage >&2; exit 2; }
+		BASE_GIVEN=1 BASE_OPT=$2
+		shift 2
+		;;
+	--first) FIRST=1; shift ;;
+	--allow-large) ALLOW_LARGE=1; shift ;;
+	--allow-diverged) ALLOW_DIVERGED=1; shift ;;
+	--dry-run) DRY_RUN=1; shift ;;
+	--) shift; break ;;
+	-*) printf 'keisi-ship: unknown option\n' >&2; usage >&2; exit 2 ;;
+	*) break ;;
+	esac
+done
+[ "$#" -eq 3 ] || { usage >&2; exit 2; }
+APP=$1 TAG=$2 TARGET=$3
+
+REPO=$(app_repo "$APP") || die "unknown app '$APP' (known: sharedgrove citadel kirkpatrick events purse bresson weight)"
+HOST=$(target_host "$TARGET") || die "unknown target '$TARGET' (known: keisi-ovh keisi-home)"
+case " $(app_targets "$APP") " in
+*" $TARGET "*) ;;
+*) die "refusing: $APP does not ship to $TARGET (only: $(app_targets "$APP"))" ;;
+esac
+KEYCHAIN_ITEM=$(keychain_item "$REPO") || die "no keychain item for the owner of $REPO"
+[ -n "$HOST" ] || die "target $TARGET is not configured yet (set its address in target_host in keisi-ship)"
+valid_tag "$TAG" || die "bad tag '$TAG': expected vYYYY.MM.DD or vYYYY.MM.DD.N (N: 1 to 3 digits)"
+[ -z "$BASE_GIVEN" ] || valid_sha "$BASE_OPT" || die "--base needs a full 40-character lowercase commit SHA"
+[ -z "$BASE_GIVEN" ] || [ -z "$FIRST" ] || die "use --base or --first, not both"
+
+MY_UID=$(id -u)
+[ "$MY_UID" -ne 0 ] || die "do not run as root; run from your own account"
+case ${HOME-} in /?*) ;; *) die "HOME is not set to an absolute path" ;; esac
+
+# ---- tools: root's, all the way up ---------------------------------------------
+
+[ -e "$JQ" ] || die "$JQ not found; keisi-ship needs the jq that ships with macOS 15 or later"
+case $0 in /*) SELF=$0 ;; *) SELF=$(pwd -P)/$0 ;; esac
+OLD_IFS=$IFS IFS=:
+# shellcheck disable=SC2086 # split SYS_PATH on ':'
+set -- $SYS_PATH
+IFS=$OLD_IFS
+for tool in "$@" "$ENV_BIN" "$SH_BIN" "$CURL" "$JQ" "$UNZIP" "$SHASUM" "$DIFF" "$SSH" "$SECURITY" "$LESS_BIN" "$OPEN_BIN" "$SELF"; do
+	trusted_path "$tool" ||
+		die "refusing $tool: it, or a directory above it, is not owned by root or can be written by other users (see tools/README.md)"
+done
+[ -f "$KNOWN_HOSTS" ] ||
+	die "no $KNOWN_HOSTS: create it (root-owned) with the targets' host keys; see tools/README.md"
+trusted_path "$KNOWN_HOSTS" ||
+	die "refusing $KNOWN_HOSTS: it, or a directory above it, is not owned by root or can be written by other users"
+
+# ---- this Mac's record: a log, and a cross-check -------------------------------------
+# What is live comes from the target (step 0). This Mac's record of what it
+# last shipped is still read and checked (commit, tag and time): it is the
+# base only when the target says it never had the app (a reinstalled box),
+# it is offered as the --base to use on `unknown`, and it is compared with
+# what the target says.
+
+REC_TOP="$HOME/Library/Application Support/keisi-ship"
+REC_DIR=$REC_TOP/$TARGET
+REC=$REC_DIR/$APP
+mkdir -p "$REC_DIR" || die "cannot create $REC_DIR"
+{ private_dir "$REC_TOP" && private_dir "$REC_DIR"; } ||
+	die "$REC_DIR, and the keisi-ship directory above it, must be directories owned by you and writable only by you"
+REC_SHA='' REC_TAG='' REC_WHEN=''
+if [ -e "$REC" ] || [ -L "$REC" ]; then
+	rec_ok=$(find "$REC" -prune -type f -user "$MY_UID" ! -perm -0020 ! -perm -0002 -print) || rec_ok=''
+	[ -n "$rec_ok" ] || die "$REC must be a regular file owned by you and writable only by you"
+	read -r REC_SHA REC_TAG REC_WHEN <"$REC" || true
+	valid_sha "$REC_SHA" || die "$REC does not start with a commit SHA; fix or remove it"
+	valid_tag "$REC_TAG" || die "$REC does not have a valid tag after the commit SHA; fix or remove it"
+	valid_when "$REC_WHEN" || die "$REC does not end with a valid time (YYYY-MM-DDTHH:MM:SSZ); fix or remove it"
+fi
+# Whatever the target says, a record here means this is not a first ship.
+[ -z "$FIRST" ] || [ -z "$REC_SHA" ] ||
+	die "--first, but $REC records $REC_TAG ($REC_SHA) as live on $TARGET; drop --first"
+
+# ---- GitHub token, from your login keychain ----------------------------------------------
+
+TOKEN=$("$SECURITY" find-generic-password -s "$KEYCHAIN_ITEM" -w 2>/dev/null) ||
+	die "no GitHub token in your login keychain (generic password '$KEYCHAIN_ITEM', for $REPO). Add it with: /usr/bin/security add-generic-password -a \"\$USER\" -s $KEYCHAIN_ITEM -T /usr/bin/security -w (see tools/README.md)"
+case $TOKEN in '' | *[!A-Za-z0-9_]*) die "the keychain item '$KEYCHAIN_ITEM' does not look like a GitHub token" ;; esac
+
+# The terminal you confirm on must be yours (not one another account opened).
+# `tty </dev/tty` would only say "/dev/tty"; ps names the real device.
+if [ "$TTY" = /dev/tty ]; then
+	tty_name=$(ps -o tty= -p $$ 2>/dev/null | tr -d ' ') || tty_name=''
+	case $tty_name in '' | '?' | '??' | *[!A-Za-z0-9/]*) die "no terminal; run keisi-ship from a terminal" ;; esac
+	tty_dev=/dev/$tty_name
+	tty_ok=$(find "$tty_dev" -prune -user "$MY_UID" -print 2>/dev/null) || tty_ok=''
+	[ -n "$tty_ok" ] || die "refusing: your terminal $tty_dev is not owned by you"
+fi
+TMP_ROOT=${TMPDIR:-/tmp}
+# Resolve symlinks (on macOS /tmp -> private/tmp).
+TMP_ROOT=$(cd -P "$TMP_ROOT" 2>/dev/null && pwd -P) || die "TMPDIR ${TMPDIR:-/tmp} is not a directory"
+# Your own private temp dir (macOS TMPDIR), or a root-owned sticky one like /tmp.
+if ! private_dir "$TMP_ROOT"; then
+	tr_ok=$(find "$TMP_ROOT" -prune -type d -user 0 -perm -1000 -print 2>/dev/null) || tr_ok=''
+	[ -n "$tr_ok" ] || die "refusing TMPDIR $TMP_ROOT: it must be yours and private, or root-owned and sticky"
+fi
+TMP=$(mktemp -d "${TMP_ROOT%/}/keisi-ship.XXXXXXXX") || die "cannot create a temp dir"
+DEPLOYING=''
+trap 'rm -rf -- "$TMP"' EXIT
+private_dir "$TMP" || die "temp dir $TMP is not private"
+on_int() {
+	if [ -n "$DEPLOYING" ]; then
+		printf '\nkeisi-ship: interrupted; a deploy that had started carries on on %s; check it there (journalctl -t keisi-deploy)\n' "$TARGET" >&2
+	else
+		printf '\nkeisi-ship: interrupted; nothing shipped\n' >&2
+	fi
+	exit 130
+}
+trap on_int INT
+trap 'exit 143' TERM HUP
+mkdir "$TMP/blobs"
+TRUNC='' SENS_CUT='' DIVERGED='' CMP_STATUS='' CMP_NF=''
+
+# ---- 0. ask the target what is live ------------------------------------------------
+# Read-only on the target. Its record is written only by root there, after a
+# successful deploy, so nothing that can push commits or tags can move the
+# base. The reply is checked byte by byte before any of it is used or printed.
+
+# live_bad: the reply is not one of the three forms; show it scrubbed.
+live_bad() {
+	printf 'keisi-ship: %s gave an unexpected answer to "live %s"; nothing shipped. Its reply (scrubbed):\n' "$TARGET" "$APP" >&2
+	if [ -s "$TMP/live" ]; then
+		dd bs=1024 count=1 <"$TMP/live" 2>/dev/null | head -n 5 | scrub '  | ' >&2
+	else
+		printf '  (empty)\n' >&2
+	fi
+	exit 1
+}
+
+printf 'Asking %s what is live (%s)...\n' "$TARGET" "$HOST"
+LIVE_RC=0
+with_ssh "live $APP" run </dev/null >"$TMP/live" || LIVE_RC=$?
+case $LIVE_RC in
+0) ;;
+255) die "cannot ask $TARGET what is live: ssh failed (exit 255: no connection, key refused or not given, or host key mismatch); nothing shipped" ;;
+2) die "$TARGET refused \"live $APP\" (exit 2); most likely it has not been rebuilt with Keisi-LLC/keisi-nix#13 (the live record), or it does not run $APP; nothing shipped" ;;
+*) die "asking $TARGET what is live failed (exit $LIVE_RC); nothing shipped" ;;
+esac
+
+# Exactly one line ending in a newline, at most 200 bytes, printable ASCII.
+lv_line=''
+lv_size=$(($(wc -c <"$TMP/live")))
+if [ "$lv_size" -le 200 ] && [ "$(($(wc -l <"$TMP/live")))" -eq 1 ] &&
+	[ "$(($(head -n 1 "$TMP/live" | wc -c)))" -eq "$lv_size" ] &&
+	[ "$(($(tr -d '\040-\176\012' <"$TMP/live" | wc -c)))" -eq 0 ]; then
+	IFS= read -r lv_line <"$TMP/live" || lv_line=''
+fi
+# keisi-live <app> <commit> <tag> <when> | keisi-live <app> none | keisi-live <app> unknown
+LIVE_STATE='' LIVE_SHA='' LIVE_TAG='' LIVE_WHEN=''
+case $lv_line in
+"keisi-live $APP none") LIVE_STATE=none ;;
+"keisi-live $APP unknown") LIVE_STATE=unknown ;;
+"keisi-live $APP "?*)
+	lv_rest=${lv_line#"keisi-live $APP "}
+	LIVE_SHA=${lv_rest%%" "*}
+	lv_rest=${lv_rest#*" "}
+	LIVE_TAG=${lv_rest%%" "*}
+	LIVE_WHEN=${lv_rest#*" "}
+	if valid_sha "$LIVE_SHA" && valid_tag "$LIVE_TAG" && valid_when "$LIVE_WHEN" &&
+		[ "$lv_line" = "keisi-live $APP $LIVE_SHA $LIVE_TAG $LIVE_WHEN" ]; then
+		LIVE_STATE=$LIVE_SHA
+	fi
+	;;
+esac
+[ -n "$LIVE_STATE" ] || live_bad
+# The deploy is refused unless this is still the state; --base never changes it.
+EXPECT=$LIVE_STATE
+
+# The base: what the target says is live; --base (a commit you reviewed
+# yourself) when you say so; this Mac's record only when the target says it
+# has never had the app deployed (odd: the box was reinstalled).
+MAC_NOTE=''
+case $LIVE_STATE in
+none)
+	if [ -n "$BASE_GIVEN" ]; then
+		BASE=$BASE_OPT
+		BASE_NOTE="given with --base; $TARGET has never had $APP deployed, and this ship creates its record"
+		[ -z "$REC_SHA" ] || [ "$REC_SHA" = "$BASE" ] ||
+			BASE_NOTE="given with --base, INSTEAD OF this Mac's record $REC_SHA ($REC_TAG); $TARGET has never had $APP deployed, and this ship creates its record"
+	elif [ -n "$FIRST" ]; then
+		BASE=''
+	elif [ -n "$REC_SHA" ]; then
+		BASE=$REC_SHA
+		BASE_NOTE="this Mac's record: $REC_TAG, shipped $REC_WHEN by keisi-ship; yet $TARGET says it has never had $APP deployed (was it reinstalled?). Reviewing from this Mac's record anyway; this ship creates $TARGET's record"
+	else
+		die "$TARGET has never had $APP deployed, and this Mac has no record of it either ($REC). Use --first (review every sensitive file in full), or --base with a commit you reviewed yourself; never a SHA taken from a tag or a workflow run."
+	fi
+	;;
+unknown)
+	lv_mac=''
+	if [ -n "$REC_SHA" ]; then
+		# Every word below passed its check: the allowlists, valid_tag, valid_sha.
+		lv_run="/usr/local/bin/keisi-ship --base $REC_SHA${ALLOW_LARGE:+ --allow-large}${ALLOW_DIVERGED:+ --allow-diverged}${DRY_RUN:+ --dry-run} $APP $TAG $TARGET"
+		lv_mac=" This Mac's record says $REC_TAG ($REC_SHA), shipped $REC_WHEN; it is not used unless you pass it with --base. If that is what is live, run:
+  $lv_run"
+	fi
+	[ -z "$FIRST" ] ||
+		die "--first, but $TARGET has $APP live, with no record of which commit; --first is only for an app $TARGET has never run. Pass --base with the commit that is live instead"
+	[ -n "$BASE_GIVEN" ] ||
+		die "$TARGET has $APP live but no record of which commit: deployed without a record (before the box kept one, by an older keisi-ship, or keisi-deploy run by hand), or the live binary no longer matches the record. Find the commit that is live yourself and pass it with --base <sha>; --first is not accepted.$lv_mac"
+	BASE=$BASE_OPT
+	BASE_NOTE="given with --base; $TARGET has $APP live with no record of which commit, and this ship records it"
+	;;
+*)
+	[ -z "$FIRST" ] ||
+		die "--first, but $TARGET records $LIVE_TAG ($LIVE_SHA) as live for $APP; drop --first"
+	if [ -n "$BASE_GIVEN" ]; then
+		BASE=$BASE_OPT
+		BASE_NOTE='given with --base'
+		[ "$LIVE_SHA" = "$BASE" ] ||
+			BASE_NOTE="given with --base, INSTEAD OF $LIVE_SHA ($LIVE_TAG), live on $TARGET according to $TARGET"
+	else
+		BASE=$LIVE_SHA
+		BASE_NOTE="live on $TARGET according to $TARGET: $LIVE_TAG, shipped $LIVE_WHEN"
+	fi
+	[ -z "$REC_SHA" ] || [ "$REC_SHA" = "$LIVE_SHA" ] ||
+		MAC_NOTE="!! This Mac last shipped $REC_SHA ($REC_TAG) at $REC_WHEN; $TARGET says $LIVE_SHA ($LIVE_TAG, $LIVE_WHEN):
+!! it was shipped from another Mac, or from this one on a run that lost its connection. Information only: this Mac's record is a log."
+	;;
+esac
+
+# ---- 1. resolve the tag once ------------------------------------------------
+
+SHA=$(resolve_tag "$TAG") || exit 1
+SHA7=${SHA%"${SHA#???????}"}
+ART_NAME=$APP-$SHA
+
+printf 'App:      %s (%s)\n' "$APP" "$REPO"
+printf 'Tag:      %s -> %s\n' "$TAG" "$SHA"
+printf 'Target:   %s (%s)\n' "$TARGET" "$HOST"
+HEADLINE=$(gh_jq "repos/$REPO/git/commits/$SHA" '(.author.date[0:10]) + " " + (.message | split("\n")[0] | gsub("[\\p{Cc}\\p{Cf}]"; "?") | .[0:100])') ||
+	die "cannot read commit $SHA"
+printf '%s\n' "$HEADLINE" | scrub 'Commit:   '
+
+# Kirkpatrick's PostgreSQL builds belong on keisi-home only. This catches
+# mistakes, not malice: go.mod is written by whoever writes the code.
+if [ "$APP" = kirkpatrick ] && [ "$TARGET" = keisi-ovh ]; then
+	gh_get "repos/$REPO/contents/go.mod?ref=$SHA" application/vnd.github.raw+json >"$TMP/go.mod" ||
+		die "cannot read kirkpatrick's go.mod at $SHA, so cannot rule out a PostgreSQL build; refusing keisi-ovh"
+	if grep -F -q 'github.com/jackc/pgx' "$TMP/go.mod"; then
+		die "refusing: kirkpatrick $TAG is a PostgreSQL build (go.mod requires github.com/jackc/pgx); it ships to keisi-home, not keisi-ovh"
+	fi
+fi
+
+# ---- 2. what changes ----------------------------------------------------------
+
+commit_tree "$SHA" "$TMP/new-tree.json"
+if [ -n "$BASE" ]; then
+	printf 'Base:     %s (%s)\n' "$BASE" "$BASE_NOTE"
+	[ -z "$MAC_NOTE" ] || printf '%s\n' "$MAC_NOTE"
+	printf 'Compare:  https://github.com/%s/compare/%s...%s\n' "$REPO" "$BASE" "$SHA"
+	show_changes
+	commit_tree "$BASE" "$TMP/old-tree.json"
+else
+	printf 'Base:     none (--first: %s has never been shipped to %s)\n' "$APP" "$TARGET"
+	printf 'Tree:     https://github.com/%s/tree/%s\n' "$REPO" "$SHA"
+	printf '\nFirst release: every sensitive file in the tree is shown in full.\n'
+	printf '{"tree":[],"truncated":false}\n' >"$TMP/old-tree.json"
+fi
+show_sensitive "$TMP/old-tree.json" "$TMP/new-tree.json"
+
+if [ -n "$TRUNC$SENS_CUT" ]; then
+	printf '\n!! Not everything could be shown here: %s.\n' "${TRUNC:+$TRUNC}${TRUNC:+${SENS_CUT:+; }}$SENS_CUT"
+	[ -n "$ALLOW_LARGE" ] ||
+		die "refusing a release too large to review here; read it in full on GitHub, then re-run with --allow-large"
+fi
+
+if [ -n "$DIVERGED" ]; then
+	[ -n "$ALLOW_DIVERGED" ] ||
+		die "refusing: this release drops $DIVERGED live commit(s) (listed above). If that is intended, re-run with --allow-diverged"
+fi
+
+# ---- 3. confirm -----------------------------------------------------------------
+
+printf '\n'
+[ "$(($(wc -l <"$TMP/sens")))" -eq 0 ] ||
+	printf '!! Reminder: %s sensitive file(s) changed; their changes are shown above.\n' "$(($(wc -l <"$TMP/sens")))"
+[ -z "$DIVERGED" ] || printf '!! Reminder: this release DROPS %s live commit(s).\n' "$DIVERGED"
+confirm_sha "Ship $APP $TAG to $TARGET ($HOST)?" || die "not confirmed; nothing shipped"
+
+# ---- 4. the tag must not have moved ------------------------------------------------
+
+SHA2=$(resolve_tag "$TAG") || exit 1
+[ "$SHA2" = "$SHA" ] || die "tag $TAG moved while you were reading: was $SHA, now $SHA2; nothing shipped"
+
+# ---- 5. find the artifact -------------------------------------------------------------
+
+WF=$(gh_jq "repos/$REPO/actions/workflows/release.yml" '[(.id | tostring), .path] | join(" ")') ||
+	die "$REPO has no $WORKFLOW_PATH workflow"
+WF_ID='' WF_PATH=''
+read -r WF_ID WF_PATH <<EOF
+$WF
+EOF
+[ "$WF_PATH" = "$WORKFLOW_PATH" ] || die "workflow release.yml in $REPO has path '$WF_PATH', expected $WORKFLOW_PATH"
+case $WF_ID in '' | *[!0-9]*) die "bad workflow id '$WF_ID'" ;; esac
+
+# The query narrows the list; the jq filter is the check.
+RUNS=$(gh_jq "repos/$REPO/actions/workflows/$WF_ID/runs?head_sha=$SHA&event=push&status=success&per_page=100" \
+	--argjson wf "$WF_ID" --arg path "$WORKFLOW_PATH" --arg sha "$SHA" --arg tag "$TAG" '
+	.workflow_runs[]
+	| select(.workflow_id == $wf and .path == $path
+		and .event == "push" and .status == "completed" and .conclusion == "success"
+		and .head_sha == $sha and .head_branch == $tag
+		and .head_repository.id == .repository.id)
+	| .id') || die "cannot list release.yml runs for $SHA"
+[ -n "$RUNS" ] || die "no successful push run of $WORKFLOW_PATH for $TAG at $SHA; has the release build finished?"
+
+# Each accepted run's own artifacts: "id run expired head_sha" per line.
+ARTS=''
+for run_id in $RUNS; do
+	case $run_id in *[!0-9]*) die "bad run id" ;; esac
+	a=$(gh_jq "repos/$REPO/actions/runs/$run_id/artifacts?name=$ART_NAME&per_page=100" --arg name "$ART_NAME" '
+		.artifacts[] | select(.name == $name)
+		| [(.id | tostring), (.workflow_run.id | tostring), (.expired | tostring), (.workflow_run.head_sha // "")] | join(" ")') ||
+		die "cannot list the artifacts of run $run_id"
+	[ -z "$a" ] || ARTS="$ARTS$(printf '%s\n' "$a" | sed "s/^/$run_id /")
+"
+done
+[ -n "$ARTS" ] || die "no artifact named $ART_NAME in the release.yml runs for $TAG"
+
+# Newest live artifact that belongs to the run it was listed under.
+PICK=$(printf '%s' "$ARTS" | awk -v sha="$SHA" '
+	$1 != $3 || $5 != sha { foreign++; next }
+	$4 != "false" { expired++; next }
+	$2 + 0 > best + 0 { best = $2; run = $1 }
+	END {
+		if (best != "") print "ok " best " " run
+		else if (expired) print "expired"
+		else print "foreign"
+	}')
+case $PICK in
+ok\ *) ;;
+expired) die "artifact $ART_NAME has expired (90-day retention); re-run release.yml for $TAG or tag a new release" ;;
+*) die "artifact $ART_NAME is listed under a release.yml run it does not belong to; refusing" ;;
+esac
+ART_ID='' RUN_ID=''
+read -r _ ART_ID RUN_ID <<EOF
+$PICK
+EOF
+case $ART_ID in '' | *[!0-9]*) die "bad artifact id" ;; esac
+
+# ---- 6. download, check, hash ----------------------------------------------------------
+
+ZIP=$TMP/artifact.zip
+gh_download "repos/$REPO/actions/artifacts/$ART_ID/zip" "$ZIP" ||
+	die "download of artifact $ART_NAME (id $ART_ID, run $RUN_ID) failed"
+NAMES=$("$UNZIP" -Z1 "$ZIP" 2>/dev/null) || die "artifact $ART_NAME is not a readable zip file"
+[ "$NAMES" = "$APP.bin" ] ||
+	die "artifact $ART_NAME must hold exactly $APP.bin; it holds: $(printf '%s' "$NAMES" | tr '\n' ' ' | scrub '')"
+BIN=$TMP/$APP.bin
+"$UNZIP" -p "$ZIP" "$APP.bin" >"$BIN" || die "cannot extract $APP.bin from $ART_NAME"
+[ -s "$BIN" ] || die "$APP.bin in $ART_NAME is empty"
+MAGIC=$(dd if="$BIN" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
+[ "$MAGIC" = 7f454c46 ] || die "$APP.bin in $ART_NAME is not an ELF binary"
+
+HASH=$("$SHASUM" -a 256 "$BIN") || die "cannot hash $BIN"
+HASH=${HASH%% *}
+[ "${#HASH}" -eq 64 ] || die "bad SHA-256 of $BIN"
+case $HASH in *[!0-9a-f]*) die "bad SHA-256 of $BIN" ;; esac
+printf '\nArtifact: %s (id %s, run %s)\n' "$ART_NAME" "$ART_ID" "$RUN_ID"
+printf 'SHA-256:  %s  %s.bin\n' "$HASH" "$APP"
+
+# ---- 7. upload, verify and deploy, over one connection ---------------------------------
+
+# On the target the `ship` user's only command is keisi-receive (keisi-nix
+# modules/ship.nix). For "<app> <sha256> <commit> <tag> <expect>" it takes
+# the app's lock and refuses (exit 76) unless what is live is still exactly
+# <expect>, the state it told us in step 0 (not --base: that only moves the
+# review). As root it then reads the binary from stdin into a new root-only
+# directory; the SHA-256 must match (else exit 97), then keisi-deploy runs as
+# its own systemd unit (keisi-deploy-<app>; a second deploy of the same app is
+# refused while one runs). The unit keeps going if this connection drops; its
+# output reaches us while we are connected, and the journal always
+# (journalctl -t keisi-deploy). After keisi-deploy exits 0 the target records
+# <commit> <tag> as live.
+REMOTE_CMD="$APP $HASH $SHA $TAG $EXPECT"
+
+printf '\nHost:     %s (%s)\n' "$HOST" "$TARGET"
+printf 'Remote:   %s\n' "$REMOTE_CMD"
+printf 'Deploy:   '
+with_ssh "$REMOTE_CMD" show_cmd
+printf '          (stdin: %s)\n\n' "$BIN"
+
+if [ -n "$DRY_RUN" ]; then
+	printf 'keisi-ship: dry run; no deploy sent to %s, nothing recorded\n' "$HOST"
+	exit 0
+fi
+
+DEPLOYING=1
+RC=0
+with_ssh "$REMOTE_CMD" run <"$BIN" || RC=$?
+DEPLOYING=''
+case $RC in
+0) ;;
+76)
+	printf '\nkeisi-ship: %s'"'"'s record of what is live for %s changed while you were reviewing: it is no longer %s\n' "$TARGET" "$APP" "$EXPECT" >&2
+	printf '  (another ship of %s landed; its line above says what is live now). Nothing deployed. Run keisi-ship again to review against it.\n' "$APP" >&2
+	exit 76
+	;;
+255)
+	printf '\nkeisi-ship: ssh failed or the connection was lost (exit 255).\n' >&2
+	printf '  No "upload verified" line above: almost certainly nothing was deployed (key refused or passphrase\n' >&2
+	printf '  not given, host key mismatch, no route); if the link dropped right after the upload, check the box to be sure.\n' >&2
+	printf '  "upload verified" above: deploy state unknown — check the box (journalctl -t keisi-deploy)\n' >&2
+	exit 255
+	;;
+97)
+	printf '\nkeisi-ship: the upload to %s arrived damaged; nothing deployed\n' "$TARGET" >&2
+	exit 97
+	;;
+2)
+	printf '\nkeisi-ship: %s refused the request (see its "refused" line above); nothing deployed\n' "$TARGET" >&2
+	exit 2
+	;;
+75)
+	printf '\nkeisi-ship: %s did not start the deploy (another deploy of %s may be under way; see above); nothing deployed\n' "$TARGET" "$APP" >&2
+	exit 75
+	;;
+*)
+	printf '\nkeisi-ship: keisi-deploy on %s exited %s; %s %s is NOT confirmed live (see its output above; it rolls back on a failed health check)\n' \
+		"$TARGET" "$RC" "$APP" "$TAG" >&2
+	exit "$RC"
+	;;
+esac
+
+# ---- 8. log it on this Mac ----------------------------------------------------------------
+# The target recorded it already: it printed "keisi-ship: recorded ..." above,
+# or a WARNING that it could not (its state is then unknown). This
+# Mac's record is a log, and the cross-check behind the "another Mac" note.
+
+NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+if printf '%s %s %s\n' "$SHA" "$TAG" "$NOW" >"$REC.new" && mv -f "$REC.new" "$REC" &&
+	printf '%s %s %s %s\n' "$NOW" "$SHA" "$TAG" "$HOST" >>"$REC_DIR/$APP.history"; then
+	printf '\nkeisi-ship: %s %s (%s) is live on %s (see %s'"'"'s line above: "recorded", or a WARNING that it has no record)\n' \
+		"$APP" "$TAG" "$SHA" "$TARGET" "$TARGET"
+else
+	printf '\nkeisi-ship: %s %s (%s) is live on %s (see %s'"'"'s line above), but writing this Mac'"'"'s record in %s FAILED;\n' \
+		"$APP" "$TAG" "$SHA" "$TARGET" "$TARGET" "$REC" >&2
+	printf '  fix that file, or the next run from this Mac will say its record differs from %s'"'"'s\n' "$TARGET" >&2
+	exit 1
+fi
