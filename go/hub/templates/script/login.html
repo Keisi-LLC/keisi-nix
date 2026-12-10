@@ -3,6 +3,7 @@
 {{if not .NoKeys}}<script src="/static/login.js" defer></script>{{end}}{{end}}
 {{define "body"}}
 <header class="bar"><h1>keisi-hub</h1><span class="mute">tailnet only</span></header>
+{{if .TestGitHub}}<p class="notice bad"><strong>Test configuration.</strong> This hub talks to a test GitHub (services.keisi-hub.internal.testGitHubBaseURL is set), not to github.com. Do not ship real releases from it.</p>{{end}}
 {{if .NoKeys}}
 <section class="card">
 <h2>No key yet</h2>

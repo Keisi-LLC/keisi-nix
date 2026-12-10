@@ -362,7 +362,8 @@ func (s *Server) postLogout(w http.ResponseWriter, r *http.Request, sess *sessio
 }
 
 func (s *Server) getLogin(w http.ResponseWriter, r *http.Request) {
-	s.renderScript(w, http.StatusOK, pageLogin, loginView{SignedIn: s.sessionFor(r) != nil, RequireUV: s.cfg.RequireUserVerification, NoKeys: s.enrolOnly()})
+	s.renderScript(w, http.StatusOK, pageLogin, loginView{SignedIn: s.sessionFor(r) != nil, RequireUV: s.cfg.RequireUserVerification, NoKeys: s.enrolOnly(),
+		TestGitHub: s.cfg.TestGitHubBaseURL != ""})
 }
 
 // ---- enrolment ----------------------------------------------------------------

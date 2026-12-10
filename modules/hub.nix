@@ -316,7 +316,11 @@ in
     ];
 
     warnings = lib.optional (cfg.approvalKeys == [ ])
-      "services.keisi-hub: no approval keys: the hub serves only /enroll until one is added (enrol at https://${cfg.hostName}/enroll, add the entry to services.keisi-hub.approvalKeys, rebuild).";
+      "services.keisi-hub: no approval keys: the hub serves only /enroll until one is added (enrol at https://${cfg.hostName}/enroll, add the entry to services.keisi-hub.approvalKeys, rebuild)."
+    ++ lib.optional (test.testGitHubBaseURL != null)
+      "services.keisi-hub.internal.testGitHubBaseURL is set (TEST ONLY): this hub talks to ${test.testGitHubBaseURL}, not to GitHub. Never set it on a real hub."
+    ++ lib.optional (test.testTLSCertificate != null)
+      "services.keisi-hub.internal.testTLSCertificate is set (TEST ONLY): Caddy serves a fixed certificate instead of Tailscale's. Never set it on a real hub.";
 
     users.users.keisi-hub = {
       isSystemUser = true;

@@ -567,7 +567,7 @@ func (s *Server) getDashboard(w http.ResponseWriter, r *http.Request, sess *sess
 	now := s.now()
 	staleLive := time.Duration(2*s.cfg.PollSeconds+60) * time.Second
 	staleGH := time.Duration(2*s.cfg.GitHubPollSeconds+60) * time.Second
-	v := dashboardView{AllowLarge: s.cfg.AllowLarge, Problems: len(s.problemList())}
+	v := dashboardView{AllowLarge: s.cfg.AllowLarge, Problems: len(s.problemList()), TestGitHub: s.cfg.TestGitHubBaseURL != ""}
 	v.CSRF, _ = safe.ParseToken(sess.CSRF)
 	v.VAPIDKey, _ = safe.ParseB64(approve.EncodeB64(s.vapid.Public()))
 

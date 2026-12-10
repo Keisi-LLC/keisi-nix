@@ -164,7 +164,7 @@ pkgs.testers.runNixOSTest {
   # A first install: the same hub with no key enrolled yet.
   nodes.fresh = hubNode [ ];
 
-  testScript = ''
+  testScript = { nodes, ... }: ''
     import base64, hashlib, json, re, shlex
 
     start_all()
@@ -308,6 +308,12 @@ pkgs.testers.runNixOSTest {
         assert "cannot reach imposter" in d, d
         journal = hub.succeed("journalctl -u keisi-hub --no-pager")
         assert "testGitHubBaseURL is set" in journal, journal
+        # The pages say so too, and the configuration warns at build time.
+        assert "This hub talks to a test GitHub" in d, d
+        with open("${pkgs.writeText "hub-warnings.json" (builtins.toJSON nodes.hub.warnings)}") as f:
+            warnings = json.load(f)
+        assert any("testGitHubBaseURL is set (TEST ONLY)" in w for w in warnings), warnings
+        assert any("testTLSCertificate is set (TEST ONLY)" in w for w in warnings), warnings
 
     with subtest("review, mark, prepare, approve: the box deploys exactly the reviewed binary"):
         rid = open_review("v2026.12.10", csrf)

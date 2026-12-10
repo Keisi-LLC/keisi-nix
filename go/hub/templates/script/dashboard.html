@@ -6,6 +6,7 @@
 {{define "body"}}
 <header class="bar"><h1>Ship</h1><span class="mute">{{if .Polled.IsZero}}servers not asked yet{{else}}asked {{.Polled}}{{end}}</span></header>
 <p class="mute">What is built and not yet live, per server. What is live comes from each server's own record.</p>
+{{if .TestGitHub}}<p class="notice bad"><strong>Test configuration.</strong> This hub talks to a test GitHub (services.keisi-hub.internal.testGitHubBaseURL is set), not to github.com. Do not ship real releases from it.</p>{{end}}
 {{if .Problems}}<p class="notice bad"><a href="/problems">The hub found {{.Problems}} problem(s) with its own files.</a></p>{{end}}
 {{if .AllowLarge}}<p class="notice">Large releases are allowed on this hub: a review may say that GitHub did not list everything.</p>{{end}}
 {{range .Apps}}{{$app := .App}}{{$built := .Built}}

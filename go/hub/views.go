@@ -20,6 +20,9 @@ type loginView struct {
 	SignedIn  bool
 	RequireUV bool
 	NoKeys    bool // enrol-only: nobody can sign in yet
+	// TestGitHub: the configuration names a test GitHub (the page says so
+	// in fixed words).
+	TestGitHub bool
 }
 
 type enrollView struct {
@@ -64,6 +67,8 @@ type dashboardView struct {
 	Problems int
 	// AllowLarge: the hub reviews releases GitHub truncates (config).
 	AllowLarge bool
+	// TestGitHub: as loginView's.
+	TestGitHub bool
 }
 
 type dashAppView struct {

@@ -1703,3 +1703,22 @@ func TestDiffMismatchNames(t *testing.T) {
 		t.Fatalf("a truncated list is not compared: %v", m)
 	}
 }
+
+// A test GitHub in the configuration is said on the login page and the
+// dashboard, in fixed words.
+func TestTestGitHubBanner(t *testing.T) {
+	e := newEnv(t)
+	const banner = "This hub talks to a test GitHub"
+	c := e.login()
+	if strings.Contains(e.anon().do("GET", "/login", nil, nil).Body, banner) || strings.Contains(c.do("GET", "/", nil, nil).Body, banner) {
+		t.Fatal("banner without a test GitHub")
+	}
+	e.cfg.TestGitHubBaseURL = e.ghsrv.URL
+	e.start()
+	if !strings.Contains(e.anon().do("GET", "/login", nil, nil).Body, banner) || !strings.Contains(c.do("GET", "/", nil, nil).Body, banner) {
+		t.Fatal("no banner with a test GitHub")
+	}
+	if strings.Contains(c.do("GET", "/", nil, nil).Body, e.ghsrv.URL) {
+		t.Fatal("the page shows the configured URL")
+	}
+}
