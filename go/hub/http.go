@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"keisi.dev/keisi-nix/go/hub/safe"
 )
 
 // Body caps.
@@ -148,10 +150,74 @@ func isJSON(r *http.Request) bool {
 
 // jsonError answers a script (or curl) with a fixed code word.
 func jsonError(w http.ResponseWriter, status int, code string) {
-	writeJSONResponse(w, status, map[string]any{"ok": false, "code": code})
+	c, err := safe.ParseCode(code)
+	if err != nil {
+		status, c = http.StatusInternalServerError, codeInternal
+	}
+	writeJSONResponse(w, status, codeReply{OK: false, Code: c})
 }
 
-func writeJSONResponse(w http.ResponseWriter, status int, v any) {
+var codeInternal, _ = safe.ParseCode("internal")
+
+// reply is an answer to a script: one of the types below, whose fields are
+// only package safe's types, numbers and booleans (TestRepliesHoldNoText
+// walks replyTypes).
+type reply interface{ isReply() }
+
+type okReply struct {
+	OK bool `json:"ok"`
+}
+
+type codeReply struct {
+	OK   bool      `json:"ok"`
+	Code safe.Code `json:"code"`
+}
+
+type loginBeginReply struct {
+	OK               bool       `json:"ok"`
+	ID               safe.ID    `json:"id"`
+	Challenge        safe.B64   `json:"challenge"`
+	Statement        safe.Built `json:"statement"` // what the challenge is the SHA-256 of
+	CredentialIDs    []safe.B64 `json:"credentialIds"`
+	RPID             safe.Host  `json:"rpId"`
+	UserVerification safe.Code  `json:"userVerification"`
+	Timeout          int        `json:"timeout"`
+}
+
+type enrollReply struct {
+	OK   bool       `json:"ok"`
+	Nix  safe.Built `json:"nix"`
+	Line safe.Built `json:"line"`
+}
+
+type prepareReply struct {
+	OK               bool       `json:"ok"`
+	Statement        safe.Built `json:"statement"`
+	Challenge        safe.B64   `json:"challenge"`
+	CredentialIDs    []safe.B64 `json:"credentialIds"`
+	RPID             safe.Host  `json:"rpId"`
+	UserVerification safe.Code  `json:"userVerification"`
+	SHA256           safe.Hash  `json:"sha256"`
+	NotAfter         int64      `json:"notAfter"`
+	Nonce            safe.Nonce `json:"nonce"`
+}
+
+type approveReply struct {
+	OK  bool    `json:"ok"`
+	Job safe.ID `json:"job"`
+}
+
+func (okReply) isReply()         {}
+func (codeReply) isReply()       {}
+func (loginBeginReply) isReply() {}
+func (enrollReply) isReply()     {}
+func (prepareReply) isReply()    {}
+func (approveReply) isReply()    {}
+
+// replyTypes lists every reply type, for the test.
+var replyTypes = []reply{okReply{}, codeReply{}, loginBeginReply{}, enrollReply{}, prepareReply{}, approveReply{}}
+
+func writeJSONResponse(w http.ResponseWriter, status int, v reply) {
 	b, err := json.Marshal(v)
 	if err != nil {
 		status, b = 500, []byte(`{"ok":false,"code":"internal"}`)

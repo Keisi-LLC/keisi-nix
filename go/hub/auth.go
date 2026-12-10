@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -279,20 +280,40 @@ func (s *Server) postLoginBegin(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusConflict, "no-keys")
 		return
 	}
-	id := newID()
-	text := LoginPrefix + randomHex(32)
-	ch := sha256.Sum256([]byte(text))
-	s.logins.add(id, pendingLogin{challenge: ch[:], expires: now.Add(loginLife)}, now)
-	writeJSONResponse(w, http.StatusOK, map[string]any{
-		"ok":               true,
-		"id":               id,
-		"challenge":        approve.EncodeB64(ch[:]),
-		"statement":        text, // what the challenge is the SHA-256 of
-		"credentialIds":    s.credentialIDs(),
-		"rpId":             s.cfg.RPID,
-		"userVerification": s.userVerification(),
-		"timeout":          int(loginLife / time.Millisecond),
+	id, err1 := safe.ParseID(newID())
+	random, err2 := safe.ParseToken(randomHex(32))
+	text := safe.LoginStatement(random)
+	ch := sha256.Sum256([]byte(text.String()))
+	challenge, err3 := safe.ParseB64(approve.EncodeB64(ch[:]))
+	creds, rpID, uv, err4 := s.webauthnParams()
+	if err := errors.Join(err1, err2, err3, err4); err != nil || !strings.HasPrefix(text.String(), LoginPrefix) {
+		s.logf("keisi-hub: login: a value does not check: %v", err)
+		jsonError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	s.logins.add(id.String(), pendingLogin{challenge: ch[:], expires: now.Add(loginLife)}, now)
+	writeJSONResponse(w, http.StatusOK, loginBeginReply{
+		OK: true, ID: id, Challenge: challenge, Statement: text,
+		CredentialIDs: creds, RPID: rpID, UserVerification: uv,
+		Timeout: int(loginLife / time.Millisecond),
 	})
+}
+
+// webauthnParams are the enrolled credential ids, the rpId and the
+// userVerification word, checked.
+func (s *Server) webauthnParams() ([]safe.B64, safe.Host, safe.Code, error) {
+	var errs []error
+	ids := []safe.B64{}
+	for _, c := range s.credentialIDs() {
+		b, err := safe.ParseB64(c)
+		errs = append(errs, err)
+		ids = append(ids, b)
+	}
+	host, err := safe.ParseHost(s.cfg.RPID)
+	errs = append(errs, err)
+	uv, err := safe.ParseCode(s.userVerification())
+	errs = append(errs, err)
+	return ids, host, uv, errors.Join(errs...)
 }
 
 func (s *Server) postLoginFinish(w http.ResponseWriter, r *http.Request) {
@@ -331,7 +352,7 @@ func (s *Server) postLoginFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	s.logf("keisi-hub: login by %s", key.Name)
 	setSessionCookie(w, v, int(sessionLife/time.Second))
-	writeJSONResponse(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSONResponse(w, http.StatusOK, okReply{OK: true})
 }
 
 func (s *Server) postLogout(w http.ResponseWriter, r *http.Request, sess *session) {
@@ -441,8 +462,16 @@ func (s *Server) postEnrollParse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	point, _ := pub.Bytes()
-	nix := `{ name = "` + req.Name + `"; credentialId = "` + approve.EncodeB64(cred) + `"; publicKey = "` + approve.EncodeB64(point) + `"; }`
-	writeJSONResponse(w, http.StatusOK, map[string]any{"ok": true, "nix": nix, "line": line[:len(line)-1]})
+	name, err1 := safe.ParseKeyName(req.Name)
+	credB, err2 := safe.ParseB64(approve.EncodeB64(cred))
+	pubB, err3 := safe.ParseB64(approve.EncodeB64(point))
+	keysLine := safe.KeysFileLine(name, credB, pubB)
+	// The line must be exactly what package approve writes.
+	if errors.Join(err1, err2, err3) != nil || keysLine.String()+"\n" != line {
+		jsonError(w, http.StatusBadRequest, "key")
+		return
+	}
+	writeJSONResponse(w, http.StatusOK, enrollReply{OK: true, Nix: safe.NixKeyEntry(name, credB, pubB), Line: keysLine})
 }
 
 var b64FieldRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)

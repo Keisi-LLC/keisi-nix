@@ -172,7 +172,7 @@ func (s *Server) getApprove(w http.ResponseWriter, r *http.Request, sess *sessio
 func (s *Server) prepareRefused(w http.ResponseWriter, id, code, msg string) {
 	s.setLastError(id, msg)
 	s.logf("keisi-hub: review %s: prepare refused (%s)", id, code)
-	writeJSONResponse(w, http.StatusConflict, map[string]any{"ok": false, "code": code})
+	jsonError(w, http.StatusConflict, code)
 }
 
 // postPrepare readies an approval. In this order: every item must be
@@ -284,7 +284,14 @@ func (s *Server) postPrepare(w http.ResponseWriter, r *http.Request, sess *sessi
 		Size: art.Size, ArtifactID: ref.ID, RunID: ref.RunID,
 	}
 	st := p.statement()
-	if err := st.Validate(); err != nil {
+	rep, err := s.prepareReply(p)
+	if err == nil {
+		err = st.Validate()
+	}
+	if err == nil && rep.Statement.String() != st.String() {
+		err = errors.New("the statement for the key is not package approve's")
+	}
+	if err != nil {
 		os.RemoveAll(dl)
 		s.prepareRefused(w, id, "statement", "The statement does not check: "+err.Error())
 		return
@@ -297,17 +304,35 @@ func (s *Server) postPrepare(w http.ResponseWriter, r *http.Request, sess *sessi
 	lr.meta.LastError = ""
 	s.saveMeta(lr.meta)
 	s.logf("keisi-hub: review %s: prepared %s %s for %s, sha256 %s, notafter %d, nonce %s", id, rv.App, rv.Tag, rv.Target, art.SHA256, p.NotAfter, p.Nonce)
-	writeJSONResponse(w, http.StatusOK, map[string]any{
-		"ok":               true,
-		"statement":        st.String(),
-		"challenge":        approve.EncodeB64(st.Challenge()),
-		"credentialIds":    s.credentialIDs(),
-		"rpId":             s.cfg.RPID,
-		"userVerification": s.userVerification(),
-		"sha256":           art.SHA256,
-		"notAfter":         p.NotAfter,
-		"nonce":            p.Nonce,
-	})
+	writeJSONResponse(w, http.StatusOK, rep)
+}
+
+// prepareReply is what the approve page's script needs, from checked
+// values only.
+func (s *Server) prepareReply(p *pendingApproval) (prepareReply, error) {
+	var errs []error
+	pe := func(e error) { errs = append(errs, e) }
+	target, err := safe.ParseTarget(p.Target)
+	pe(err)
+	app, err := safe.ParseApp(p.App)
+	pe(err)
+	sha, err := safe.ParseHash(p.SHA256)
+	pe(err)
+	commit, err := safe.ParseCommit(p.Commit)
+	pe(err)
+	tag, err := safe.ParseTag(p.Tag)
+	pe(err)
+	expect, err := safe.ParseCommit(p.Expect)
+	pe(err)
+	nonce, err := safe.ParseNonce(p.Nonce)
+	pe(err)
+	ch, err := safe.ParseB64(approve.EncodeB64(p.statement().Challenge()))
+	pe(err)
+	rp := prepareReply{OK: true, Statement: safe.ApprovalStatement(target, app, sha, commit, tag, expect, p.NotAfter, nonce),
+		Challenge: ch, SHA256: sha, NotAfter: p.NotAfter, Nonce: nonce}
+	rp.CredentialIDs, rp.RPID, rp.UserVerification, err = s.webauthnParams()
+	pe(err)
+	return rp, errors.Join(errs...)
 }
 
 // postApprove takes the assertion for the review's prepared approval. The
@@ -349,7 +374,7 @@ func (s *Server) postApprove(w http.ResponseWriter, r *http.Request, sess *sessi
 		os.RemoveAll(filepath.Join(s.reviewDir(id), p.Dir))
 		s.setLastError(id, msg)
 		s.logf("keisi-hub: review %s: approval refused (%s)", id, code)
-		writeJSONResponse(w, http.StatusForbidden, map[string]any{"ok": false, "code": code})
+		jsonError(w, http.StatusForbidden, code)
 	}
 	a, err := aj.decode()
 	if err != nil {
@@ -372,5 +397,10 @@ func (s *Server) postApprove(w http.ResponseWriter, r *http.Request, sess *sessi
 		burn("busy", "The deploy could not start: "+err.Error())
 		return
 	}
-	writeJSONResponse(w, http.StatusOK, map[string]any{"ok": true, "job": jobID})
+	jid, err := safe.ParseID(jobID)
+	if err != nil {
+		jsonError(w, 500, "internal")
+		return
+	}
+	writeJSONResponse(w, http.StatusOK, approveReply{OK: true, Job: jid})
 }

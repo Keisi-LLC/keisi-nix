@@ -7,7 +7,13 @@
 //
 // The syntax is that of package approve (and keisi-ship): every value here
 // is printable ASCII without '<', '>', '&', quotes or spaces, so it is inert
-// in HTML text and attributes even before html/template escapes it.
+// in HTML text and attributes even before html/template escapes it. The one
+// exception is Built: text this package itself joins from such values and
+// fixed words (a statement, a keys-file line, a Nix entry), which holds
+// spaces and, for Nix, quotes and braces, but nothing else.
+//
+// The same types are the only strings in the hub's JSON answers to its
+// scripts: each marshals as its string (MarshalText).
 package safe
 
 import (
@@ -27,6 +33,7 @@ var (
 	tokenRe  = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	keyRe    = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
 	b64Re    = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	codeRe   = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 	hostRe   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
 )
 
@@ -234,3 +241,63 @@ func (v Time) Seconds() string {
 
 // Num formats an integer (for templates that want a string).
 func Num(n int64) string { return strconv.FormatInt(n, 10) }
+
+// Code is a fixed code word in an answer to a script ("rate", "unmarked"):
+// [a-z][a-z0-9-]{0,31}.
+type Code struct{ s string }
+
+// ParseCode checks a code word.
+func ParseCode(s string) (Code, error) {
+	if err := check(codeRe, s); err != nil {
+		return Code{}, err
+	}
+	return Code{s}, nil
+}
+
+func (v Code) String() string { return v.s }
+
+// Built is text joined here from values of this package's types, numbers
+// and fixed words; nothing else can make one.
+type Built struct{ s string }
+
+func (v Built) String() string { return v.s }
+
+// LoginStatement is "keisi-hub-login-v1 <r>": what a login challenge is the
+// SHA-256 of.
+func LoginStatement(r Token) Built { return Built{"keisi-hub-login-v1 " + r.s} }
+
+// ApprovalStatement is package approve's statement:
+// "keisi-approve-v1 <target> <app> <sha256> <commit> <tag> <expect>
+// <notafter> <nonce>".
+func ApprovalStatement(target Target, app App, sha Hash, commit Commit, tag Tag, expect Commit, notAfter int64, nonce Nonce) Built {
+	return Built{"keisi-approve-v1 " + target.s + " " + app.s + " " + sha.s + " " + commit.s + " " + tag.s + " " + expect.s + " " +
+		strconv.FormatInt(notAfter, 10) + " " + nonce.s}
+}
+
+// KeysFileLine is an enrolled-keys line, "<name> <credentialId> <publicKey>"
+// (package approve's format, without the newline).
+func KeysFileLine(name KeyName, credentialID, publicKey B64) Built {
+	return Built{name.s + " " + credentialID.s + " " + publicKey.s}
+}
+
+// NixKeyEntry is the same key as an entry of services.keisi-hub.approvalKeys
+// and keisi.shipHub.approvalKeys.
+func NixKeyEntry(name KeyName, credentialID, publicKey B64) Built {
+	return Built{`{ name = "` + name.s + `"; credentialId = "` + credentialID.s + `"; publicKey = "` + publicKey.s + `"; }`}
+}
+
+// MarshalText: in JSON each value is its string.
+func (v App) MarshalText() ([]byte, error)     { return []byte(v.s), nil }
+func (v Target) MarshalText() ([]byte, error)  { return []byte(v.s), nil }
+func (v Tag) MarshalText() ([]byte, error)     { return []byte(v.s), nil }
+func (v Commit) MarshalText() ([]byte, error)  { return []byte(v.s), nil }
+func (v Hash) MarshalText() ([]byte, error)    { return []byte(v.s), nil }
+func (v ID) MarshalText() ([]byte, error)      { return []byte(v.s), nil }
+func (v Nonce) MarshalText() ([]byte, error)   { return []byte(v.s), nil }
+func (v Token) MarshalText() ([]byte, error)   { return []byte(v.s), nil }
+func (v KeyName) MarshalText() ([]byte, error) { return []byte(v.s), nil }
+func (v B64) MarshalText() ([]byte, error)     { return []byte(v.s), nil }
+func (v Host) MarshalText() ([]byte, error)    { return []byte(v.s), nil }
+func (v Code) MarshalText() ([]byte, error)    { return []byte(v.s), nil }
+func (v Built) MarshalText() ([]byte, error)   { return []byte(v.s), nil }
+func (v Time) MarshalText() ([]byte, error)    { return []byte(v.t.Format(time.RFC3339)), nil }

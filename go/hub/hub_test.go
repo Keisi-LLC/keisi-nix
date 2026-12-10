@@ -83,6 +83,36 @@ func TestScriptViewsHoldNoText(t *testing.T) {
 	}
 }
 
+// Every JSON answer to a script is a typed reply holding only safe types,
+// numbers and booleans; a safe type marshals as its string.
+func TestRepliesHoldNoText(t *testing.T) {
+	if len(replyTypes) != 6 {
+		t.Fatalf("reply types: %d", len(replyTypes))
+	}
+	for _, v := range replyTypes {
+		walkView(t, reflect.TypeOf(v).Name(), reflect.TypeOf(v))
+	}
+	id, _ := safe.ParseID(strings.Repeat("a", 32))
+	nonce, _ := safe.ParseNonce(strings.Repeat("b", 32))
+	b, err := json.Marshal(prepareReply{OK: true, Nonce: nonce, NotAfter: 7, CredentialIDs: []safe.B64{}})
+	if err != nil || !strings.Contains(string(b), `"nonce":"`+nonce.String()+`"`) || !strings.Contains(string(b), `"notAfter":7`) {
+		t.Fatalf("%s %v", b, err)
+	}
+	if b, _ := json.Marshal(approveReply{OK: true, Job: id}); string(b) != `{"ok":true,"job":"`+id.String()+`"}` {
+		t.Fatal(string(b))
+	}
+	// A code word that is not one is never sent.
+	w := httptestRecorder()
+	jsonError(w, 409, "Not <a> code")
+	if w.Code != 500 || strings.TrimSpace(w.Body.String()) != `{"ok":false,"code":"internal"}` {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	r, _ := safe.ParseToken(strings.Repeat("c", 64))
+	if !strings.HasPrefix(safe.LoginStatement(r).String(), LoginPrefix) {
+		t.Fatal("safe.LoginStatement does not start with LoginPrefix")
+	}
+}
+
 var (
 	scriptTag  = regexp.MustCompile(`(?i)<script`)
 	eventAttr  = regexp.MustCompile(`(?i)\son[a-z]+\s*=`)

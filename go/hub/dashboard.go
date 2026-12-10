@@ -540,7 +540,7 @@ func (s *Server) postPushSubscribe(w http.ResponseWriter, r *http.Request, sess 
 		jsonError(w, 500, "internal")
 		return
 	}
-	writeJSONResponse(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSONResponse(w, http.StatusOK, okReply{OK: true})
 }
 
 func (s *Server) postPushUnsubscribe(w http.ResponseWriter, r *http.Request, sess *session) {
@@ -552,7 +552,7 @@ func (s *Server) postPushUnsubscribe(w http.ResponseWriter, r *http.Request, ses
 		return
 	}
 	s.dash.subs.remove(req.Endpoint)
-	writeJSONResponse(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSONResponse(w, http.StatusOK, okReply{OK: true})
 }
 
 func (s *Server) postRefresh(w http.ResponseWriter, r *http.Request, sess *session) {
