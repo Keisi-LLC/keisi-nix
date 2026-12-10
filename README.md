@@ -244,10 +244,6 @@ With `keys = [ ]` (the default) nothing changes on the box. A box with only
 the hub cannot make a first release: someone has to ship it from the
 terminal (or write its record as root) before the hub can deploy on it.
 
-A box with only
-the hub cannot make a first release: someone has to ship it from the
-terminal (or write its record as root) before the hub can deploy on it.
-
 ### keisi-hub itself (`services.keisi-hub`)
 
 The hub runs on its own small host on the tailnet (import
