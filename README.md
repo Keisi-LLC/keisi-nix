@@ -301,6 +301,16 @@ services.keisi-hub = {
 };
 ```
 
+**First install.** A security key can only be enrolled on a page served at
+the hub's own origin, so the hub comes first, with no keys:
+
+1. Install the hub with `approvalKeys = [ ]` (evaluation warns). It serves
+   only `/enroll`; `/login` says no key is enrolled, nobody can sign in, and
+   nothing is polled (no ssh to the servers, no GitHub calls).
+2. Set a PIN on each key, open `https://<hostName>/enroll`, and enrol it.
+3. Add the printed entries to `services.keisi-hub.approvalKeys` and to each
+   server's `keisi.shipHub.approvalKeys`, and rebuild both.
+
 Each server needs `keisi.shipHub` with the hub's public ssh key, the same
 `approvalKeys`, `rpId = hostName`, `origin = "https://<hostName>"` and the
 same `requireUserVerification` (true by default on both). To enroll a key,
