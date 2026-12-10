@@ -1527,3 +1527,106 @@ func TestJobLiveNotConfirmed(t *testing.T) {
 	rid, jid = ship()
 	check("live-differs", rid, jid, "live-differs", "&#10007; Deployed (exit 0); not confirmed live: box&#39;s record names something else", false)
 }
+
+// Marks changed after prepare drop the prepared approval and its download;
+// approve recounts the marks before anything else and burns the approval
+// if any is missing.
+func TestMarksChangedAfterPrepare(t *testing.T) {
+	e := newEnv(t)
+	c := e.login()
+	id := c.openReview(fakegithub.ReleaseTag)
+	c.markAll(id)
+	pending := func() bool { _, err := os.Stat(e.s.pendingPath(id)); return err == nil }
+	downloads := func() int { m, _ := filepath.Glob(filepath.Join(e.s.reviewDir(id), "dl-*")); return len(m) }
+
+	// Unmark one file after prepare.
+	m := c.prepare(id)
+	if m["ok"] != true || !pending() || downloads() != 1 {
+		t.Fatalf("prepare: %v", m)
+	}
+	if r := c.form("/review/"+id+"/file/1/unreviewed", nil); r.Code != http.StatusSeeOther {
+		t.Fatal(r.Code)
+	}
+	if pending() || downloads() != 0 {
+		t.Fatal("the prepared approval outlived an unmark")
+	}
+	if r := c.approve(id, sign(e.key, b64d(t, m["challenge"].(string)), softauthn.Options{})); r.Code != http.StatusConflict || r.json(t)["code"] != "no-pending" {
+		t.Fatalf("approve after unmark: %d %s", r.Code, r.Body)
+	}
+	// Marking it again, the same: no approval comes back by itself.
+	c.markAll(id)
+	if pending() {
+		t.Fatal("pending after re-mark")
+	}
+
+	// The marks change behind postMark's back: approve refuses, burning it.
+	m = c.prepare(id)
+	if m["ok"] != true {
+		t.Fatalf("prepare: %v", m)
+	}
+	lr, _ := e.s.loadReview(id)
+	delete(lr.marks.Files, "1")
+	writeJSONFile(filepath.Join(e.s.reviewDir(id), "marks.json"), lr.marks)
+	if r := c.approve(id, sign(e.key, b64d(t, m["challenge"].(string)), softauthn.Options{})); r.Code != http.StatusForbidden || r.json(t)["code"] != "unmarked" {
+		t.Fatalf("approve with a mark missing: %d %s", r.Code, r.Body)
+	}
+	if pending() || downloads() != 0 || len(e.rm.deploys) != 0 {
+		t.Fatal("the approval was not burned, or something was sent")
+	}
+}
+
+// A review made under allowLarge is not approved once the configuration
+// turns allowLarge off.
+func TestAllowLargeTurnedOff(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.AllowLarge = true
+	e.start()
+	c := e.login()
+	id := c.openReview(fakegithub.ReleaseTag)
+	c.markAll(id)
+	e.cfg.AllowLarge = false
+	e.start()
+	before := e.rm.nonceN
+	if m := c.prepare(id); m["code"] != "large" {
+		t.Fatalf("prepare: %v", m)
+	}
+	if e.rm.nonceN != before {
+		t.Fatal("a nonce was asked for")
+	}
+	e.cfg.AllowLarge = true
+	e.start()
+	if m := c.prepare(id); m["ok"] != true {
+		t.Fatalf("prepare with allowLarge on: %v", m)
+	}
+}
+
+// GET changes nothing: a damaged pending.json is reported, not removed,
+// by the approve page; prepare (a POST) drops it.
+func TestGetApproveHasNoSideEffects(t *testing.T) {
+	e := newEnv(t)
+	c := e.login()
+	id := c.openReview(fakegithub.ReleaseTag)
+	c.markAll(id)
+	os.WriteFile(e.s.pendingPath(id), []byte(`{"version":1,"bogus":true}`), 0o600)
+	os.Mkdir(filepath.Join(e.s.reviewDir(id), "dl-"+strings.Repeat("e", 32)), 0o700)
+	for i := 0; i < 2; i++ {
+		if r := c.do("GET", "/review/"+id+"/approve", nil, nil); r.Code != 200 {
+			t.Fatalf("approve page: %d", r.Code)
+		}
+	}
+	if _, err := os.Stat(e.s.pendingPath(id)); err != nil {
+		t.Fatal("GET removed pending.json")
+	}
+	if _, err := os.Stat(filepath.Join(e.s.reviewDir(id), "dl-"+strings.Repeat("e", 32))); err != nil {
+		t.Fatal("GET removed a download")
+	}
+	if n := strings.Count(strings.Join(e.s.problemList(), "\n"), "the prepared approval of review "+id+" is damaged"); n != 1 {
+		t.Fatalf("reported %d times", n)
+	}
+	if m := c.prepare(id); m["ok"] != true {
+		t.Fatalf("prepare: %v", m)
+	}
+	if _, err := os.Stat(filepath.Join(e.s.reviewDir(id), "dl-"+strings.Repeat("e", 32))); err == nil {
+		t.Fatal("prepare kept the stray download")
+	}
+}

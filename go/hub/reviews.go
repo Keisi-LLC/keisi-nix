@@ -472,6 +472,7 @@ func (s *Server) postMark(w http.ResponseWriter, r *http.Request, sess *session)
 		}
 		digest, set = lr.sens[n-1], lr.marks.Sensitive
 	}
+	old, had := set[strconv.Itoa(n)]
 	if mark == "reviewed" {
 		if r.PostForm.Get("digest") != digest {
 			s.textError(w, r, http.StatusConflict, "This page is not the review's content any more; reload it and read it again.")
@@ -481,10 +482,18 @@ func (s *Server) postMark(w http.ResponseWriter, r *http.Request, sess *session)
 	} else {
 		delete(set, strconv.Itoa(n))
 	}
-	if err := writeJSONFile(filepath.Join(s.reviewDir(id), "marks.json"), lr.marks); err != nil {
-		s.logf("keisi-hub: cannot save marks of %s: %v", id, err)
-		s.textError(w, r, 500, "The mark could not be saved on the hub.")
-		return
+	if changed := had != (mark == "reviewed") || (had && old != digest); changed {
+		// What was prepared was prepared for the marks as they were: any
+		// change drops the prepared approval and its download first.
+		if p := s.loadPending(lr, true); p != nil {
+			s.dropPending(id, p.Dir)
+			s.logf("keisi-hub: review %s: marks changed; the prepared approval is dropped", id)
+		}
+		if err := writeJSONFile(filepath.Join(s.reviewDir(id), "marks.json"), lr.marks); err != nil {
+			s.logf("keisi-hub: cannot save marks of %s: %v", id, err)
+			s.textError(w, r, 500, "The mark could not be saved on the hub.")
+			return
+		}
 	}
 	next := "/review/" + id
 	if mark == "reviewed" {

@@ -59,8 +59,9 @@ func (p *pendingApproval) check(lr *loadedReview) error {
 func (s *Server) pendingPath(id string) string { return filepath.Join(s.reviewDir(id), "pending.json") }
 
 // loadPending reads a review's prepared approval, if any. A damaged one is
-// removed (with its download) and reported.
-func (s *Server) loadPending(lr *loadedReview) *pendingApproval {
+// reported and, if drop (POST paths only: a GET changes nothing), removed
+// with its download.
+func (s *Server) loadPending(lr *loadedReview, drop bool) *pendingApproval {
 	var p pendingApproval
 	err := readJSONFile(s.pendingPath(lr.meta.ID), maxSmallFile, &p)
 	if errors.Is(err, os.ErrNotExist) {
@@ -70,6 +71,10 @@ func (s *Server) loadPending(lr *loadedReview) *pendingApproval {
 		err = p.check(lr)
 	}
 	if err != nil {
+		if !drop {
+			s.problemOnce("pending "+lr.meta.ID, "the prepared approval of review %s is damaged (%v); it is dropped at the next prepare, approve or mark", lr.meta.ID, err)
+			return nil
+		}
 		s.problem("the prepared approval of review %s was damaged and is dropped: %v", lr.meta.ID, err)
 		s.dropPending(lr.meta.ID, "")
 		return nil
@@ -141,7 +146,7 @@ func (s *Server) getApprove(w http.ResponseWriter, r *http.Request, sess *sessio
 		v.Job, err = safe.ParseID(lr.meta.Jobs[n-1])
 		pe(err)
 	}
-	if p := s.loadPending(lr); p != nil && p.NotAfter > s.now().Unix() {
+	if p := s.loadPending(lr, false); p != nil && p.NotAfter > s.now().Unix() {
 		v.HasPending = true
 		pv := pendingView{Size: p.Size, NotAfter: safe.At(time.Unix(p.NotAfter, 0)), NotAfterUnix: p.NotAfter, RequireUV: s.cfg.RequireUserVerification}
 		pv.SHA256, err = safe.ParseHash(p.SHA256)
@@ -209,8 +214,15 @@ func (s *Server) postPrepare(w http.ResponseWriter, r *http.Request, sess *sessi
 		s.prepareRefused(w, id, "done", "This review was already deployed.")
 		return
 	}
+	// A release that could not be shown in full was reviewed under
+	// allowLarge; if the configuration no longer allows that, it is not
+	// approved.
+	if (rv.NotShown != "" || rv.AllowLarge) && !s.cfg.AllowLarge {
+		s.prepareRefused(w, id, "large", "This review was made while allowLarge was on, and the hub's configuration now has it off. Nothing was prepared. Start a new review.")
+		return
+	}
 	// A new prepare replaces an earlier one.
-	if old := s.loadPending(lr); old != nil {
+	if old := s.loadPending(lr, true); old != nil {
 		s.dropPending(id, old.Dir)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
@@ -358,7 +370,7 @@ func (s *Server) postApprove(w http.ResponseWriter, r *http.Request, sess *sessi
 		jsonError(w, http.StatusNotFound, "review")
 		return
 	}
-	p := s.loadPending(lr)
+	p := s.loadPending(lr, true)
 	if p == nil {
 		s.setLastError(id, "There is no prepared approval (it was used, refused or never made). Prepare again.")
 		jsonError(w, http.StatusConflict, "no-pending")
@@ -375,6 +387,12 @@ func (s *Server) postApprove(w http.ResponseWriter, r *http.Request, sess *sessi
 		s.setLastError(id, msg)
 		s.logf("keisi-hub: review %s: approval refused (%s)", id, code)
 		jsonError(w, http.StatusForbidden, code)
+	}
+	// Every item must still be marked (marks changed since prepare drop
+	// the approval too; this is the check at the point of use).
+	if total, marked := lr.counts(); marked != total {
+		burn("unmarked", fmt.Sprintf("Not every file is marked reviewed (%d of %d); the approval is used up. Mark them, then prepare again.", marked, total))
+		return
 	}
 	a, err := aj.decode()
 	if err != nil {
