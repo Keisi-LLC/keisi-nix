@@ -1,0 +1,22 @@
+{{define "title"}}Enrol a key{{end}}
+{{define "head"}}<script src="/static/enroll.js" defer></script>{{end}}
+{{define "body"}}
+<header class="bar"><h1>Enrol a key</h1><a href="/login">Sign in</a></header>
+<section class="card">
+<p>This makes a new credential on your security key for <code>{{.RPID}}</code> and prints the lines to add to the NixOS configuration (the hub's and every server's).</p>
+<p class="mute">The hub stores nothing. The key works only after the reviewed configuration is rebuilt.{{if .RequireUV}} This hub requires a PIN or biometric on the key.{{end}}</p>
+</section>
+<div id="cfg" data-rpid="{{.RPID}}" data-uv="{{if .RequireUV}}required{{else}}discouraged{{end}}" hidden></div>
+<section class="card">
+<label for="name">A name for the key (a-z, 0-9 and -)</label>
+<input id="name" type="text" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false" value="yubikey-a">
+</section>
+<p id="msg" class="notice" role="status" aria-live="polite"></p>
+<button id="create" class="big" type="button">Create a credential on the key</button>
+<section class="card" id="out" hidden>
+<h2>Add this to keisi.shipHub.approvalKeys and services.keisi-hub.approvalKeys</h2>
+<p class="pre" id="nix"></p>
+<p class="mute">The enrolled keys file line:</p>
+<p class="pre" id="line"></p>
+</section>
+{{end}}

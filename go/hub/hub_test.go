@@ -1,0 +1,1059 @@
+package hub
+
+import (
+	"crypto/ecdh"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"keisi.dev/keisi-nix/go/approve"
+	"keisi.dev/keisi-nix/go/hub/safe"
+	"keisi.dev/keisi-nix/go/internal/fakegithub"
+	"keisi.dev/keisi-nix/go/internal/softauthn"
+	"keisi.dev/keisi-nix/go/review"
+)
+
+// ---- the two kinds of page -------------------------------------------------------
+
+// walkView fails for any field, anywhere in a script page's view type,
+// that is not one of package safe's types, a number, a boolean, or a struct
+// or slice of those: no string (review.Text is a string), no interface, no
+// map, no pointer.
+func walkView(t *testing.T, path string, typ reflect.Type) {
+	safePkg := reflect.TypeOf(safe.App{}).PkgPath()
+	if typ.PkgPath() == safePkg {
+		return
+	}
+	switch typ.Kind() {
+	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return
+	case reflect.Slice, reflect.Array:
+		walkView(t, path+"[]", typ.Elem())
+	case reflect.Struct:
+		for i := 0; i < typ.NumField(); i++ {
+			f := typ.Field(i)
+			walkView(t, path+"."+f.Name, f.Type)
+		}
+	default:
+		t.Errorf("script page view %s has type %s (kind %s): only safe types, numbers and booleans may reach a page with a script", path, typ, typ.Kind())
+	}
+}
+
+func TestScriptViewsHoldNoText(t *testing.T) {
+	if len(scriptViews) != 4 {
+		t.Fatalf("script pages: %d", len(scriptViews))
+	}
+	for page, v := range scriptViews {
+		walkView(t, string(page), reflect.TypeOf(v))
+	}
+	// And the walker catches what it must.
+	type bad1 struct{ X review.Text }
+	type bad2 struct{ Y []struct{ Z string } }
+	type bad3 struct{ M map[string]int }
+	for _, b := range []any{bad1{}, bad2{}, bad3{}} {
+		ft := &testing.T{}
+		walkView(ft, "bad", reflect.TypeOf(b))
+		if !ft.Failed() {
+			t.Errorf("%T not caught", b)
+		}
+	}
+	// The safe types cannot be made from a string without their check.
+	for _, typ := range []reflect.Type{reflect.TypeOf(safe.App{}), reflect.TypeOf(safe.Commit{}), reflect.TypeOf(safe.B64{})} {
+		for i := 0; i < typ.NumField(); i++ {
+			if typ.Field(i).IsExported() {
+				t.Errorf("%s has an exported field", typ)
+			}
+		}
+	}
+}
+
+var (
+	scriptTag  = regexp.MustCompile(`(?i)<script`)
+	eventAttr  = regexp.MustCompile(`(?i)\son[a-z]+\s*=`)
+	jsURL      = regexp.MustCompile(`(?i)javascript:`)
+	scriptSrc  = regexp.MustCompile(`<script src="/static/([a-z]+\.js)" defer></script>`)
+	styleAttr  = regexp.MustCompile(`(?i)\sstyle\s*=`)
+	inlineCode = regexp.MustCompile(`(?is)<script[^>]*>\s*[^<\s]`)
+)
+
+func TestTemplatesKinds(t *testing.T) {
+	files, err := fs.Glob(assets, "templates/*/*.html")
+	if err != nil || len(files) != len(scriptViews)+len(textPages) {
+		t.Fatalf("templates: %v %v", files, err)
+	}
+	files = append(files, "templates/layout.html")
+	for _, f := range files {
+		b, _ := assets.ReadFile(f)
+		s := string(b)
+		if eventAttr.MatchString(s) || jsURL.MatchString(s) || styleAttr.MatchString(s) || inlineCode.MatchString(s) {
+			t.Errorf("%s: an event handler, javascript: URL, style attribute or inline script", f)
+		}
+		hasScript := scriptTag.MatchString(s)
+		inScriptSet := strings.HasPrefix(f, "templates/script/")
+		if hasScript && !inScriptSet {
+			t.Errorf("%s has a <script but is not a script page", f)
+		}
+		if inScriptSet {
+			m := scriptSrc.FindAllStringSubmatch(s, -1)
+			if len(m) != 1 || len(scriptTag.FindAllString(s, -1)) != 1 {
+				t.Errorf("%s: a script page loads exactly one static script", f)
+				continue
+			}
+			if _, err := assets.ReadFile("static/" + m[0][1]); err != nil {
+				t.Errorf("%s: %s is not embedded", f, m[0][1])
+			}
+		}
+	}
+	// The scripts themselves never use innerHTML, eval or document.write.
+	js, _ := fs.Glob(assets, "static/*.js")
+	for _, f := range js {
+		b, _ := assets.ReadFile(f)
+		for _, bad := range []string{"innerHTML", "outerHTML", "eval(", "document.write", "new Function", "insertAdjacentHTML"} {
+			if strings.Contains(string(b), bad) {
+				t.Errorf("%s uses %s", f, bad)
+			}
+		}
+	}
+}
+
+func TestRenderScriptRefusesOtherViews(t *testing.T) {
+	e := newEnv(t)
+	defer func() {
+		if recover() == nil {
+			t.Fatal("renderScript rendered a dashboard with the login view")
+		}
+	}()
+	e.s.renderScript(httptestRecorder(), 200, pageDashboard, loginView{})
+}
+
+func TestHeaders(t *testing.T) {
+	e := newEnv(t)
+	c := e.login()
+	id := c.openReview(fakegithub.ReleaseTag)
+	for path, csp := range map[string]string{
+		"/login":                     cspScript,
+		"/enroll":                    cspScript,
+		"/":                          cspScript,
+		"/review/" + id + "/approve": cspScript,
+		"/review/" + id:              cspText,
+		"/review/" + id + "/file/1":  cspText,
+		"/history":                   cspText,
+		"/healthz":                   cspNone,
+		"/static/app.css":            cspNone,
+		"/sw.js":                     cspNone,
+	} {
+		r := c.do("GET", path, nil, nil)
+		if r.Code != 200 {
+			t.Errorf("%s: %d", path, r.Code)
+		}
+		h := r.Header
+		if h.Get("Content-Security-Policy") != csp || h.Get("Cache-Control") != "no-store" ||
+			h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Referrer-Policy") != "no-referrer" ||
+			!strings.Contains(h.Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+			t.Errorf("%s: headers %v", path, h)
+		}
+	}
+	if !strings.Contains(cspText, "default-src 'none'") || strings.Contains(cspText, "script-src") {
+		t.Fatal(cspText)
+	}
+}
+
+// ---- sessions, CSRF, Origin --------------------------------------------------------
+
+func TestSessionRules(t *testing.T) {
+	e := newEnv(t)
+	anon := e.anon()
+	if r := anon.do("GET", "/", nil, nil); r.Code != http.StatusSeeOther || r.Header.Get("Location") != "/login" {
+		t.Fatalf("GET / without a session: %d %v", r.Code, r.Header)
+	}
+	for _, p := range []string{"/history", "/review/" + strings.Repeat("a", 32), "/job/" + strings.Repeat("a", 32), "/nope"} {
+		if r := anon.do("GET", p, nil, nil); r.Code != http.StatusSeeOther {
+			t.Errorf("GET %s without a session: %d", p, r.Code)
+		}
+	}
+	for _, p := range []string{"/refresh", "/review", "/logout", "/push/subscribe", "/review/" + strings.Repeat("a", 32) + "/prepare"} {
+		if r := anon.do("POST", p, url.Values{}, nil); r.Code != http.StatusUnauthorized {
+			t.Errorf("POST %s without a session: %d", p, r.Code)
+		}
+	}
+	for _, p := range []string{"/healthz", "/login", "/enroll", "/static/app.css", "/static/login.js", "/manifest.webmanifest", "/sw.js", "/apple-touch-icon.png", "/static/icon-192.png"} {
+		if r := anon.do("GET", p, nil, nil); r.Code != 200 {
+			t.Errorf("public GET %s: %d", p, r.Code)
+		}
+	}
+	c := e.login()
+	// A stolen cookie without the CSRF token, or with another session's.
+	thief := &client{e: e, cookie: c.cookie}
+	if r := thief.form("/refresh", url.Values{}); r.Code != http.StatusForbidden {
+		t.Fatalf("POST without CSRF: %d", r.Code)
+	}
+	thief.csrf = strings.Repeat("0", 64)
+	if r := thief.form("/refresh", url.Values{}); r.Code != http.StatusForbidden {
+		t.Fatalf("POST with a wrong CSRF: %d", r.Code)
+	}
+	// Origin must be exactly the configured one.
+	for _, o := range []string{"-", "https://evil.test.ts.net", testOrigin + "/", "null", "http://hub.test.ts.net"} {
+		r := c.do("POST", "/refresh", url.Values{"csrf": {c.csrf}}, map[string]string{"Origin": o})
+		if r.Code != http.StatusForbidden {
+			t.Errorf("Origin %q: %d", o, r.Code)
+		}
+		if r := c.do("POST", "/login/begin", "{}", map[string]string{"Origin": o}); r.Code != http.StatusForbidden {
+			t.Errorf("login/begin with Origin %q: %d", o, r.Code)
+		}
+	}
+	if r := c.form("/refresh", url.Values{}); r.Code != http.StatusSeeOther {
+		t.Fatalf("POST with CSRF: %d %s", r.Code, r.Body)
+	}
+	if r := c.do("POST", "/push/unsubscribe", map[string]string{"endpoint": "x"}, map[string]string{"X-CSRF-Token": c.csrf}); r.Code != 200 {
+		t.Fatalf("JSON POST with the CSRF header: %d", r.Code)
+	}
+	// Methods.
+	if r := c.do("PUT", "/refresh", nil, map[string]string{"X-CSRF-Token": c.csrf}); r.Code == 200 || r.Code == http.StatusSeeOther {
+		t.Fatalf("PUT /refresh: %d", r.Code)
+	}
+	// Body caps.
+	big := url.Values{"csrf": {c.csrf}, "x": {strings.Repeat("a", 20000)}}
+	if r := c.do("POST", "/refresh", big, nil); r.Code != http.StatusBadRequest {
+		t.Fatalf("large form: %d", r.Code)
+	}
+	// The cookie.
+	setc := ""
+	{
+		cc := e.anon()
+		r := cc.do("POST", "/login/begin", "{}", nil)
+		m := r.json(t)
+		a := sign(e.key, b64d(t, m["challenge"].(string)), softauthn.Options{})
+		r = cc.do("POST", "/login/finish", map[string]any{"id": m["id"], "credentialId": a.CredentialID,
+			"authenticatorData": a.AuthenticatorData, "clientDataJSON": a.ClientDataJSON, "signature": a.Signature}, nil)
+		setc = r.Header.Get("Set-Cookie")
+	}
+	for _, want := range []string{cookieName + "=", "Path=/", "HttpOnly", "Secure", "SameSite=Strict", "Max-Age=2592000"} {
+		if !strings.Contains(setc, want) {
+			t.Errorf("cookie %q lacks %s", setc, want)
+		}
+	}
+	// The sessions file holds hashes, not cookies.
+	b, _ := os.ReadFile(filepath.Join(e.cfg.StateDir, "sessions.json"))
+	if strings.Contains(string(b), c.cookie) || !strings.Contains(string(b), hashCookie(c.cookie)) {
+		t.Fatal("sessions.json holds the cookie, or not its hash")
+	}
+	// Sessions survive a restart; logout ends one.
+	e.start()
+	if r := c.do("GET", "/", nil, nil); r.Code != 200 {
+		t.Fatalf("session after restart: %d", r.Code)
+	}
+	if r := c.form("/logout", nil); r.Code != http.StatusSeeOther {
+		t.Fatal(r.Code)
+	}
+	if r := c.do("GET", "/", nil, nil); r.Code != http.StatusSeeOther {
+		t.Fatalf("session after logout: %d", r.Code)
+	}
+	// Expiry.
+	c2 := e.login()
+	e.clk.add(31 * 24 * time.Hour)
+	if r := c2.do("GET", "/", nil, nil); r.Code != http.StatusSeeOther {
+		t.Fatalf("session after 31 days: %d", r.Code)
+	}
+}
+
+// ---- login ---------------------------------------------------------------------------
+
+func beginLogin(t *testing.T, c *client) (string, []byte, map[string]any) {
+	r := c.do("POST", "/login/begin", "{}", nil)
+	m := r.json(t)
+	ch := b64d(t, m["challenge"].(string))
+	st := m["statement"].(string)
+	if sum := sha256.Sum256([]byte(st)); string(sum[:]) != string(ch) || !strings.HasPrefix(st, LoginPrefix) {
+		t.Fatal("the login challenge is not SHA-256 of a keisi-hub-login-v1 text")
+	}
+	return m["id"].(string), ch, m
+}
+
+func finishLogin(c *client, id string, a assertionJSON) resp {
+	return c.do("POST", "/login/finish", map[string]any{"id": id, "credentialId": a.CredentialID,
+		"authenticatorData": a.AuthenticatorData, "clientDataJSON": a.ClientDataJSON, "signature": a.Signature}, nil)
+}
+
+func TestLogin(t *testing.T) {
+	e := newEnv(t)
+	c := e.anon()
+	id, ch, m := beginLogin(t, c)
+	if m["rpId"] != testRPID || m["userVerification"] != "discouraged" {
+		t.Fatal(m)
+	}
+	ids := m["credentialIds"].([]any)
+	if len(ids) != 1 || ids[0] != approve.EncodeB64(e.key.CredentialID) {
+		t.Fatal(ids)
+	}
+	cases := []struct {
+		name string
+		mk   func(ch []byte) assertionJSON
+	}{
+		{"unenrolled key", func(ch []byte) assertionJSON { return sign(e.other, ch, softauthn.Options{}) }},
+		{"wrong origin", func(ch []byte) assertionJSON {
+			return sign(e.key, ch, softauthn.Options{Origin: "https://evil.test.ts.net"})
+		}},
+		{"wrong rpId", func(ch []byte) assertionJSON { return sign(e.key, ch, softauthn.Options{RPID: "evil.test.ts.net"}) }},
+		{"no user presence", func(ch []byte) assertionJSON { return sign(e.key, ch, softauthn.Options{Flags: 0x04}) }},
+		{"webauthn.create", func(ch []byte) assertionJSON { return sign(e.key, ch, softauthn.Options{Type: "webauthn.create"}) }},
+		{"other challenge", func(ch []byte) assertionJSON { return sign(e.key, make([]byte, 32), softauthn.Options{}) }},
+	}
+	for _, cs := range cases {
+		id, ch2, _ := beginLogin(t, c)
+		if r := finishLogin(c, id, cs.mk(ch2)); r.Code != http.StatusForbidden {
+			t.Errorf("%s: %d %s", cs.name, r.Code, r.Body)
+		}
+		// Single use: even the right assertion is now refused.
+		if r := finishLogin(c, id, sign(e.key, ch2, softauthn.Options{})); r.Code != http.StatusForbidden {
+			t.Errorf("%s: login usable after a failed attempt: %d", cs.name, r.Code)
+		}
+	}
+	// A good one, once.
+	a := sign(e.key, ch, softauthn.Options{})
+	if r := finishLogin(c, id, a); r.Code != 200 {
+		t.Fatalf("login: %d %s", r.Code, r.Body)
+	}
+	if r := finishLogin(c, id, a); r.Code != http.StatusForbidden {
+		t.Fatalf("the same login again: %d", r.Code)
+	}
+	// Expired.
+	id, ch, _ = beginLogin(t, c)
+	e.clk.add(6 * time.Minute)
+	if r := finishLogin(c, id, sign(e.key, ch, softauthn.Options{})); r.Code != http.StatusForbidden {
+		t.Fatalf("expired login: %d", r.Code)
+	}
+	// Malformed.
+	id, ch, _ = beginLogin(t, c)
+	bad := sign(e.key, ch, softauthn.Options{})
+	bad.Signature += "="
+	if r := finishLogin(c, id, bad); r.Code != http.StatusBadRequest {
+		t.Fatalf("padded signature: %d", r.Code)
+	}
+	if r := c.do("POST", "/login/finish", `{"id":"`+id+`","x":1}`, nil); r.Code != http.StatusBadRequest {
+		t.Fatalf("unknown field: %d", r.Code)
+	}
+}
+
+func TestLoginRateLimit(t *testing.T) {
+	e := newEnv(t)
+	c := e.anon()
+	n := 0
+	for i := 0; i < 100; i++ {
+		if c.do("POST", "/login/begin", "{}", nil).Code == http.StatusTooManyRequests {
+			break
+		}
+		n++
+	}
+	if n >= 100 || n < 10 {
+		t.Fatalf("rate limit after %d", n)
+	}
+	e.clk.add(2 * time.Minute)
+	if r := c.do("POST", "/login/begin", "{}", nil); r.Code != 200 {
+		t.Fatalf("after the window: %d", r.Code)
+	}
+}
+
+// A login assertion is never an approval, nor an approval a login.
+func TestLoginAndApprovalAreSeparate(t *testing.T) {
+	e := newEnv(t)
+	c := e.login()
+	id := c.openReview(fakegithub.ReleaseTag)
+	c.markAll(id)
+	m := c.prepare(id)
+	if m["ok"] != true {
+		t.Fatalf("prepare: %v", m)
+	}
+	stmt := m["statement"].(string)
+	if !strings.HasPrefix(stmt, approve.StatementPrefix+" ") {
+		t.Fatal(stmt)
+	}
+	approvalCh := b64d(t, m["challenge"].(string))
+
+	// The approval's assertion, at login: refused.
+	lid, _, _ := beginLogin(t, e.anon())
+	if r := finishLogin(e.anon(), lid, sign(e.key, approvalCh, softauthn.Options{})); r.Code != http.StatusForbidden {
+		t.Fatalf("approval assertion accepted as a login: %d", r.Code)
+	}
+	// A login's assertion, as the approval: refused, and the approval is
+	// used up.
+	lid, loginCh, _ := beginLogin(t, e.anon())
+	_ = lid
+	r := c.approve(id, sign(e.key, loginCh, softauthn.Options{}))
+	if r.Code != http.StatusForbidden {
+		t.Fatalf("login assertion accepted as an approval: %d %s", r.Code, r.Body)
+	}
+	if r := c.approve(id, sign(e.key, approvalCh, softauthn.Options{})); r.Code != http.StatusConflict || r.json(t)["code"] != "no-pending" {
+		t.Fatalf("the burned approval was still usable: %d %s", r.Code, r.Body)
+	}
+	if len(e.rm.deploys) != 0 {
+		t.Fatal("something was deployed")
+	}
+}
+
+// ---- review, marks, prepare, approve, job ---------------------------------------------
+
+func TestShipThroughTheHub(t *testing.T) {
+	e := newEnv(t)
+	c := e.login()
+	id := c.openReview(fakegithub.ReleaseTag)
+	// Asking again gives the same review.
+	if id2 := c.openReview(fakegithub.ReleaseTag); id2 != id {
+		t.Fatalf("a second review %s for the same release (%s)", id2, id)
+	}
+	page := c.do("GET", "/review/"+id, nil, nil)
+	if page.Code != 200 {
+		t.Fatal(page.Code)
+	}
+	// Repo text is escaped, and scrubbed.
+	if strings.Contains(page.Body, "<script>alert") || !strings.Contains(page.Body, "&lt;script&gt;alert(1)&lt;/script&gt;") ||
+		strings.Contains(page.Body, "\x1b") {
+		t.Fatalf("hostile text on the review page: %s", page.Body)
+	}
+	// It never reaches a script page.
+	for _, p := range []string{"/", "/review/" + id + "/approve"} {
+		b := c.do("GET", p, nil, nil).Body
+		for _, bad := range []string{"alert", "waitlist", "Agent", "&lt;script"} {
+			if strings.Contains(b, bad) {
+				t.Errorf("%s shows repo text %q", p, bad)
+			}
+		}
+	}
+	// Approve is off until everything is marked; prepare refuses.
+	if !strings.Contains(c.do("GET", "/review/"+id+"/approve", nil, nil).Body, "disabled>Approve") {
+		t.Error("approve page offers approval with unmarked items")
+	}
+	m := c.prepare(id)
+	if m["ok"] != false || m["code"] != "unmarked" {
+		t.Fatalf("prepare with unmarked items: %v", m)
+	}
+	if !strings.Contains(c.do("GET", "/review/"+id, nil, nil).Body, "Not every file is marked reviewed") {
+		t.Fatal("the refusal is not on the review page")
+	}
+	// A mark must name the content it is for.
+	if r := c.form("/review/"+id+"/file/1/reviewed", url.Values{"digest": {strings.Repeat("0", 64)}}); r.Code != http.StatusConflict {
+		t.Fatalf("mark with a wrong digest: %d", r.Code)
+	}
+	n := c.markAll(id)
+	if n < 4 {
+		t.Fatalf("only %d items", n)
+	}
+	// Unmark, mark again.
+	if r := c.form("/review/"+id+"/file/1/unreviewed", nil); r.Code != http.StatusSeeOther {
+		t.Fatal(r.Code)
+	}
+	if m := c.prepare(id); m["code"] != "unmarked" {
+		t.Fatalf("prepare after unmark: %v", m)
+	}
+	lr, _ := e.s.loadReview(id)
+	if r := c.form("/review/"+id+"/file/1/reviewed", url.Values{"digest": {lr.rv.Diff.Files[0].Digest}}); r.Code != http.StatusSeeOther {
+		t.Fatal(r.Code)
+	}
+	if !strings.Contains(c.do("GET", "/review/"+id, nil, nil).Body, "/review/"+id+"/approve\">Approve</a>") {
+		t.Fatal("approve link not active with every item marked")
+	}
+
+	m = c.prepare(id)
+	if m["ok"] != true {
+		t.Fatalf("prepare: %v", m)
+	}
+	sha := e.gh.BinarySHA256(fakegithub.Release)
+	if m["sha256"] != sha {
+		t.Fatalf("sha256 %v, want %s", m["sha256"], sha)
+	}
+	na := int64(m["notAfter"].(float64))
+	if na != e.clk.now().Unix()+600 {
+		t.Fatalf("notafter %d", na)
+	}
+	want := approve.Statement{Target: testTarget, App: testApp, SHA256: sha, Commit: fakegithub.Release, Tag: fakegithub.ReleaseTag,
+		Expect: fakegithub.Base, NotAfter: na}
+	if m["statement"] != want.String() || m["challenge"] != approve.EncodeB64(want.Challenge()) {
+		t.Fatalf("statement %v", m["statement"])
+	}
+	ap := c.do("GET", "/review/"+id+"/approve", nil, nil).Body
+	if !strings.Contains(ap, sha) || !strings.Contains(ap, want.String()) || !strings.Contains(ap, approve.EncodeB64(want.Challenge())) {
+		t.Fatalf("approve page does not show what will be signed: %s", ap)
+	}
+	r := c.approve(id, sign(e.key, want.Challenge(), softauthn.Options{}))
+	if r.Code != 200 {
+		t.Fatalf("approve: %d %s", r.Code, r.Body)
+	}
+	jobID := r.json(t)["job"].(string)
+	j := e.waitJob(jobID)
+	if j.State != jobLive || j.Exit != 0 || j.Signer != "yubikey-a" || j.Note != "" {
+		t.Fatalf("job %+v", j)
+	}
+	// The request line: built from validated fields; the server's view.
+	if len(e.rm.deploys) != 1 {
+		t.Fatal(e.rm.deploys)
+	}
+	req, err := approve.ParseRequest(e.rm.deploys[0])
+	if err != nil || req.Commit != fakegithub.Release || req.Expect != fakegithub.Base || req.SHA256 != sha || req.NotAfter != na {
+		t.Fatalf("request %v %+v", err, req)
+	}
+	// The binary is gone; the approval too.
+	if ents, _ := filepath.Glob(filepath.Join(e.s.reviewDir(id), "dl-*")); len(ents) != 0 {
+		t.Fatalf("download left behind: %v", ents)
+	}
+	if r := c.approve(id, sign(e.key, want.Challenge(), softauthn.Options{})); r.Code != http.StatusConflict {
+		t.Fatalf("approval reused: %d", r.Code)
+	}
+	// The job page: output scrubbed and escaped, outcome in words.
+	jp := c.do("GET", "/job/"+jobID, nil, nil)
+	if jp.Header.Get("Content-Security-Policy") != cspText || strings.Contains(jp.Body, "\x1b") || strings.Contains(jp.Body, "<b>demo") ||
+		!strings.Contains(jp.Body, "is live on box") || !strings.Contains(jp.Body, "?[31mdeployed") {
+		t.Fatalf("job page: %s", jp.Body)
+	}
+	// History and dashboard.
+	h := c.do("GET", "/history", nil, nil).Body
+	if !strings.Contains(h, fakegithub.Release) || !strings.Contains(h, "yubikey-a") {
+		t.Fatalf("history: %s", h)
+	}
+	d := c.do("GET", "/", nil, nil).Body
+	if !strings.Contains(d, "/job/"+jobID) {
+		t.Fatal("dashboard has no history row")
+	}
+	// The review is done: a new POST /review for the same tag is refused
+	// (identical: base is now the release).
+	r = c.form("/review", url.Values{"app": {testApp}, "target": {testTarget}, "tag": {fakegithub.ReleaseTag}})
+	if r.Code != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "not-ahead") {
+		t.Fatalf("review after ship: %d %s", r.Code, r.Body)
+	}
+	if m := c.prepare(id); m["code"] != "done" {
+		t.Fatalf("prepare after ship: %v", m)
+	}
+}
+
+func TestReviewRefusals(t *testing.T) {
+	e := newEnv(t)
+	c := e.login()
+	for _, v := range []url.Values{
+		{"app": {"nope"}, "target": {testTarget}, "tag": {fakegithub.ReleaseTag}},
+		{"app": {testApp}, "target": {"other"}, "tag": {fakegithub.ReleaseTag}},
+		{"app": {testApp}, "target": {testTarget}, "tag": {"v2026.12.10;id"}},
+	} {
+		if r := c.form("/review", v); r.Code != http.StatusBadRequest {
+			t.Errorf("%v: %d", v, r.Code)
+		}
+	}
+	e.rm.live[testApp+" "+testTarget] = "none"
+	r := c.form("/review", url.Values{"app": {testApp}, "target": {testTarget}, "tag": {fakegithub.ReleaseTag}})
+	if r.Code != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "keisi-ship in the terminal") ||
+		r.Header.Get("Content-Security-Policy") != cspText {
+		t.Fatalf("live none: %d %s", r.Code, r.Body)
+	}
+	e.rm.down[testTarget] = true
+	r = c.form("/review", url.Values{"app": {testApp}, "target": {testTarget}, "tag": {fakegithub.ReleaseTag}})
+	if r.Code != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "could not be asked") {
+		t.Fatalf("unreachable: %d %s", r.Code, r.Body)
+	}
+}
+
+// prepare's checks, in order, each refusing before the next is made.
+func TestPrepareOrder(t *testing.T) {
+	t.Run("moved tag", func(t *testing.T) {
+		e := newEnv(t)
+		c := e.login()
+		id := c.openReview(fakegithub.ReleaseTag)
+		c.markAll(id)
+		e.gh.SetTag(fakegithub.ReleaseTag, fakegithub.Later, true)
+		before := e.rm.liveN
+		m := c.prepare(id)
+		if m["code"] != "tag" || e.rm.liveN != before {
+			t.Fatalf("%v (live asked %d times)", m, e.rm.liveN-before)
+		}
+		if b := c.do("GET", "/review/"+id, nil, nil).Body; !strings.Contains(b, "moved while you were reading") {
+			t.Fatal("no moved-tag reason on the review page")
+		}
+	})
+	t.Run("live changed", func(t *testing.T) {
+		e := newEnv(t)
+		c := e.login()
+		id := c.openReview(fakegithub.ReleaseTag)
+		c.markAll(id)
+		e.rm.setLive(testApp, testTarget, fakegithub.Later, "v2026.12.11")
+		m := c.prepare(id)
+		if m["code"] != "stale" {
+			t.Fatal(m)
+		}
+		for _, u := range e.gh.Requests() {
+			if strings.Contains(u, "actions/") {
+				t.Fatalf("artifact looked up after a stale live: %s", u)
+			}
+		}
+	})
+	t.Run("unreachable", func(t *testing.T) {
+		e := newEnv(t)
+		c := e.login()
+		id := c.openReview(fakegithub.ReleaseTag)
+		c.markAll(id)
+		e.rm.down[testTarget] = true
+		if m := c.prepare(id); m["code"] != "unreachable" {
+			t.Fatal(m)
+		}
+	})
+	t.Run("no build", func(t *testing.T) {
+		e := newEnv(t)
+		e.gh.SetTag("v2026.12.11", fakegithub.Later, false)
+		c := e.login()
+		id := c.openReview("v2026.12.11")
+		c.markAll(id)
+		if m := c.prepare(id); m["code"] != "artifact" {
+			t.Fatal(m)
+		}
+	})
+}
+
+func TestApprovalRefusals(t *testing.T) {
+	e := newEnv(t)
+	c := e.login()
+	id := c.openReview(fakegithub.ReleaseTag)
+	c.markAll(id)
+	prep := func() []byte {
+		m := c.prepare(id)
+		if m["ok"] != true {
+			t.Fatalf("prepare: %v", m)
+		}
+		return b64d(t, m["challenge"].(string))
+	}
+	for _, cs := range []struct {
+		name string
+		mk   func(ch []byte) assertionJSON
+		code int
+	}{
+		{"unenrolled key", func(ch []byte) assertionJSON { return sign(e.other, ch, softauthn.Options{}) }, 403},
+		{"wrong origin", func(ch []byte) assertionJSON {
+			return sign(e.key, ch, softauthn.Options{Origin: "https://x.test.ts.net"})
+		}, 403},
+		{"statement for another binary", func(ch []byte) assertionJSON {
+			bad := approve.Statement{Target: testTarget, App: testApp, SHA256: strings.Repeat("a", 64), Commit: fakegithub.Release,
+				Tag: fakegithub.ReleaseTag, Expect: fakegithub.Base, NotAfter: e.clk.now().Unix() + 600}
+			return sign(e.key, bad.Challenge(), softauthn.Options{})
+		}, 403},
+		{"garbage", func(ch []byte) assertionJSON {
+			a := sign(e.key, ch, softauthn.Options{})
+			a.ClientDataJSON = "!!"
+			return a
+		}, 403},
+	} {
+		ch := prep()
+		r := c.approve(id, cs.mk(ch))
+		if r.Code != cs.code {
+			t.Errorf("%s: %d %s", cs.name, r.Code, r.Body)
+		}
+		// Burned: the right assertion now finds nothing.
+		if r := c.approve(id, sign(e.key, ch, softauthn.Options{})); r.Code != http.StatusConflict {
+			t.Errorf("%s: approval still usable after a failed one: %d", cs.name, r.Code)
+		}
+	}
+	// Expired.
+	ch := prep()
+	e.clk.add(601 * time.Second)
+	if r := c.approve(id, sign(e.key, ch, softauthn.Options{})); r.Code != http.StatusForbidden || !strings.Contains(c.do("GET", "/review/"+id, nil, nil).Body, "approval expired") {
+		t.Fatalf("expired approval: %d", r.Code)
+	}
+	// A new prepare replaces the old one (the old challenge is dead).
+	old := prep()
+	e.clk.add(time.Second)
+	newer := prep()
+	if string(old) == string(newer) {
+		t.Fatal("same challenge twice")
+	}
+	if r := c.approve(id, sign(e.key, old, softauthn.Options{})); r.Code != http.StatusForbidden {
+		t.Fatalf("an older prepare's challenge: %d", r.Code)
+	}
+	if len(e.rm.deploys) != 0 {
+		t.Fatal("deployed")
+	}
+	if ents, _ := filepath.Glob(filepath.Join(e.s.reviewDir(id), "dl-*")); len(ents) != 0 {
+		t.Fatalf("downloads left after burned approvals: %v", ents)
+	}
+}
+
+func TestJobStates(t *testing.T) {
+	e := newEnv(t)
+	c := e.login()
+	ship := func() string {
+		id := c.openReview(fakegithub.ReleaseTag)
+		c.markAll(id)
+		m := c.prepare(id)
+		if m["ok"] != true {
+			t.Fatalf("prepare: %v", m)
+		}
+		r := c.approve(id, sign(e.key, b64d(t, m["challenge"].(string)), softauthn.Options{}))
+		if r.Code != 200 {
+			t.Fatalf("approve: %d %s", r.Code, r.Body)
+		}
+		return r.json(t)["job"].(string)
+	}
+	for code, words := range map[int]string{76: "changed while you were reviewing", 75: "did not start the deploy", 77: "refused the approval",
+		97: "arrived damaged", 2: "refused the request", 1: "is NOT confirmed live"} {
+		e.rm.exit = code
+		j := e.waitJob(ship())
+		if j.State != jobFailed || j.Exit != code {
+			t.Fatalf("%d: %+v", code, j)
+		}
+		if b := c.do("GET", "/job/"+j.ID, nil, nil).Body; !strings.Contains(b, words) {
+			t.Errorf("exit %d: page lacks %q", code, words)
+		}
+	}
+	e.rm.exit = 255
+	if j := e.waitJob(ship()); j.State != jobUnknown {
+		t.Fatalf("255: %+v", j)
+	}
+	e.rm.exit = 0
+
+	// A running job: the page refreshes itself; one job per app and
+	// target; prepare refuses meanwhile.
+	e.rm.hold = make(chan struct{})
+	jid := ship()
+	jp := c.do("GET", "/job/"+jid, nil, nil).Body
+	if !strings.Contains(jp, `<meta http-equiv="refresh" content="3">`) {
+		t.Fatal("running job page does not refresh")
+	}
+	id := c.openReview(fakegithub.ReleaseTag)
+	if m := c.prepare(id); m["code"] != "busy" {
+		t.Fatalf("prepare while a job runs: %v", m)
+	}
+	if !strings.Contains(c.do("GET", "/", nil, nil).Body, "/job/"+jid) {
+		t.Fatal("dashboard does not show the running job")
+	}
+	// The hub stops mid-deploy: outcome unknown.
+	e.s.Shutdown(50 * time.Millisecond)
+	j := e.waitJob(jid)
+	if j.State != jobUnknown || j.Note != "stopped" {
+		t.Fatalf("job after shutdown: %+v", j)
+	}
+	// And a job recorded as running when the hub starts.
+	j.State, j.Note, j.Ended = jobRunning, "", time.Time{}
+	e.s.saveJob(j)
+	e.rm.hold = nil
+	e.start()
+	j2, _ := e.s.loadJob(jid)
+	if j2.State != jobUnknown || j2.Note != "stopped" {
+		t.Fatalf("job after restart: %+v", j2)
+	}
+	if b := c.do("GET", "/job/"+jid, nil, nil).Body; !strings.Contains(b, "Outcome unknown: check the server") {
+		t.Fatal("unknown outcome not explained")
+	}
+}
+
+func TestMarksBoundToDigest(t *testing.T) {
+	e := newEnv(t)
+	c := e.login()
+	id := c.openReview(fakegithub.ReleaseTag)
+	c.markAll(id)
+	lr, _ := e.s.loadReview(id)
+	total, marked := lr.counts()
+	if total != marked {
+		t.Fatal(total, marked)
+	}
+	// A mark for other content does not count.
+	lr.marks.Files["1"] = strings.Repeat("f", 64)
+	writeJSONFile(filepath.Join(e.s.reviewDir(id), "marks.json"), lr.marks)
+	lr, _ = e.s.loadReview(id)
+	if _, m := lr.counts(); m != total-1 {
+		t.Fatalf("marked %d of %d", m, total)
+	}
+	if m := c.prepare(id); m["code"] != "unmarked" {
+		t.Fatal(m)
+	}
+	// A tampered snapshot does not load.
+	p := filepath.Join(e.s.reviewDir(id), "review.json")
+	b, _ := os.ReadFile(p)
+	os.WriteFile(p, []byte(strings.Replace(string(b), `"class":"a"`, `"class":"c"`, 1)), 0o600)
+	if r := c.do("GET", "/review/"+id, nil, nil); r.Code != 500 {
+		t.Fatalf("tampered review: %d", r.Code)
+	}
+	if !strings.Contains(c.do("GET", "/problems", nil, nil).Body, "review "+id+" is damaged") {
+		t.Fatal("damage not reported")
+	}
+}
+
+func TestCorruptState(t *testing.T) {
+	e := newEnv(t)
+	c := e.login()
+	os.WriteFile(filepath.Join(e.cfg.StateDir, "sessions.json"), []byte(`{"version":1,"sessions":[],"extra":1}`), 0o600)
+	os.WriteFile(filepath.Join(e.cfg.StateDir, "dashboard.json"), []byte(`garbage`), 0o600)
+	os.WriteFile(filepath.Join(e.cfg.StateDir, "history.jsonl"), []byte("{\"version\":1}\nnot json\n"), 0o600)
+	e.start() // starts anyway
+	if r := c.do("GET", "/", nil, nil); r.Code != http.StatusSeeOther {
+		t.Fatal("sessions survived a damaged sessions.json")
+	}
+	c = e.login()
+	d := c.do("GET", "/", nil, nil).Body
+	if !strings.Contains(d, "problem(s)") {
+		t.Fatal("dashboard does not show problems")
+	}
+	h := c.do("GET", "/history", nil, nil).Body
+	if !strings.Contains(h, "damaged lines: 1 2") {
+		t.Fatalf("history: %s", h)
+	}
+	p := c.do("GET", "/problems", nil, nil).Body
+	for _, want := range []string{"sessions.json is damaged", "dashboard.json is damaged", "history.jsonl has 2 damaged lines"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("problems lack %q", want)
+		}
+	}
+	// Ids from requests are matched before use.
+	for _, p := range []string{"/review/..%2f..%2fetc", "/review/" + strings.Repeat("A", 32), "/job/x", "/review/" + strings.Repeat("a", 32) + "/file/01"} {
+		if r := c.do("GET", p, nil, nil); r.Code != 404 {
+			t.Errorf("%s: %d", p, r.Code)
+		}
+	}
+	// Modes.
+	filepath.Walk(e.cfg.StateDir, func(p string, fi os.FileInfo, err error) error {
+		if err != nil {
+			return nil
+		}
+		if fi.IsDir() && fi.Mode().Perm() != 0o700 || !fi.IsDir() && fi.Mode().Perm() != 0o600 {
+			t.Errorf("%s: mode %v", p, fi.Mode())
+		}
+		return nil
+	})
+}
+
+func TestConfig(t *testing.T) {
+	good := testConfig("/var/lib/keisi-hub", "/etc/keys")
+	b, _ := json.Marshal(good)
+	if _, err := ParseConfig(b); err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	json.Unmarshal(b, &m)
+	mut := func(f func(map[string]any)) []byte {
+		c := map[string]any{}
+		json.Unmarshal(b, &c)
+		f(c)
+		out, _ := json.Marshal(c)
+		return out
+	}
+	for name, data := range map[string][]byte{
+		"unknown field":    mut(func(c map[string]any) { c["extra"] = 1 }),
+		"missing field":    mut(func(c map[string]any) { delete(c, "allowLarge") }),
+		"missing test url": mut(func(c map[string]any) { delete(c, "testGitHubBaseURL") }),
+		"public listen":    mut(func(c map[string]any) { c["listen"] = "0.0.0.0:80" }),
+		"tailnet listen":   mut(func(c map[string]any) { c["listen"] = "100.64.0.1:80" }),
+		"relative unix":    mut(func(c map[string]any) { c["listen"] = "unix:run/x" }),
+		"origin off rpId":  mut(func(c map[string]any) { c["origin"] = "https://evil.ts.net" }),
+		"http origin":      mut(func(c map[string]any) { c["origin"] = "http://hub.test.ts.net" }),
+		"relative state":   mut(func(c map[string]any) { c["stateDir"] = "state" }),
+		"short poll":       mut(func(c map[string]any) { c["pollSeconds"] = 1 }),
+		"no token":         mut(func(c map[string]any) { c["githubTokenFiles"] = map[string]string{"other": "/x"} }),
+		"http test url":    mut(func(c map[string]any) { c["testGitHubBaseURL"] = "http://x" }),
+		"unknown target": mut(func(c map[string]any) {
+			c["apps"] = map[string]any{"demo": map[string]any{"repo": "Keisi-LLC/demo", "targets": []string{"nope"}, "goModGuards": nil}}
+		}),
+		"bad app name": mut(func(c map[string]any) {
+			c["apps"] = map[string]any{"9demo": map[string]any{"repo": "Keisi-LLC/demo", "targets": []string{"box"}, "goModGuards": nil}}
+		}),
+		"bad host": mut(func(c map[string]any) {
+			c["targets"] = map[string]any{"box": map[string]any{"host": "-oProxyCommand=x", "knownHostsFile": "/k"}}
+		}),
+		"trailing data": append(append([]byte{}, b...), []byte(" {}")...),
+		"wrong type":    mut(func(c map[string]any) { c["allowLarge"] = "yes" }),
+	} {
+		if _, err := ParseConfig(data); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	_ = m
+}
+
+func TestSSHArguments(t *testing.T) {
+	r := &SSHRemote{SSH: "/bin/ssh", KeyFile: "/k", Targets: map[string]TargetConfig{"box": {Host: "box.test", KnownHostsFile: "/kh"}}}
+	line := "approved demo " + strings.Repeat("a", 64) + " " + strings.Repeat("b", 40) + " v2026.12.10 " + strings.Repeat("c", 40) + " 1999999999 AA AA AA AA"
+	args, err := r.args("box", line)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := len(args)
+	if args[n-1] != line || args[n-2] != "--" || args[n-3] != "shiphub@box.test" {
+		t.Fatalf("tail %q", args[n-3:])
+	}
+	joined := strings.Join(args, " ")
+	for _, want := range []string{"BatchMode=yes", "IdentitiesOnly=yes", "-i /k", "UserKnownHostsFile=/kh", "GlobalKnownHostsFile=/dev/null",
+		"StrictHostKeyChecking=yes", "UpdateHostKeys=no", "ControlMaster=no", "ControlPath=none", "ForwardAgent=no", "ConnectTimeout=15",
+		"ServerAliveInterval=15", "ServerAliveCountMax=4", "-F none", "-T"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("no %s", want)
+		}
+	}
+	if _, err := r.args("other", line); err == nil {
+		t.Fatal("unknown target accepted")
+	}
+	cmd, _ := r.command(t.Context(), "box", line)
+	if len(cmd.Env) != 0 || cmd.Env == nil {
+		t.Fatal("ssh inherits the environment")
+	}
+	// Deploy refuses a line that is not a valid request.
+	if _, err := r.Deploy(t.Context(), "box", line+" extra", strings.NewReader(""), &capped{max: 10}); err == nil {
+		t.Fatal("malformed line sent")
+	}
+}
+
+func TestEnroll(t *testing.T) {
+	e := newEnv(t)
+	c := e.anon()
+	a, _ := softauthn.New()
+	pub := a.PublicKey()
+	spki := mustSPKI(t, a)
+	r := c.do("POST", "/enroll/parse", map[string]string{"name": "yubikey-b", "credentialId": approve.EncodeB64(a.CredentialID),
+		"publicKey": approve.EncodeB64(spki), "attestationObject": ""}, nil)
+	m := r.json(t)
+	want := `{ name = "yubikey-b"; credentialId = "` + approve.EncodeB64(a.CredentialID) + `"; publicKey = "` + approve.EncodeB64(pub) + `"; }`
+	if m["nix"] != want {
+		t.Fatalf("%v\nwant %s", m, want)
+	}
+	// From an attestationObject (fmt none).
+	att := attestationObject(t, a, testRPID)
+	r = c.do("POST", "/enroll/parse", map[string]string{"name": "yubikey-b", "credentialId": approve.EncodeB64(a.CredentialID),
+		"publicKey": "", "attestationObject": approve.EncodeB64(att)}, nil)
+	if r.json(t)["nix"] != want {
+		t.Fatalf("attestationObject: %s", r.Body)
+	}
+	// Refused: another rpId, another credential id, a bad name, garbage.
+	for name, body := range map[string]map[string]string{
+		"rpId":    {"name": "k", "credentialId": approve.EncodeB64(a.CredentialID), "publicKey": "", "attestationObject": approve.EncodeB64(attestationObject(t, a, "evil.test"))},
+		"credid":  {"name": "k", "credentialId": "AAAA", "publicKey": "", "attestationObject": approve.EncodeB64(att)},
+		"name":    {"name": "Key A", "credentialId": approve.EncodeB64(a.CredentialID), "publicKey": approve.EncodeB64(spki), "attestationObject": ""},
+		"garbage": {"name": "k", "credentialId": "AAAA", "publicKey": "", "attestationObject": "oWFhYWI"},
+	} {
+		if r := c.do("POST", "/enroll/parse", body, nil); r.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d %s", name, r.Code, r.Body)
+		}
+	}
+	// The enrolment stored nothing.
+	ents, _ := os.ReadDir(e.cfg.StateDir)
+	for _, x := range ents {
+		if strings.Contains(x.Name(), "enroll") || strings.Contains(x.Name(), "key") {
+			t.Fatal(x.Name())
+		}
+	}
+}
+
+func TestCBORNeverPanics(t *testing.T) {
+	a, _ := softauthn.New()
+	att := attestationObject(t, a, testRPID)
+	for i := 0; i < len(att); i++ {
+		for _, b := range []byte{0x00, 0xff, 0x1b, 0x5b, 0xbf, 0x9f} {
+			m := append([]byte{}, att...)
+			m[i] = b
+			parseAttestationObject(m, testRPID)
+			parseAttestationObject(m[:i], testRPID)
+		}
+	}
+}
+
+// ---- the poller and Web Push ------------------------------------------------------
+
+func TestPollerNotifies(t *testing.T) {
+	e := newEnv(t)
+	var mu sync.Mutex
+	var got []*http.Request
+	status := 201
+	push := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		got = append(got, r)
+		st := status
+		mu.Unlock()
+		w.WriteHeader(st)
+	}))
+	defer push.Close()
+	e.deps.PushClient = push.Client()
+	e.start()
+	c := e.login()
+	ua, _ := ecdh.P256().GenerateKey(rand.Reader)
+	auth := make([]byte, 16)
+	rand.Read(auth)
+	sub := map[string]string{"endpoint": push.URL + "/push/1", "p256dh": approve.EncodeB64(ua.PublicKey().Bytes()), "auth": approve.EncodeB64(auth)}
+	if r := c.api("/push/subscribe", sub); r.Code != 200 {
+		t.Fatalf("subscribe: %d %s", r.Code, r.Body)
+	}
+	count := func() int { mu.Lock(); defer mu.Unlock(); return len(got) }
+	// First poll: the release is built and newer than live, but the hub has
+	// never polled before, so it only records it.
+	c.form("/refresh", nil)
+	if n := count(); n != 0 {
+		t.Fatalf("first poll sent %d", n)
+	}
+	d := c.do("GET", "/", nil, nil).Body
+	if !strings.Contains(d, fakegithub.ReleaseTag) {
+		t.Fatal("dashboard lacks the release")
+	}
+	// A new build: one push, once.
+	e.gh.SetTag("v2026.12.11", fakegithub.Later, true)
+	c.form("/refresh", nil)
+	c.form("/refresh", nil)
+	if n := count(); n != 1 {
+		t.Fatalf("pushes %d", n)
+	}
+	r := got[0]
+	if r.Header.Get("Content-Encoding") != "aes128gcm" || !strings.HasPrefix(r.Header.Get("Authorization"), "vapid t=") || r.Header.Get("TTL") == "" {
+		t.Fatalf("push headers %v", r.Header)
+	}
+	// A tag with no build yet: nothing.
+	e.gh.SetTag("v2026.12.12", fakegithub.Later, false)
+	c.form("/refresh", nil)
+	if n := count(); n != 1 {
+		t.Fatalf("pushed for an unbuilt tag: %d", n)
+	}
+	// The subscription is gone (410): dropped.
+	mu.Lock()
+	status = 410
+	mu.Unlock()
+	e.gh.SetTag("v2026.12.13", fakegithub.Later, true)
+	c.form("/refresh", nil)
+	if n := count(); n != 2 {
+		t.Fatalf("pushes %d", n)
+	}
+	b, _ := os.ReadFile(filepath.Join(e.cfg.StateDir, "push", "subscriptions.json"))
+	if strings.Contains(string(b), "/push/1") {
+		t.Fatal("gone subscription kept")
+	}
+	// Nothing is sent again after a restart.
+	e.start()
+	c.form("/refresh", nil)
+	if n := count(); n != 2 {
+		t.Fatalf("pushes after restart %d", n)
+	}
+}
+
+func TestPushAllowlist(t *testing.T) {
+	e := newEnv(t)
+	e.deps.PushAnyEndpoint = false
+	e.start()
+	c := e.login()
+	ua, _ := ecdh.P256().GenerateKey(rand.Reader)
+	for ep, want := range map[string]int{
+		"https://web.push.apple.com/QGuQyavXutnMPgmY": 200,
+		"https://evil.test/push":                      400,
+		"http://web.push.apple.com/x":                 400,
+		"https://169.254.169.254/latest":              400,
+		"https://fcm.googleapis.com.evil.test/x":      400,
+	} {
+		sub := map[string]string{"endpoint": ep, "p256dh": approve.EncodeB64(ua.PublicKey().Bytes()), "auth": approve.EncodeB64(make([]byte, 16))}
+		if r := c.api("/push/subscribe", sub); r.Code != want {
+			t.Errorf("%s: %d", ep, r.Code)
+		}
+	}
+	// The dashboard's key is the VAPID public key.
+	d := c.do("GET", "/", nil, nil).Body
+	if !strings.Contains(d, `name="vapid" content="`+approve.EncodeB64(e.s.vapid.Public())+`"`) {
+		t.Fatal("no VAPID key on the dashboard")
+	}
+}

@@ -1,0 +1,27 @@
+{{define "title"}}Deploy {{.Job.App}} {{.Job.Tag}}{{end}}
+{{define "head"}}{{if .Running}}<meta http-equiv="refresh" content="3">{{end}}{{end}}
+{{define "body"}}{{$j := .Job}}
+<header class="bar"><h1>{{$j.App}} {{$j.Tag}} to {{$j.Target}}</h1><a href="/">Dashboard</a></header>
+<section class="card">
+<ul class="steps">{{range .Steps}}<li class="{{if .Done}}done{{else if .Fail}}fail{{end}}">{{if .Done}}&#10003;{{else if .Fail}}&#10007;{{else}}&#8230;{{end}} {{.Label}}</li>{{end}}</ul>
+</section>
+<p class="notice {{if eq $j.State "live"}}ok{{else if eq $j.State "running"}}{{else}}bad{{end}}">{{.Outcome}}</p>
+<section class="card">
+<dl class="facts">
+<dt>State</dt><dd>{{$j.State}}{{if ge $j.Exit 0}} (exit {{$j.Exit}}){{end}}</dd>
+<dt>Commit</dt><dd>{{$j.Commit}}</dd>
+<dt>Replaced</dt><dd>{{$j.Base}}</dd>
+<dt>Binary sha256</dt><dd>{{$j.SHA256}}</dd>
+<dt>Approved by</dt><dd>{{$j.Signer}}</dd>
+<dt>Started</dt><dd>{{$j.Started.UTC.Format "2006-01-02 15:04:05 UTC"}}</dd>
+{{if not $j.Ended.IsZero}}<dt>Ended</dt><dd>{{$j.Ended.UTC.Format "2006-01-02 15:04:05 UTC"}}</dd>{{end}}
+</dl>
+</section>
+<section class="card">
+<h2>What {{$j.Target}} said</h2>
+{{if .Output}}<div class="code">{{range $i, $l := .Output}}<div class="l"><span class="n">{{add $i 1}}</span><span class="t">{{$l}}</span></div>{{end}}</div>
+{{if .Lost}}<p class="notice">The output was longer than 1 MiB; the rest is not kept.</p>{{end}}
+{{else}}<p class="mute">Nothing yet.</p>{{end}}
+</section>
+<p><a href="/review/{{.ReviewID}}">The review</a> · <a href="/history">History</a></p>
+{{end}}

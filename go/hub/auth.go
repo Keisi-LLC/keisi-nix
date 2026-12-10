@@ -1,0 +1,432 @@
+package hub
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/x509"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"regexp"
+	"sort"
+	"sync"
+	"time"
+
+	"keisi.dev/keisi-nix/go/approve"
+	"keisi.dev/keisi-nix/go/hub/safe"
+)
+
+// Sessions. The cookie holds 32 random bytes (hex); the hub keeps only its
+// SHA-256, so the sessions file does not hold usable cookies.
+const (
+	cookieName  = "__Host-keisi-hub"
+	sessionLife = 30 * 24 * time.Hour
+	maxSessions = 64
+)
+
+// LoginPrefix starts the text whose SHA-256 is a login challenge. An
+// approval's challenge is SHA-256 of a statement starting
+// approve.StatementPrefix ("keisi-approve-v1 "), so no login assertion can
+// be an approval's and no approval's can be a login's; each is also checked
+// only against its own single-use pending record.
+const LoginPrefix = "keisi-hub-login-v1 "
+
+type session struct {
+	Hash    string    `json:"hash"` // hex SHA-256 of the cookie value
+	CSRF    string    `json:"csrf"` // 64 hex
+	Key     string    `json:"key"`  // the enrolled key that logged in
+	Created time.Time `json:"created"`
+	Expires time.Time `json:"expires"`
+}
+
+type sessionFile struct {
+	Version  int        `json:"version"`
+	Sessions []*session `json:"sessions"`
+}
+
+type sessionStore struct {
+	path string
+	now  func() time.Time
+	mu   sync.Mutex
+	byID map[string]*session
+}
+
+func newSessionStore(path string, now func() time.Time) *sessionStore {
+	return &sessionStore{path: path, now: now, byID: map[string]*session{}}
+}
+
+var hex64 = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func loadSessions(path string, now func() time.Time) (*sessionStore, error) {
+	st := newSessionStore(path, now)
+	var f sessionFile
+	if err := readJSONFile(path, 1<<20, &f); err != nil {
+		if errors.Is(err, errNotExist) {
+			return st, nil
+		}
+		return nil, err
+	}
+	if f.Version != 1 {
+		return nil, errCorrupt
+	}
+	for _, x := range f.Sessions {
+		if x == nil || !hex64.MatchString(x.Hash) || !hex64.MatchString(x.CSRF) {
+			return nil, errCorrupt
+		}
+		if _, err := safe.ParseKeyName(x.Key); err != nil {
+			return nil, errCorrupt
+		}
+		if x.Expires.After(now()) {
+			st.byID[x.Hash] = x
+		}
+	}
+	return st, nil
+}
+
+func (st *sessionStore) saveLocked() error {
+	f := sessionFile{Version: 1, Sessions: []*session{}}
+	for _, x := range st.byID {
+		f.Sessions = append(f.Sessions, x)
+	}
+	sort.Slice(f.Sessions, func(i, j int) bool { return f.Sessions[i].Created.Before(f.Sessions[j].Created) })
+	return writeJSONFile(st.path, f)
+}
+
+func hashCookie(v string) string {
+	h := sha256.Sum256([]byte(v))
+	return hex.EncodeToString(h[:])
+}
+
+// create makes a session for key; it returns the cookie value.
+func (st *sessionStore) create(key string) (string, *session, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	now := st.now()
+	for h, x := range st.byID {
+		if !x.Expires.After(now) {
+			delete(st.byID, h)
+		}
+	}
+	for len(st.byID) >= maxSessions { // drop the oldest
+		var oldest *session
+		for _, x := range st.byID {
+			if oldest == nil || x.Created.Before(oldest.Created) {
+				oldest = x
+			}
+		}
+		delete(st.byID, oldest.Hash)
+	}
+	v := randomHex(32)
+	x := &session{Hash: hashCookie(v), CSRF: randomHex(32), Key: key, Created: now, Expires: now.Add(sessionLife)}
+	st.byID[x.Hash] = x
+	if err := st.saveLocked(); err != nil {
+		delete(st.byID, x.Hash)
+		return "", nil, err
+	}
+	return v, x, nil
+}
+
+func (st *sessionStore) lookup(v string) *session {
+	if !hex64.MatchString(v) {
+		return nil
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	x, ok := st.byID[hashCookie(v)]
+	if !ok || !x.Expires.After(st.now()) {
+		return nil
+	}
+	return x
+}
+
+func (st *sessionStore) delete(hash string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	delete(st.byID, hash)
+	st.saveLocked()
+}
+
+// sessionFor is the request's session, or nil. Exactly one cookie of the
+// hub's name is accepted.
+func (s *Server) sessionFor(r *http.Request) *session {
+	var val string
+	n := 0
+	for _, c := range r.Cookies() {
+		if c.Name == cookieName {
+			val = c.Value
+			n++
+		}
+	}
+	if n != 1 {
+		return nil
+	}
+	return s.sessions.lookup(val)
+}
+
+func setSessionCookie(w http.ResponseWriter, v string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{
+		Name: cookieName, Value: v, Path: "/", MaxAge: maxAge,
+		Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode,
+	})
+}
+
+// ---- login ------------------------------------------------------------------
+
+const (
+	loginLife       = 5 * time.Minute
+	maxPendingLogin = 32
+)
+
+type pendingLogin struct {
+	challenge []byte
+	expires   time.Time
+}
+
+// loginStore holds login challenges in memory: single use, 5 minutes.
+type loginStore struct {
+	mu sync.Mutex
+	m  map[string]pendingLogin
+}
+
+func newLoginStore() *loginStore { return &loginStore{m: map[string]pendingLogin{}} }
+
+// take removes and returns a pending login.
+func (ls *loginStore) take(id string, now time.Time) (pendingLogin, bool) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	p, ok := ls.m[id]
+	delete(ls.m, id)
+	if !ok || now.After(p.expires) {
+		return pendingLogin{}, false
+	}
+	return p, true
+}
+
+func (ls *loginStore) add(id string, p pendingLogin, now time.Time) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	for k, x := range ls.m {
+		if now.After(x.expires) {
+			delete(ls.m, k)
+		}
+	}
+	for len(ls.m) >= maxPendingLogin {
+		var oldest string
+		for k, x := range ls.m {
+			if oldest == "" || x.expires.Before(ls.m[oldest].expires) {
+				oldest = k
+			}
+		}
+		delete(ls.m, oldest)
+	}
+	ls.m[id] = p
+}
+
+// credentialIDs are the enrolled keys' credential ids, base64url.
+func (s *Server) credentialIDs() []string {
+	ids := make([]string, len(s.keys))
+	for i, k := range s.keys {
+		ids[i] = approve.EncodeB64(k.CredentialID)
+	}
+	return ids
+}
+
+func (s *Server) userVerification() string {
+	if s.cfg.RequireUserVerification {
+		return "required"
+	}
+	return "discouraged"
+}
+
+// assertionJSON is an assertion as the pages post it: base64url without
+// padding, as the protocol encodes it.
+type assertionJSON struct {
+	CredentialID      string `json:"credentialId"`
+	AuthenticatorData string `json:"authenticatorData"`
+	ClientDataJSON    string `json:"clientDataJSON"`
+	Signature         string `json:"signature"`
+}
+
+// decode checks the four fields as the server will (approve.ParseAssertion).
+func (a assertionJSON) decode() (approve.Assertion, error) {
+	return approve.ParseAssertion(a.CredentialID, a.AuthenticatorData, a.ClientDataJSON, a.Signature)
+}
+
+func (s *Server) postLoginBegin(w http.ResponseWriter, r *http.Request) {
+	now := s.now()
+	if !s.loginRL.allow(now) {
+		jsonError(w, http.StatusTooManyRequests, "rate")
+		return
+	}
+	id := newID()
+	text := LoginPrefix + randomHex(32)
+	ch := sha256.Sum256([]byte(text))
+	s.logins.add(id, pendingLogin{challenge: ch[:], expires: now.Add(loginLife)}, now)
+	writeJSONResponse(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"id":               id,
+		"challenge":        approve.EncodeB64(ch[:]),
+		"statement":        text, // what the challenge is the SHA-256 of
+		"credentialIds":    s.credentialIDs(),
+		"rpId":             s.cfg.RPID,
+		"userVerification": s.userVerification(),
+		"timeout":          int(loginLife / time.Millisecond),
+	})
+}
+
+func (s *Server) postLoginFinish(w http.ResponseWriter, r *http.Request) {
+	now := s.now()
+	if !s.loginRL.allow(now) {
+		jsonError(w, http.StatusTooManyRequests, "rate")
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+		assertionJSON
+	}
+	if err := readJSON(r, &req); err != nil || !idRe.MatchString(req.ID) {
+		jsonError(w, http.StatusBadRequest, "malformed")
+		return
+	}
+	p, ok := s.logins.take(req.ID, now)
+	if !ok {
+		jsonError(w, http.StatusForbidden, "expired")
+		return
+	}
+	a, err := req.assertionJSON.decode()
+	if err != nil {
+		jsonError(w, http.StatusBadRequest, "malformed")
+		return
+	}
+	key, err := approve.Verify(s.acfg, s.keys, p.challenge, a)
+	if err != nil {
+		s.logf("keisi-hub: login refused: %v", err)
+		jsonError(w, http.StatusForbidden, "refused")
+		return
+	}
+	v, _, err := s.sessions.create(key.Name)
+	if err != nil {
+		s.logf("keisi-hub: cannot save the session: %v", err)
+		jsonError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	s.logf("keisi-hub: login by %s", key.Name)
+	setSessionCookie(w, v, int(sessionLife/time.Second))
+	writeJSONResponse(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) postLogout(w http.ResponseWriter, r *http.Request, sess *session) {
+	s.sessions.delete(sess.Hash)
+	setSessionCookie(w, "", -1)
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+func (s *Server) getLogin(w http.ResponseWriter, r *http.Request) {
+	s.renderScript(w, http.StatusOK, pageLogin, loginView{SignedIn: s.sessionFor(r) != nil})
+}
+
+// ---- enrolment ----------------------------------------------------------------
+
+func (s *Server) getEnroll(w http.ResponseWriter, r *http.Request) {
+	host, err := safe.ParseHost(s.cfg.RPID)
+	if err != nil {
+		s.textError(w, r, 500, "The hub's rpId is not a host name.")
+		return
+	}
+	s.renderScript(w, http.StatusOK, pageEnroll, enrollView{RPID: host, RequireUV: s.cfg.RequireUserVerification})
+}
+
+// postEnrollParse turns what navigator.credentials.create gave into the
+// lines to paste into the NixOS configuration. It stores nothing: a key
+// works only once the operator adds it to the reviewed configuration.
+func (s *Server) postEnrollParse(w http.ResponseWriter, r *http.Request) {
+	if !s.loginRL.allow(s.now()) {
+		jsonError(w, http.StatusTooManyRequests, "rate")
+		return
+	}
+	var req struct {
+		Name              string `json:"name"`
+		CredentialID      string `json:"credentialId"`
+		PublicKey         string `json:"publicKey"`         // SPKI DER (getPublicKey()), or ""
+		AttestationObject string `json:"attestationObject"` // CBOR, when getPublicKey() is missing
+	}
+	if err := readJSON(r, &req); err != nil {
+		jsonError(w, http.StatusBadRequest, "malformed")
+		return
+	}
+	if _, err := safe.ParseKeyName(req.Name); err != nil {
+		jsonError(w, http.StatusBadRequest, "name")
+		return
+	}
+	cred, err := decodeB64Field(req.CredentialID, approve.MaxCredentialIDChars)
+	if err != nil {
+		jsonError(w, http.StatusBadRequest, "credential")
+		return
+	}
+	var pub *ecdsa.PublicKey
+	switch {
+	case req.PublicKey != "":
+		der, err := decodeB64Field(req.PublicKey, 1024)
+		if err != nil {
+			jsonError(w, http.StatusBadRequest, "key")
+			return
+		}
+		k, err := x509.ParsePKIXPublicKey(der)
+		ek, ok := k.(*ecdsa.PublicKey)
+		if err != nil || !ok || ek.Curve != elliptic.P256() {
+			jsonError(w, http.StatusBadRequest, "not-p256")
+			return
+		}
+		pub = ek
+	case req.AttestationObject != "":
+		att, err := decodeB64Field(req.AttestationObject, 16384)
+		if err != nil {
+			jsonError(w, http.StatusBadRequest, "attestation")
+			return
+		}
+		credFromAtt, k, err := parseAttestationObject(att, s.cfg.RPID)
+		if err != nil {
+			jsonError(w, http.StatusBadRequest, "attestation")
+			return
+		}
+		if subtle.ConstantTimeCompare(credFromAtt, cred) != 1 {
+			jsonError(w, http.StatusBadRequest, "credential")
+			return
+		}
+		pub = k
+	default:
+		jsonError(w, http.StatusBadRequest, "key")
+		return
+	}
+	line, err := approve.FormatKey(approve.Key{Name: req.Name, CredentialID: cred, PublicKey: pub})
+	if err != nil {
+		jsonError(w, http.StatusBadRequest, "key")
+		return
+	}
+	// The same line must parse as the servers' keys file does.
+	keys, err := approve.ParseKeys([]byte(line))
+	if err != nil || len(keys) != 1 {
+		jsonError(w, http.StatusBadRequest, "key")
+		return
+	}
+	point, _ := pub.Bytes()
+	nix := `{ name = "` + req.Name + `"; credentialId = "` + approve.EncodeB64(cred) + `"; publicKey = "` + approve.EncodeB64(point) + `"; }`
+	writeJSONResponse(w, http.StatusOK, map[string]any{"ok": true, "nix": nix, "line": line[:len(line)-1]})
+}
+
+var b64FieldRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// decodeB64Field decodes base64url without padding, canonical, non-empty,
+// at most max characters.
+func decodeB64Field(s string, max int) ([]byte, error) {
+	if len(s) == 0 || len(s) > max || !b64FieldRe.MatchString(s) {
+		return nil, errors.New("bad base64url")
+	}
+	b, err := b64.DecodeString(s)
+	if err != nil || len(b) == 0 {
+		return nil, errors.New("bad base64url")
+	}
+	return b, nil
+}
