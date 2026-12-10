@@ -1,10 +1,11 @@
 { pkgs, self, sops-nix }:
 
 # NixOS VM test of the `shiphub` user (keisi.shipHub, modules/ship.nix):
-# keisi-hub's key can ask `live <app>` and deploy a binary only with a valid,
-# current WebAuthn approval by an enrolled key over a statement naming this
-# box, the app, the binary's SHA-256, commit, tag and the live commit it
-# replaces; everything else is refused, before a byte of the binary is read.
+# keisi-hub's key can ask `live <app>` and `nonce <app>`, and deploy a binary
+# only with a valid, current WebAuthn approval by an enrolled key over a
+# statement naming this box, the app, the binary's SHA-256, commit, tag, the
+# live commit it replaces and a nonce this box issued, used once; everything
+# else is refused, before a byte of the binary is read.
 # The `ship` user (keisi.shipKeys) on the same box keeps working as before.
 #
 #   nix build .#checks.x86_64-linux.keisi-ship-hub -L
@@ -54,6 +55,8 @@ let
   rpId = "keisi-hub.test.ts.net";
   origin = "https://keisi-hub.test.ts.net";
 
+  # Records each run (runs), fails with the status in rc (and then leaves
+  # `current` alone), and sleeps if asked.
   stubDeploy = pkgs.writeShellScriptBin "keisi-deploy" ''
     set -eu
     out=/var/lib/keisi-stub
@@ -63,14 +66,20 @@ let
       echo "args=$*"
       echo "sha=$(sha256sum <"$2" | cut -d' ' -f1)"
     } >"$out/last"
+    echo run >>"$out/runs"
     echo "keisi-deploy: stub deployed $1"
-    base=/opt/apps/$1
-    ts=$(date +%Y%m%d-%H%M%S)
-    while [ -e "$base/releases/$ts" ]; do sleep 0.2; ts=$(date +%Y%m%d-%H%M%S); done
-    install -d "$base/releases/$ts"
-    install -m0755 "$2" "$base/releases/$ts/$1"
-    ln -sfn "$base/releases/$ts/$1" "$base/current"
+    rc=$(cat "$out/rc" 2>/dev/null || echo 0)
+    if [ "$rc" = 0 ]; then
+      base=/opt/apps/$1
+      ts=$(date +%Y%m%d-%H%M%S)
+      while [ -e "$base/releases/$ts" ]; do sleep 0.2; ts=$(date +%Y%m%d-%H%M%S); done
+      install -d "$base/releases/$ts"
+      install -m0755 "$2" "$base/releases/$ts/$1"
+      ln -sfn "$base/releases/$ts/$1" "$base/current"
+    fi
     rm -f "$2"
+    if [ -e "$out/sleep" ]; then sleep "$(cat "$out/sleep")"; fi
+    exit "$rc"
   '';
 
   boxModule = apps: { ... }: {
@@ -97,11 +106,16 @@ in
 pkgs.testers.runNixOSTest {
   name = "keisi-ship-hub";
 
+  # box: the ship and shiphub users, user verification required (the
+  # default). hubonly: shiphub only, user verification not required.
   nodes.box = { ... }: {
     imports = [ (boxModule [ "demo" "other" ]) ];
     keisi.shipKeys = [ keys.snakeOilEd25519PublicKey ];
   };
-  nodes.hubonly = boxModule [ "solo" ];
+  nodes.hubonly = { ... }: {
+    imports = [ (boxModule [ "solo" ]) ];
+    keisi.shipHub.requireUserVerification = false;
+  };
 
   testScript = ''
     import re, shlex
@@ -123,6 +137,9 @@ pkgs.testers.runNixOSTest {
     ORIGIN = "${origin}"
     OPTS = "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o BatchMode=yes -o LogLevel=ERROR"
     LIVE_DIR = "/var/lib/keisi-ship-live"
+    NONCES = "/var/lib/keisi-ship-hub/nonces"
+    USED = "/var/lib/keisi-ship-hub/used"
+    NONCE_REFUSED = "keisi-hub-deploy: nonce unknown, expired or already used; nothing deployed"
     COMMIT_A, COMMIT_B, COMMIT_C, COMMIT_D, COMMIT_E = ("a" * 40, "b" * 40, "c" * 40, "d" * 40, "e" * 40)
 
     def ssh(cmd=None, stdin="/dev/null", key="/root/hub_key", user="shiphub", extra="-T", m=box):
@@ -140,11 +157,17 @@ pkgs.testers.runNixOSTest {
     def stub_ran(m=box):
         return m.execute("test -e /var/lib/keisi-stub/last")[0] == 0
 
+    def stub_runs(m=box):
+        return int(m.succeed("cat /var/lib/keisi-stub/runs 2>/dev/null | wc -l").strip())
+
     def no_temp_dirs(m=box):
         m.succeed("! ls -d /var/lib/keisi-ship/upload.* 2>/dev/null")
 
     def now(m=box):
         return int(m.succeed("date +%s").strip())
+
+    def clear_nonces(m=box):
+        m.succeed(f"find {NONCES} -mindepth 1 -maxdepth 1 -name '*.*' -delete")
 
     def live(app, m=box, user="shiphub", key="/root/hub_key"):
         status, out = m.execute(f"ssh {OPTS} -T -i {key} -- {user}@localhost {shlex.quote('live ' + app)} </dev/null 2>/root/live.err")
@@ -152,6 +175,14 @@ pkgs.testers.runNixOSTest {
         assert status == 0 and err == "", (app, status, out, err)
         assert out.endswith("\n") and out.count("\n") == 1, (app, out)
         return out[:-1]
+
+    def get_nonce(app, m=box):
+        status, out = m.execute(f"ssh {OPTS} -T -i /root/hub_key -- shiphub@localhost {shlex.quote('nonce ' + app)} </dev/null 2>/root/nonce.err")
+        err = m.succeed("cat /root/nonce.err")
+        assert status == 0 and err == "", (app, status, out, err)
+        mt = re.fullmatch(f"keisi-nonce {app} ([0-9a-f]{{32}})\n", out)
+        assert mt, out
+        return mt.group(1)
 
     def record(app, m=box):
         return m.succeed(f"cat {LIVE_DIR}/{app}")
@@ -166,20 +197,25 @@ pkgs.testers.runNixOSTest {
         assert record(app, m) == f"{commit} {tag} {words[4]} {current(app, m)} {sha}\n", record(app, m)
         assert m.succeed(f"sha256sum <{current(app, m)} | cut -d' ' -f1").strip() == sha
 
-    def statement(target, app, sha, commit, tag, expect, notafter):
-        return f"keisi-approve-v1 {target} {app} {sha} {commit} {tag} {expect} {notafter}"
+    def statement(target, app, sha, commit, tag, expect, notafter, nonce):
+        return f"keisi-approve-v1 {target} {app} {sha} {commit} {tag} {expect} {notafter} {nonce}"
 
     def assertion(st, key="/root/approval_a", opts="", rp=RP, origin=ORIGIN, m=box):
         out = m.succeed(f"{TS} sign {opts} {key} {shlex.quote(rp)} {shlex.quote(origin)} {shlex.quote(st)}").strip()
         assert len(out.split(" ")) == 4, out
         return out
 
-    def approved(app, sha, commit, tag, expect, notafter=None, signed=None, m=box, target=None, **kw):
-        """A request line; `signed` overrides fields of the statement the key signs."""
+    def approved(app, sha, commit, tag, expect, notafter=None, nonce=None, signed=None, m=box, target=None, **kw):
+        """A request line, with a fresh nonce for app unless one is given;
+        `signed` overrides fields of the statement the key signs."""
         na = notafter if notafter is not None else now(m) + 600
-        s = dict(target=target or m.name, app=app, sha=sha, commit=commit, tag=tag, expect=expect, notafter=na)
+        n = nonce if nonce is not None else get_nonce(app, m)
+        s = dict(target=target or m.name, app=app, sha=sha, commit=commit, tag=tag, expect=expect, notafter=na, nonce=n)
         s.update(signed or {})
-        return f"approved {app} {sha} {commit} {tag} {expect} {na} " + assertion(statement(**s), m=m, **kw)
+        return f"approved {app} {sha} {commit} {tag} {expect} {na} {n} " + assertion(statement(**s), m=m, **kw)
+
+    def fields_of(line):
+        return line.split(" ", 1)[1]
 
     box.succeed("head -c 300000 /dev/urandom >/root/good.bin")
     good_sha = box.succeed("sha256sum </root/good.bin | cut -d' ' -f1").strip()
@@ -188,6 +224,7 @@ pkgs.testers.runNixOSTest {
     box.succeed("cp /root/good.bin /root/bad.bin && printf x >>/root/bad.bin")
     hub_deploy = box.succeed("grep -o '/nix/store/[^ ]*/bin/keisi-hub-deploy' /etc/sudoers").strip().splitlines()[0]
     ship_deploy = box.succeed("grep -o '/nix/store/[^ ]*/bin/keisi-ship-deploy' /etc/sudoers").strip().splitlines()[0]
+    receive_hub = box.succeed("grep -o '/nix/store/[^\"]*/bin/keisi-receive-hub' /etc/ssh/authorized_keys.d/shiphub").strip()
 
     with subtest("sshd forces each user's own command, and the Match blocks are in order"):
         cfg = box.succeed("cat /etc/ssh/sshd_config")
@@ -202,7 +239,7 @@ pkgs.testers.runNixOSTest {
             return {k.lower(): v for k, v in ((l.split(" ", 1) + [""])[:2] for l in out.splitlines())}
         ship_cfg, hub_cfg, deploy_cfg = effective("ship"), effective("shiphub"), effective("deploy")
         assert ship_cfg["forcecommand"].endswith("-keisi-receive/bin/keisi-receive"), ship_cfg["forcecommand"]
-        assert hub_cfg["forcecommand"].endswith("-keisi-receive-hub/bin/keisi-receive-hub"), hub_cfg["forcecommand"]
+        assert hub_cfg["forcecommand"] == receive_hub, hub_cfg["forcecommand"]
         assert deploy_cfg.get("forcecommand", "none") == "none", deploy_cfg.get("forcecommand")
         for c in (ship_cfg, hub_cfg):
             assert c["permittty"] == "no" and c["disableforwarding"] == "yes" and c["allowtcpforwarding"] == "no", c
@@ -226,7 +263,18 @@ pkgs.testers.runNixOSTest {
         assert status != 0 and "keisi-ship" not in out, (status, out)
         status, out = box.execute(f"sudo -u ship /run/wrappers/bin/sudo -n {hub_deploy} demo {good_sha} </root/good.bin 2>&1")
         assert status != 0 and "keisi-hub-deploy" not in out, (status, out)
+        # The verifier's user: no groups but its own, no sudo, no login.
+        assert box.succeed("id -nG shiphub-verify").split() == ["shiphub-verify"]
+        box.fail("sudo -u shiphub-verify /run/wrappers/bin/sudo -n true")
+        assert box.succeed("getent passwd shiphub-verify").strip().endswith("/nologin")
         assert not stub_ran()
+
+    with subtest("the nonce and used directories"):
+        assert box.succeed("stat -c '%U %G %a' /var/lib/keisi-ship-hub").strip() == "root root 755"
+        assert box.succeed(f"stat -c '%U %G %a' {NONCES}").strip() == "shiphub shiphub 700"
+        assert box.succeed(f"stat -c '%U %G %a' {USED}").strip() == "root root 700"
+        box.fail(f"sudo -u shiphub ls {USED}")
+        box.fail("sudo -u shiphub mv /var/lib/keisi-ship-hub/nonces /var/lib/keisi-ship-hub/x")
 
     with subtest("shiphub gets no shell, no pty, no forwarding"):
         refused(None)
@@ -235,7 +283,7 @@ pkgs.testers.runNixOSTest {
         status, out = ssh("id", extra="-tt")
         assert status != 0 and "uid=" not in out, (status, out)
         for cmd in ["id", "/bin/sh -i", "bash", "sudo -n id", "touch /tmp/pwned", "live demo;touch /tmp/pwned",
-                    "live $(touch /tmp/pwned)", "approved `touch /tmp/pwned`"]:
+                    "live $(touch /tmp/pwned)", "approved `touch /tmp/pwned`", "nonce demo;touch /tmp/pwned"]:
             refused(cmd)
         status, out = ssh(None, extra="-W localhost:22")
         assert status != 0 and "SSH-2.0" not in out, (status, out)
@@ -259,6 +307,29 @@ pkgs.testers.runNixOSTest {
         for cmd in ["live", "live nope", "live Demo", "live  demo", "live demo ", "live demo\nid", "live ../demo", "LIVE demo"]:
             refused(cmd)
 
+    with subtest("nonce: as shiphub, no sudo, no stdin; a fresh one each time"):
+        n1, n2 = get_nonce("demo"), get_nonce("demo")
+        assert n1 != n2
+        for n in (n1, n2):
+            assert box.succeed(f"stat -c '%U %a %s %F' {NONCES}/demo.{n}").strip() == "shiphub 600 0 regular empty file"
+        for cmd in ["nonce", "nonce nope", "nonce Demo", "nonce demo x", "nonce  demo", "nonce demo ", "nonce ../demo", "NONCE demo"]:
+            refused(cmd)
+        # Run as shiphub with no new privileges (so sudo cannot work), from
+        # a file it shares its offset with: works, and reads nothing.
+        out = box.succeed(
+            "setsid -w bash -c " + shlex.quote(
+                "exec 3</root/good.bin; "
+                f"SSH_ORIGINAL_COMMAND='nonce demo' setpriv --reuid=shiphub --regid=shiphub --init-groups --no-new-privs {receive_hub} <&3; "
+                "echo rc=$? $(grep ^pos: /proc/$$/fdinfo/3)"))
+        assert re.fullmatch(r"keisi-nonce demo [0-9a-f]{32}\nrc=0 pos: 0\n", out), out
+        out = box.succeed(
+            "setsid -w bash -c " + shlex.quote(
+                "exec 3</root/good.bin; "
+                f"SSH_ORIGINAL_COMMAND='live demo' setpriv --reuid=shiphub --regid=shiphub --init-groups --no-new-privs {receive_hub} <&3; "
+                "echo rc=$? $(grep ^pos: /proc/$$/fdinfo/3)"))
+        assert out == "keisi-live demo none\nrc=0 pos: 0\n", out
+        clear_nonces()
+
     with subtest("the first release goes through the terminal (ship, expect none)"):
         reset_stub()
         status, out = ssh(f"demo {good_sha} {COMMIT_A} v2026.12.09 none", stdin="/root/good.bin", user="ship", key="/root/ship_key")
@@ -273,13 +344,15 @@ pkgs.testers.runNixOSTest {
             assert "terminal" in out, out
             # keisi-hub-deploy refuses it too, if it got there.
             status, out = box.execute(f"sudo -u shiphub /run/wrappers/bin/sudo -n {hub_deploy} " +
-                                      approved("other", good_sha, COMMIT_A, "v2026.12.09", expect).split(" ", 1)[1] + " </root/good.bin 2>&1")
+                                      fields_of(approved("other", good_sha, COMMIT_A, "v2026.12.09", expect)) + " </root/good.bin 2>&1")
             assert status == 2 and "keisi-hub-deploy: refused: bad expect" in out, (status, out)
         assert not stub_ran()
+        clear_nonces()
 
     with subtest("a valid approval deploys and records commit, tag and sha256"):
         reset_stub()
         first = approved("demo", good_sha, COMMIT_B, "v2026.12.10", COMMIT_A)
+        first_nonce = first.split(" ")[7]
         status, out = ssh(first, stdin="/root/good.bin")
         assert status == 0, (status, out)
         assert "keisi-ship: upload verified; deploying" in out and "keisi-deploy: stub deployed demo" in out, out
@@ -288,18 +361,28 @@ pkgs.testers.runNixOSTest {
         assert last["uid"] == "0" and last["sha"] == good_sha, last
         assert_live("demo", COMMIT_B, "v2026.12.10", good_sha)
         box.succeed(f"journalctl -t keisi-hub | grep -q 'demo: approval of {COMMIT_B} v2026.12.10 .* signed by yubikey-a'")
+        # The nonce moved to the root-only directory, and stays recorded there.
+        box.succeed(f"test ! -e {NONCES}/demo.{first_nonce}")
+        assert box.succeed(f"stat -c '%U %s' {USED}/demo.{first_nonce}").strip() == "shiphub 0"
         no_temp_dirs()
 
-    with subtest("the same approval again is refused (76): the live commit moved"):
+    with subtest("the same approval again is refused (77): its nonce is used"):
         reset_stub()
         rec = record("demo")
         status, out = ssh(first, stdin="/root/good.bin")
-        assert status == 76 and f"expected {COMMIT_A}, it is {COMMIT_B}; nothing deployed" in out, (status, out)
+        assert status == 77 and NONCE_REFUSED in out, (status, out)
         assert not stub_ran() and record("demo") == rec
+        # Even if the nonce file reappeared in shiphub's directory.
+        box.succeed(f"sudo -u shiphub touch {NONCES}/demo.{first_nonce}")
+        status, out = ssh(first, stdin="/root/good.bin")
+        assert status == 77 and NONCE_REFUSED in out, (status, out)
+        box.succeed(f"journalctl -t keisi-hub | grep -q 'nonce {first_nonce} was already used'")
+        assert not stub_ran()
+        clear_nonces()
 
-    with subtest("second key, UV clear (not required): deploys"):
+    with subtest("second key: deploys"):
         reset_stub()
-        status, out = ssh(approved("demo", good_sha, COMMIT_C, "v2026.12.11.1", COMMIT_B, key="/root/approval_b", opts="-flags 1"),
+        status, out = ssh(approved("demo", good_sha, COMMIT_C, "v2026.12.11.1", COMMIT_B, key="/root/approval_b"),
                           stdin="/root/good.bin")
         assert status == 0, (status, out)
         assert_live("demo", COMMIT_C, "v2026.12.11.1", good_sha)
@@ -310,7 +393,7 @@ pkgs.testers.runNixOSTest {
     cred_a = "${(toKey approvalA.line).credentialId}"
     assert box.succeed(f"{TS} pubkey /root/approval_a yubikey-a").strip() == "${approvalA.line}"
 
-    with subtest("invalid approvals are refused (77) before the binary is read"):
+    with subtest("invalid approvals are refused (77) before the binary is read, and keep their nonce"):
         rec, cur = record("demo"), current("demo")
         n = now()
         base = dict(app="demo", sha=good_sha, commit=COMMIT_D, tag="v2026.12.12", expect=COMMIT_C)
@@ -322,6 +405,7 @@ pkgs.testers.runNixOSTest {
             ("another tag", dict(signed=dict(tag="v2026.12.13")), "challenge does not match"),
             ("another expect", dict(signed=dict(expect=COMMIT_B)), "challenge does not match"),
             ("another notafter", dict(notafter=n + 600, signed=dict(notafter=n + 601)), "challenge does not match"),
+            ("another nonce", dict(signed=dict(nonce="0" * 32)), "challenge does not match"),
             ("expired", dict(notafter=n - 5), "approval expired"),
             ("notafter too far ahead", dict(notafter=n + 2000), "more than 900 seconds ahead"),
             ("unknown credential", dict(opts="-credid " + "A" * 43), "not an enrolled key"),
@@ -332,7 +416,12 @@ pkgs.testers.runNixOSTest {
             ("origin with a trailing slash", dict(origin=ORIGIN + "/"), "origin does not match"),
             ("wrong rpId", dict(rp="evil.test.ts.net"), "rpId hash does not match"),
             ("UP clear", dict(opts="-flags 4"), "user presence flag not set"),
+            ("UV clear (required by default)", dict(opts="-flags 1"), "user verification flag not set"),
             ("no flags", dict(opts="-flags 0"), "user presence flag not set"),
+            ("BE set (a synced passkey)", dict(opts="-flags 0x0d"), "backup flag set"),
+            ("BS set", dict(opts="-flags 0x15"), "backup flag set"),
+            ("AT set", dict(opts="-flags 0x45"), "attested credential data"),
+            ("ED set without extensions", dict(opts="-flags 0x85"), "does not match its extension flag"),
             ("webauthn.create", dict(opts="-type webauthn.create"), "type is not webauthn.get"),
             ("crossOrigin true", dict(opts="-cross-origin true"), "crossOrigin is not false"),
             ("duplicate challenge", dict(opts="-dup-challenge"), "duplicate member"),
@@ -346,16 +435,60 @@ pkgs.testers.runNixOSTest {
         for name, kw, reason in cases:
             reset_stub()
             req = approved(**base, **kw)
+            nonce = req.split(" ")[7]
             # A damaged upload: had it been read, this would be 97.
             status, out = ssh(req, stdin="/root/bad.bin")
             assert status == 77, (name, status, out)
             assert out.startswith("keisi-approve-verify: ") and reason in out and out.count("\n") == 1, (name, out)
             assert not stub_ran(), name
             assert record("demo") == rec and current("demo") == cur, name
+            # The nonce was not consumed: only a verified approval uses one.
+            box.succeed(f"test -f {NONCES}/demo.{nonce} && test ! -e {USED}/demo.{nonce}")
+            clear_nonces()
         no_temp_dirs()
         box.succeed("journalctl -t keisi-hub | grep -q 'demo: refused an invalid approval'")
 
-    with subtest("stdin is not read before the approval verifies, nor before the expect check"):
+    with subtest("nonces: unknown, for another app, expired, not shiphub's, not a file"):
+        rec = record("demo")
+        reset_stub()
+        status, out = ssh(approved("demo", good_sha, COMMIT_D, "v2026.12.12", COMMIT_C, nonce="0123456789abcdef" * 2), stdin="/root/good.bin")
+        assert status == 77 and NONCE_REFUSED in out, (status, out)
+        # A nonce issued for `other`, in an approval for `demo`.
+        n_other = get_nonce("other")
+        status, out = ssh(approved("demo", good_sha, COMMIT_D, "v2026.12.12", COMMIT_C, nonce=n_other), stdin="/root/good.bin")
+        assert status == 77 and NONCE_REFUSED in out, (status, out)
+        box.succeed(f"test -f {NONCES}/other.{n_other}")
+        # Expired: issued more than 900 seconds ago.
+        n_old = get_nonce("demo")
+        box.succeed(f"touch -d @{now() - 901} {NONCES}/demo.{n_old}")
+        status, out = ssh(approved("demo", good_sha, COMMIT_D, "v2026.12.12", COMMIT_C, nonce=n_old), stdin="/root/good.bin")
+        assert status == 77 and NONCE_REFUSED in out, (status, out)
+        box.succeed(f"journalctl -t keisi-hub | grep -q 'nonce {n_old} expired'")
+        # Issued in the future.
+        n_future = get_nonce("demo")
+        box.succeed(f"touch -d @{now() + 120} {NONCES}/demo.{n_future}")
+        status, out = ssh(approved("demo", good_sha, COMMIT_D, "v2026.12.12", COMMIT_C, nonce=n_future), stdin="/root/good.bin")
+        assert status == 77 and NONCE_REFUSED in out, (status, out)
+        # A file root made there, and a symlink: moved away, not followed.
+        n_root = "1" * 32
+        box.succeed(f"touch {NONCES}/demo.{n_root}")
+        status, out = ssh(approved("demo", good_sha, COMMIT_D, "v2026.12.12", COMMIT_C, nonce=n_root), stdin="/root/good.bin")
+        assert status == 77 and NONCE_REFUSED in out, (status, out)
+        box.succeed(f"journalctl -t keisi-hub | grep -q 'nonce {n_root} is not shiphub'")
+        n_link = "2" * 32
+        box.succeed("cp /etc/hostname /root/hostname.before")
+        box.succeed(f"ln -s /etc/hostname {NONCES}/demo.{n_link}")
+        status, out = ssh(approved("demo", good_sha, COMMIT_D, "v2026.12.12", COMMIT_C, nonce=n_link), stdin="/root/good.bin")
+        assert status == 77 and NONCE_REFUSED in out, (status, out)
+        box.succeed(f"test -L {USED}/demo.{n_link} && cmp /etc/hostname /root/hostname.before")
+        n_dir = "3" * 32
+        box.succeed(f"sudo -u shiphub mkdir {NONCES}/demo.{n_dir}")
+        status, out = ssh(approved("demo", good_sha, COMMIT_D, "v2026.12.12", COMMIT_C, nonce=n_dir), stdin="/root/good.bin")
+        assert status == 77 and NONCE_REFUSED in out, (status, out)
+        assert not stub_ran() and record("demo") == rec
+        clear_nonces()
+
+    with subtest("stdin is not read before the approval verifies and its nonce is consumed"):
         # The same open file as stdin of keisi-hub-deploy (through sudo, no
         # tty): its offset afterwards is how much was read.
         def offset_after(fields):
@@ -364,23 +497,23 @@ pkgs.testers.runNixOSTest {
                     "exec 3</root/good.bin; "
                     f"runuser -u shiphub -- /run/wrappers/bin/sudo -n {hub_deploy} {fields} <&3 >/dev/null 2>&1; "
                     "echo rc=$? $(grep ^pos: /proc/$$/fdinfo/3)"))
-            m = re.fullmatch(r"rc=(\d+) pos: (\d+)\n", out)
-            assert m, out
-            return int(m.group(1)), int(m.group(2))
+            mt = re.fullmatch(r"rc=(\d+) pos: (\d+)\n", out)
+            assert mt, out
+            return int(mt.group(1)), int(mt.group(2))
         reset_stub()
-        fields = approved("demo", good_sha, COMMIT_D, "v2026.12.12", COMMIT_C, opts="-flags 4").split(" ", 1)[1]
-        assert offset_after(fields) == (77, 0)
-        fields = approved("demo", good_sha, COMMIT_D, "v2026.12.12", COMMIT_C, notafter=now() - 1).split(" ", 1)[1]
-        assert offset_after(fields) == (77, 0)
-        fields = approved("demo", good_sha, COMMIT_D, "v2026.12.12", COMMIT_A).split(" ", 1)[1]  # valid, stale expect
-        assert offset_after(fields) == (76, 0)
-        fields = approved("demo", good_sha, COMMIT_D, "v2026.12.12", "-" + COMMIT_C[1:]).split(" ", 1)[1]
-        assert offset_after(fields) == (2, 0)
+        assert offset_after(fields_of(approved("demo", good_sha, COMMIT_D, "v2026.12.12", COMMIT_C, opts="-flags 4"))) == (77, 0)
+        assert offset_after(fields_of(approved("demo", good_sha, COMMIT_D, "v2026.12.12", COMMIT_C, notafter=now() - 1))) == (77, 0)
+        assert offset_after(fields_of(approved("demo", good_sha, COMMIT_D, "v2026.12.12", COMMIT_C, nonce="f" * 32))) == (77, 0)
+        # Valid, but a stale expect: the nonce is consumed, keisi-ship-deploy refuses.
+        stale = fields_of(approved("demo", good_sha, COMMIT_D, "v2026.12.12", COMMIT_A))
+        assert offset_after(stale) == (76, 0)
+        assert offset_after(stale) == (77, 0)
+        assert offset_after(fields_of(approved("demo", good_sha, COMMIT_D, "v2026.12.12", "-" + COMMIT_C[1:]))) == (2, 0)
         assert not stub_ran()
         # The method sees a read: a valid approval reads the whole binary.
-        fields = approved("demo", good_sha, COMMIT_D, "v2026.12.12", COMMIT_C).split(" ", 1)[1]
-        assert offset_after(fields) == (0, 300000)
+        assert offset_after(fields_of(approved("demo", good_sha, COMMIT_D, "v2026.12.12", COMMIT_C))) == (0, 300000)
         assert_live("demo", COMMIT_D, "v2026.12.12", good_sha)
+        clear_nonces()
 
     with subtest("a valid approval with a swapped binary is not deployed (97)"):
         reset_stub()
@@ -399,10 +532,74 @@ pkgs.testers.runNixOSTest {
     with subtest("an approval for another box is refused there (77)"):
         status, out = ssh(approved("demo", good_sha, COMMIT_E, "v2026.12.13", COMMIT_D, target="hubonly"), stdin="/root/good.bin")
         assert status == 77 and "challenge does not match" in out, (status, out)
+        clear_nonces()
+
+    with subtest("replay after a rollback through the ship user: refused (77)"):
+        reset_stub()
+        x = approved("demo", good_sha, COMMIT_E, "v2026.12.13", COMMIT_D)
+        status, out = ssh(x, stdin="/root/good.bin")
+        assert status == 0, (status, out)
+        assert_live("demo", COMMIT_E, "v2026.12.13", good_sha)
+        # The operator rolls back to D from the terminal.
+        status, out = ssh(f"demo {good_sha} {COMMIT_D} v2026.12.12 {COMMIT_E}", stdin="/root/good.bin", user="ship", key="/root/ship_key")
+        assert status == 0, (status, out)
+        assert_live("demo", COMMIT_D, "v2026.12.12", good_sha)
+        # The live commit is the approval's <expect> again; the nonce is not.
+        reset_stub()
+        status, out = ssh(x, stdin="/root/good.bin")
+        assert status == 77 and NONCE_REFUSED in out, (status, out)
+        assert not stub_ran()
+        assert_live("demo", COMMIT_D, "v2026.12.12", good_sha)
+
+    with subtest("replay after a failed deploy: refused (77)"):
+        reset_stub()
+        box.succeed("echo 3 >/var/lib/keisi-stub/rc")
+        y = approved("demo", good_sha, COMMIT_E, "v2026.12.13", COMMIT_D)
+        status, out = ssh(y, stdin="/root/good.bin")
+        assert status == 3 and "keisi-deploy: stub deployed demo" in out and "recorded" not in out, (status, out)
+        assert_live("demo", COMMIT_D, "v2026.12.12", good_sha)
+        box.succeed("rm /var/lib/keisi-stub/rc")
+        for _ in range(2):
+            status, out = ssh(y, stdin="/root/good.bin")
+            assert status == 77 and NONCE_REFUSED in out, (status, out)
+        assert stub_runs() == 1
+        assert_live("demo", COMMIT_D, "v2026.12.12", good_sha)
+
+    with subtest("one approval sent twice at once: exactly one reaches the deploy"):
+        reset_stub()
+        box.succeed("echo 3 >/var/lib/keisi-stub/sleep")
+        z = approved("demo", good_sha, COMMIT_E, "v2026.12.13", COMMIT_D)
+        box.succeed("rm -f /root/cc1.rc /root/cc2.rc")
+        # Both started by one shell, in the background (the driver's shell
+        # does not wait for them), then waited for.
+        box.succeed(
+            "for i in 1 2; do "
+            f"(set +e; ssh {OPTS} -T -i /root/hub_key -- shiphub@localhost {shlex.quote(z)} </root/good.bin >/root/cc$i.out 2>&1; echo $? >/root/cc$i.rc) >/dev/null 2>&1 & "
+            "done")
+        box.wait_until_succeeds("test -s /root/cc1.rc && test -s /root/cc2.rc", timeout=120)
+        rcs = sorted(int(box.succeed(f"cat /root/cc{i}.rc").strip()) for i in (1, 2))
+        outs = box.succeed("cat /root/cc1.out /root/cc2.out")
+        assert rcs == [0, 77] and NONCE_REFUSED in outs, (rcs, outs)
+        assert stub_runs() == 1
+        box.succeed("rm /var/lib/keisi-stub/sleep")
+        assert_live("demo", COMMIT_E, "v2026.12.13", good_sha)
+
+    with subtest("at most 64 unexpired nonces; expired ones are pruned"):
+        clear_nonces()
+        box.succeed(f"for i in $(seq 64); do runuser -u shiphub -- env SSH_ORIGINAL_COMMAND='nonce demo' {receive_hub} </dev/null >/dev/null; done")
+        assert int(box.succeed(f"ls {NONCES} | wc -l").strip()) == 64
+        status, out = ssh("nonce other")
+        assert status == 75 and "64 unexpired nonces exist already" in out and "no nonce issued" in out, (status, out)
+        assert int(box.succeed(f"ls {NONCES} | wc -l").strip()) == 64
+        # Ten of them expire: the next request prunes them and gets one.
+        box.succeed(f"ls {NONCES} | head -n 10 | while read -r f; do touch -d @$(( $(date +%s) - 901 )) {NONCES}/$f; done")
+        get_nonce("other")
+        assert int(box.succeed(f"ls {NONCES} | wc -l").strip()) == 55
+        clear_nonces()
 
     with subtest("malformed requests are refused (2), nothing read or run"):
         reset_stub()
-        good = approved("demo", good_sha, COMMIT_E, "v2026.12.13", COMMIT_D)
+        good = approved("demo", good_sha, COMMIT_A, "v2026.12.15", COMMIT_E)
         w = good.split(" ")
         def with_(i, v):
             x = list(w)
@@ -416,34 +613,39 @@ pkgs.testers.runNixOSTest {
             good + "\nid",
             good + " extra",
             " ".join(w[:-1]),
-            with_(7, w[7] + "="),            # padding
-            with_(10, w[10] + "=="),
-            with_(9, w[9].replace("-", "+").replace("_", "/") + "+"),
-            with_(7, "A" * 1025),            # over-long fields
-            with_(8, "A" * 1025),
-            with_(9, "A" * 2049),
-            with_(10, "A" * 257),
+            " ".join(w[:7] + w[8:]),          # no nonce
+            with_(7, w[7][:31]),             # nonce
+            with_(7, w[7].upper()),
+            with_(7, w[7] + "0"),
+            with_(8, w[8] + "="),            # padding
+            with_(11, w[11] + "=="),
+            with_(10, w[10].replace("-", "+").replace("_", "/") + "+"),
+            with_(8, "A" * 1025),            # over-long fields
+            with_(9, "A" * 1025),
+            with_(10, "A" * 2049),
+            with_(11, "A" * 257),
             with_(1, "demo;id"),             # shell metacharacters
             with_(1, "$(id)"),
-            with_(10, "`id`"),
-            with_(10, w[10] + ";touch /tmp/pwned"),
+            with_(11, "`id`"),
+            with_(11, w[11] + ";touch /tmp/pwned"),
             with_(1, "-demo"),               # leading "-"
             with_(2, "-" + good_sha[1:]),
-            with_(4, "-v2026.12.13"),
-            with_(5, "-" + COMMIT_D[1:]),
+            with_(4, "-v2026.12.15"),
+            with_(5, "-" + COMMIT_E[1:]),
             with_(6, "-" + w[6][1:]),
+            with_(7, "-" + w[7][1:]),
             with_(1, "nope"),
             with_(1, "Demo"),
             with_(2, good_sha.upper()),
-            with_(3, COMMIT_E[:39]),
-            with_(4, "v2026.12.13-rc1"),
+            with_(3, COMMIT_A[:39]),
+            with_(4, "v2026.12.15-rc1"),
             with_(6, "0" + w[6][1:]),        # notafter with a leading zero
             with_(6, w[6] + "0"),
             with_(0, "Approved"),
             with_(0, "approve"),
             # The ship user's requests, sent as shiphub.
             f"demo {good_sha}",
-            f"demo {good_sha} {COMMIT_E} v2026.12.13 {COMMIT_D}",
+            f"demo {good_sha} {COMMIT_A} v2026.12.15 {COMMIT_E}",
             f"live demo {good_sha}",
         ]
         for cmd in malformed:
@@ -451,7 +653,7 @@ pkgs.testers.runNixOSTest {
         # 4097 bytes: too long; 4096 bytes passes keisi-receive-hub (and is
         # then refused by the verifier).
         def long_line(k):
-            return " ".join(w[:7] + ["A" * 1024, "A" * 1024, "A" * k, w[10]])
+            return " ".join(w[:8] + ["A" * 1024, "A" * 1024, "A" * k, w[11]])
         k = 4096 - len(long_line(0))
         assert 0 < k <= 2048, k
         out = refused(long_line(k + 1), stdin="/root/good.bin")
@@ -459,46 +661,51 @@ pkgs.testers.runNixOSTest {
         status, out = ssh(long_line(k), stdin="/root/good.bin")
         assert status in (2, 77) and "keisi-approve-verify: " in out and "keisi-receive-hub" not in out, (status, out)
         # keisi-hub-deploy checks its arguments itself.
-        for args in ["", "demo", " ".join(w[1:-1]), " ".join(w[1:]) + " extra", with_(1, "'demo;id'").split(" ", 1)[1],
-                     with_(5, "none").split(" ", 1)[1], with_(7, "A=").split(" ", 1)[1], with_(1, "nope").split(" ", 1)[1]]:
+        for args in ["", "demo", " ".join(w[1:-1]), " ".join(w[1:]) + " extra", fields_of(with_(1, "'demo;id'")),
+                     fields_of(with_(5, "none")), fields_of(with_(8, "A=")), fields_of(with_(1, "nope")),
+                     fields_of(with_(7, "nonce")), fields_of(with_(8, "A" * 1025)), fields_of(with_(10, "A" * 2049)),
+                     " ".join(w[1:7] + w[8:])]:
             status, out = box.execute(f"sudo -u shiphub /run/wrappers/bin/sudo -n {hub_deploy} {args} </root/good.bin 2>&1")
             assert status == 2 and "keisi-hub-deploy: refused" in out, (args, status, out)
         box.succeed("test ! -e /tmp/pwned")
         assert not stub_ran()
         no_temp_dirs()
+        clear_nonces()
 
-    with subtest("the ship user cannot send an approval"):
+    with subtest("the ship user cannot send an approval or ask for a nonce"):
         reset_stub()
-        refused(approved("demo", good_sha, COMMIT_E, "v2026.12.13", COMMIT_D), prog="keisi-receive",
+        refused(approved("demo", good_sha, COMMIT_A, "v2026.12.15", COMMIT_E), prog="keisi-receive",
                 user="ship", key="/root/ship_key", stdin="/root/good.bin")
+        refused("nonce demo", prog="keisi-receive", user="ship", key="/root/ship_key")
         assert not stub_ran()
+        clear_nonces()
 
     with subtest("the ship path still works after the hub deploys"):
         reset_stub()
-        status, out = ssh(f"demo {good_sha} {COMMIT_E} v2026.12.14 {COMMIT_D}", stdin="/root/good.bin",
+        status, out = ssh(f"demo {good_sha} {COMMIT_A} v2026.12.14 {COMMIT_E}", stdin="/root/good.bin",
                           user="ship", key="/root/ship_key")
-        assert status == 0 and f"keisi-ship: recorded {COMMIT_E} v2026.12.14 as live for demo" in out, (status, out)
-        assert_live("demo", COMMIT_E, "v2026.12.14", good_sha)
+        assert status == 0 and f"keisi-ship: recorded {COMMIT_A} v2026.12.14 as live for demo" in out, (status, out)
+        assert_live("demo", COMMIT_A, "v2026.12.14", good_sha)
         # ... and the hub builds on the ship user's record.
         reset_stub()
-        status, out = ssh(approved("demo", good_sha, COMMIT_A, "v2026.12.15", COMMIT_E), stdin="/root/good.bin")
+        status, out = ssh(approved("demo", good_sha, COMMIT_B, "v2026.12.15", COMMIT_A), stdin="/root/good.bin")
         assert status == 0, (status, out)
-        assert_live("demo", COMMIT_A, "v2026.12.15", good_sha)
+        assert_live("demo", COMMIT_B, "v2026.12.15", good_sha)
         # The legacy two-word request still works for ship (no record: unknown).
         status, out = ssh(f"other {good_sha}", stdin="/root/good.bin", user="ship", key="/root/ship_key")
         assert status == 0 and "recorded" not in out, (status, out)
         assert live("other") == "keisi-live other unknown"
 
-    with subtest("hub only: no ship user, the hub deploys on a record"):
+    with subtest("hub only, user verification not required: no ship user, the hub deploys on a record"):
         hubonly.fail("id ship")
-        hubonly.succeed("id shiphub")
+        hubonly.succeed("id shiphub && id shiphub-verify")
         assert "ship" not in hubonly.succeed("ls /etc/ssh/authorized_keys.d").split()
         assert "Match User ship\n" not in hubonly.succeed("cat /etc/ssh/sshd_config")
-        hubonly.succeed("test -d /var/lib/keisi-ship && test -d /var/lib/keisi-ship-live")
+        hubonly.succeed("test -d /var/lib/keisi-ship && test -d /var/lib/keisi-ship-live && test -d /var/lib/keisi-ship-hub/used")
         hubonly.succeed("head -c 1000 /dev/urandom >/root/solo.bin")
         solo_sha = hubonly.succeed("sha256sum </root/solo.bin | cut -d' ' -f1").strip()
         assert live("solo", m=hubonly) == "keisi-live solo none"
-        out = refused(approved("solo", solo_sha, COMMIT_A, "v2026.12.09", "none", m=hubonly), stdin="/root/solo.bin", m=hubonly)
+        refused(approved("solo", solo_sha, COMMIT_A, "v2026.12.09", "none", m=hubonly), stdin="/root/solo.bin", m=hubonly)
         # A release and its record, put there by root (as an operator would
         # after a manual first deploy).
         rel = "/opt/apps/solo/releases/20260101-000000/solo"
@@ -510,12 +717,27 @@ pkgs.testers.runNixOSTest {
         # Signed for `box`: refused here.
         status, out = ssh(approved("solo", solo_sha, COMMIT_B, "v2026.12.10", COMMIT_A, m=hubonly, target="box"),
                           stdin="/root/solo.bin", m=hubonly)
-        assert status == 77, (status, out)
-        status, out = ssh(approved("solo", solo_sha, COMMIT_B, "v2026.12.10", COMMIT_A, m=hubonly), stdin="/root/solo.bin", m=hubonly)
+        assert status == 77 and "challenge does not match" in out, (status, out)
+        # A synced passkey is refused here too.
+        status, out = ssh(approved("solo", solo_sha, COMMIT_B, "v2026.12.10", COMMIT_A, m=hubonly, opts="-flags 0x0d"),
+                          stdin="/root/solo.bin", m=hubonly)
+        assert status == 77 and "backup flag set" in out, (status, out)
+        # UV clear: accepted on this box.
+        status, out = ssh(approved("solo", solo_sha, COMMIT_B, "v2026.12.10", COMMIT_A, m=hubonly, opts="-flags 1"),
+                          stdin="/root/solo.bin", m=hubonly)
         assert status == 0 and f"keisi-ship: recorded {COMMIT_B} v2026.12.10 as live for solo" in out, (status, out)
         assert_live("solo", COMMIT_B, "v2026.12.10", solo_sha, m=hubonly)
         listing = hubonly.succeed("sudo -u shiphub /run/wrappers/bin/sudo -n -l")
         assert [l for l in listing.splitlines() if "NOPASSWD" in l][0].strip().endswith("/bin/keisi-hub-deploy"), listing
+
+    with subtest("an approval that cannot be checked is refused (78), its nonce kept"):
+        # Without its user, keisi-approve-verify cannot run.
+        hubonly.succeed("userdel shiphub-verify")
+        req = approved("solo", solo_sha, COMMIT_C, "v2026.12.11", COMMIT_B, m=hubonly)
+        status, out = ssh(req, stdin="/root/solo.bin", m=hubonly)
+        assert status == 78 and "keisi-hub-deploy: the approval could not be checked; nothing deployed" in out, (status, out)
+        hubonly.succeed(f"test -f {NONCES}/solo.{req.split(' ')[7]}")
+        assert_live("solo", COMMIT_B, "v2026.12.10", solo_sha, m=hubonly)
 
     with subtest("the Match block forces keisi-receive-hub even for a key without restrict"):
         box.succeed(
@@ -526,6 +748,6 @@ pkgs.testers.runNixOSTest {
         refused("id", key="/root/admin_key")
         status, out = ssh("id", key="/root/admin_key", extra="-tt")
         assert status != 0 and "uid=" not in out, (status, out)
-        assert live("demo", key="/root/admin_key").startswith(f"keisi-live demo {COMMIT_A} ")
+        assert live("demo", key="/root/admin_key").startswith(f"keisi-live demo {COMMIT_B} ")
   '';
 }
