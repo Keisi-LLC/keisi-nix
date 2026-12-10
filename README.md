@@ -254,8 +254,8 @@ The hub runs on its own small host on the tailnet (import
 `nixosModules.hub` there, not `base`/`apps`). From a phone, at
 `https://<hostName>`:
 
-1. **Sign in** with a security key (WebAuthn, the same enrolled keys as the
-   servers). The login challenge is SHA-256 of
+1. **Sign in** with a hardware security key and its PIN (WebAuthn, the
+   same enrolled keys as the servers; synced passkeys are refused). The login challenge is SHA-256 of
    `keisi-hub-login-v1 <random>`; an approval's is SHA-256 of a
    `keisi-approve-v1 ...` statement, so neither assertion can stand for the
    other. Sessions last 30 days (`__Host-` cookie, CSRF token on every
@@ -270,11 +270,22 @@ The hub runs on its own small host on the tailnet (import
    only on pages that run no script (a CSP with no `script-src`).
 4. **Approve**: with every item marked, the hub checks again that the tag
    has not moved and the server still runs the reviewed base, downloads the
-   build and hashes it, and shows the exact statement the key will sign.
-   The tap on *Approve* asks the key; the hub sends the request line (as one
+   build and hashes it, and only then asks the server for a nonce
+   (`nonce <app>`), so a refusal before that uses none up. It shows the
+   exact statement the key will sign, nonce included. The tap on *Approve*
+   asks the key (and its PIN); the hub sends the request line (as one
    argument after `--`) and the binary to `shiphub`, whose keisi-hub-deploy
-   checks the signature itself. The job page shows the server's output and
-   the outcome in keisi-ship's words.
+   checks the signature and consumes the nonce itself. The job page shows
+   the server's output and the outcome in keisi-ship's words. The server
+   accepts each nonce once, whether or not the deploy works: after any
+   attempt, prepare again (a new nonce, a new touch).
+
+The hub adds no guarantee of its own beyond the one above: it is trusted
+for what the operator is shown, and a compromised hub VM can show an
+honest-looking review and get the touch for its own binary. Its own
+checks (login and approval assertions domain-separated and single-use,
+repo text kept off pages that run scripts, marks bound to content) make an
+honest hub hard to misuse; they do not protect against a compromised one.
 
 ```nix
 imports = [ keisi-nix.nixosModules.hub ];
@@ -291,10 +302,12 @@ services.keisi-hub = {
 ```
 
 Each server needs `keisi.shipHub` with the hub's public ssh key, the same
-`approvalKeys`, `rpId = hostName` and `origin = "https://<hostName>"`. To
-enroll a key, open `https://<hostName>/enroll` (no sign-in needed): it
-prints the `approvalKeys` entry to add to the configuration; nothing at run
-time can add a key. State is in `/var/lib/keisi-hub` (0700): sessions (as
+`approvalKeys`, `rpId = hostName`, `origin = "https://<hostName>"` and the
+same `requireUserVerification` (true by default on both). To enroll a key,
+set a PIN on it, then open `https://<hostName>/enroll` (no sign-in
+needed): it prints the `approvalKeys` entry to add to the configuration,
+and refuses a synced passkey (BE or BS set), which the servers would refuse
+at approval time; nothing at run time can add a key. State is in `/var/lib/keisi-hub` (0700): sessions (as
 hashes), reviews and marks, jobs and their output, `history.jsonl`, push
 subscriptions. The binary is deleted when its job ends. If the hub stops
 during a deploy, the job is recorded as *outcome unknown: check the
