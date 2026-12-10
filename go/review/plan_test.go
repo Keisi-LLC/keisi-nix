@@ -1009,3 +1009,34 @@ func TestRangeTagsPages(t *testing.T) {
 		t.Fatalf("past the page cap: %v", rv.RangeTagsListed)
 	}
 }
+
+// MaxDiffLines: a diff of more lines (counted after Scrub, continuation
+// lines included) is refused before it is split.
+func TestPlanMaxDiffLines(t *testing.T) {
+	name := "compare_" + BASE_SHA + "..." + SHA + ".diff"
+	for _, tc := range []struct {
+		body string
+		max  int
+		ok   bool
+	}{
+		{strings.Repeat("x\n", 10), 10, true},
+		{strings.Repeat("x\n", 11), 10, false},
+		{strings.Repeat("x\n", 9) + "x", 10, true},
+		{strings.Repeat("x\n", 10) + "x", 10, false},
+		// One 450-character line is three after wrapping.
+		{strings.Repeat("y", 450) + "\n", 2, false},
+		{strings.Repeat("y", 450) + "\n", 3, true},
+		{strings.Repeat("x\n", 1000), 0, true},
+	} {
+		f := newCase(t, "", "")
+		f.set(name, tc.body)
+		rv, err := plan(t, f, "sharedgrove", TAG, "keisi-ovh", liveBase, PlanOptions{MaxDiffLines: tc.max})
+		if tc.ok {
+			if err != nil || rv.Diff == nil {
+				t.Errorf("%d lines max %d: %v", strings.Count(tc.body, "\n"), tc.max, err)
+			}
+			continue
+		}
+		wantCode(t, err, CodeDiffTooLong, "too large for the hub; use keisi-ship")
+	}
+}

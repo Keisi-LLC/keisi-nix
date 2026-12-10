@@ -350,6 +350,17 @@ in
         # the deploy is cancelled and recorded as "outcome unknown".
         TimeoutStopSec = 120;
         KillMode = "mixed";
+        # Resources. The largest thing the hub holds is a review: a full diff
+        # of at most 16 MiB and 200000 lines (larger is refused), stored as
+        # at most 128 MiB of JSON, which each review page reads and decodes
+        # (roughly 300 MiB at the worst for one request). 1 GiB is three such
+        # requests at once and the rest of the hub; past it the kernel kills
+        # the hub, which restarts. GOMEMLIMIT makes Go collect garbage harder
+        # well before that. Tasks: Go's threads, plus one ssh per server
+        # being asked something (the poller, a prepare, a deploy).
+        MemoryMax = "1G";
+        Environment = [ "GOMEMLIMIT=768MiB" ];
+        TasksMax = 128;
 
         NoNewPrivileges = true;
         CapabilityBoundingSet = "";

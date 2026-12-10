@@ -20,6 +20,10 @@ type PlanOptions struct {
 	// operator read the release on GitHub) and show it; the Review records
 	// it, and what was not shown, in AllowLarge and NotShown.
 	AllowLarge bool
+	// MaxDiffLines, if not 0, refuses a full diff of more lines than this
+	// (CodeDiffTooLong), counted before it is split: the hub keeps the whole
+	// diff, in memory and on disk, where keisi-ship pages it.
+	MaxDiffLines int
 }
 
 // Review is everything a keisi-ship run shows before its confirmation
@@ -177,7 +181,7 @@ func (r *Reviewer) Plan(ctx context.Context, app, target, tag string, live LiveS
 	}
 
 	// The full diff, for the per-file pages.
-	rv.Diff, err = r.FullDiff(ctx, repo, rv.Base, sha)
+	rv.Diff, err = r.fullDiff(ctx, repo, rv.Base, sha, o.MaxDiffLines)
 	if err != nil {
 		return nil, err
 	}

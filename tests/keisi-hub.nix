@@ -403,6 +403,8 @@ pkgs.testers.runNixOSTest {
         cfgfile = hub.succeed("systemctl show -p ExecStart keisi-hub | grep -o '/nix/store/[^ ]*keisi-hub.json'").strip()
         hub.fail(f"grep -q {shlex.quote('${token}')} {cfgfile}")
         print(hub.succeed("systemd-analyze security keisi-hub.service | tail -1"))
+        limits = hub.succeed("systemctl show -p MemoryMax -p TasksMax -p Environment keisi-hub.service")
+        assert "MemoryMax=1073741824" in limits and "TasksMax=128" in limits and "GOMEMLIMIT=768MiB" in limits, limits
 
     # Last: it spends this node's /login/begin budget.
     with subtest("rate limits are per client; a forged X-Forwarded-For gets no fresh budget"):

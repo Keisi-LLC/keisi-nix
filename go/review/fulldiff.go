@@ -1,6 +1,7 @@
 package review
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -79,6 +80,12 @@ func (f *DiffFile) Size() string {
 // here" and carries on, this returns CodeDiffUnavailable; an empty diff is
 // not an error (Lines 0, no files).
 func (r *Reviewer) FullDiff(ctx context.Context, repo, base, head string) (*Diff, error) {
+	return r.fullDiff(ctx, repo, base, head, 0)
+}
+
+// fullDiff is FullDiff, refusing more than maxLines lines (0: no cap),
+// counted in the scrubbed diff before it is split.
+func (r *Reviewer) fullDiff(ctx context.Context, repo, base, head string, maxLines int) (*Diff, error) {
 	if !ValidSHA(base) || !ValidSHA(head) {
 		return nil, refuse(CodeBadSHA, "a diff needs two full 40-character lowercase commit SHAs")
 	}
@@ -90,7 +97,18 @@ func (r *Reviewer) FullDiff(ctx context.Context, repo, base, head string) (*Diff
 		}
 		return nil, refuseErr(CodeDiffUnavailable, err, "%s; read it at https://github.com/%s/compare/%s...%s; %s", msg, repo, base, head, terminalOnly)
 	}
-	return SplitDiff(Scrub(raw, "| ", true)), nil
+	scrubbed := Scrub(raw, "| ", true)
+	raw = nil
+	if maxLines > 0 {
+		n := bytes.Count(scrubbed, []byte{'\n'})
+		if len(scrubbed) > 0 && scrubbed[len(scrubbed)-1] != '\n' {
+			n++
+		}
+		if n > maxLines {
+			return nil, refuse(CodeDiffTooLong, "the full diff has %d lines, more than %d: too large for the hub; use keisi-ship", n, maxLines)
+		}
+	}
+	return SplitDiff(scrubbed), nil
 }
 
 // SplitDiff splits a scrubbed diff (Scrub(raw, "| ", true)) into files and

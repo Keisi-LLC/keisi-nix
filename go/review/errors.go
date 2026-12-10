@@ -35,6 +35,7 @@ const (
 	CodeTooLarge         Code = "too-large"          // 560-565, 505-520, 1217-1221
 	CodeSensitiveFailed  Code = "sensitive-failed"   // 412-418 (cannot read blob), 490-491, 484
 	CodeDiffUnavailable  Code = "diff-unavailable"   // hub only: 633-647 (keisi-ship goes on)
+	CodeDiffTooLong      Code = "diff-too-long"      // hub only: PlanOptions.MaxDiffLines (keisi-ship makes no page past PAGE_MAX_LINES)
 	CodeNoWorkflow       Code = "no-workflow"        // 1243-1250
 	CodeNoRun            Code = "no-run"             // 1253-1261, 1266
 	CodeNoArtifact       Code = "no-artifact"        // 1267-1274

@@ -1409,3 +1409,33 @@ func TestDamagedReviewIsSkipped(t *testing.T) {
 		t.Fatalf("reported %d times: %v", n, e.s.problemList())
 	}
 }
+
+// A review the hub could not read back, or one with a diff past
+// keisi-ship's page limit, is refused and never stored.
+func TestReviewSizeCaps(t *testing.T) {
+	e := newEnv(t)
+	c := e.login()
+	reviews := func() int {
+		ents, _ := os.ReadDir(filepath.Join(e.cfg.StateDir, "reviews"))
+		return len(ents)
+	}
+	e.gh.EditDiff(func(d string) string { return d + strings.Repeat(" x\n", review.PageMaxLines) })
+	r := c.form("/review", url.Values{"app": {testApp}, "target": {testTarget}, "tag": {fakegithub.ReleaseTag}})
+	if r.Code != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "too large for the hub; use keisi-ship") || reviews() != 0 {
+		t.Fatalf("a diff over %d lines: %d %s", review.PageMaxLines, r.Code, r.Body)
+	}
+	e.gh.EditDiff(nil)
+
+	old := maxReviewFile
+	t.Cleanup(func() { maxReviewFile = old })
+	maxReviewFile = 4096
+	r = c.form("/review", url.Values{"app": {testApp}, "target": {testTarget}, "tag": {fakegithub.ReleaseTag}})
+	if r.Code != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "too large for the hub; use keisi-ship") || reviews() != 0 {
+		t.Fatalf("a review over the read cap: %d %s", r.Code, r.Body)
+	}
+	maxReviewFile = old
+	c.openReview(fakegithub.ReleaseTag)
+	if reviews() != 1 {
+		t.Fatal("no review stored")
+	}
+}

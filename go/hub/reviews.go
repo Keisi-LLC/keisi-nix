@@ -27,10 +27,16 @@ import (
 //	dl-<hex>/     the downloaded artifact of that approval
 
 const (
-	maxReviewFile = 128 << 20
-	maxSmallFile  = 1 << 20
-	reviewMaxAge  = 14 * 24 * time.Hour
+	maxSmallFile = 1 << 20
+	reviewMaxAge = 14 * 24 * time.Hour
 )
+
+// maxReviewFile caps review.json, read and written alike: a review that
+// would be larger is refused, never stored. (A variable for tests.)
+var maxReviewFile = 128 << 20
+
+// errReviewTooLarge: the review's JSON is over maxReviewFile.
+var errReviewTooLarge = errors.New("the review is too large for the hub")
 
 type reviewMeta struct {
 	Version     int       `json:"version"`
@@ -82,7 +88,7 @@ func (s *Server) loadReview(id string) (*loadedReview, error) {
 	if err := readJSONFile(filepath.Join(dir, "meta.json"), maxSmallFile, &meta); err != nil {
 		return nil, err
 	}
-	data, err := readCapped(filepath.Join(dir, "review.json"), maxReviewFile)
+	data, err := readCapped(filepath.Join(dir, "review.json"), int64(maxReviewFile))
 	if err != nil {
 		return nil, err
 	}
@@ -275,7 +281,7 @@ func (s *Server) postReview(w http.ResponseWriter, r *http.Request, sess *sessio
 			}
 		}
 	}
-	rv, err := s.rev.Plan(ctx, app, target, tag, live, review.PlanOptions{AllowLarge: s.cfg.AllowLarge})
+	rv, err := s.rev.Plan(ctx, app, target, tag, live, review.PlanOptions{AllowLarge: s.cfg.AllowLarge, MaxDiffLines: review.PageMaxLines})
 	if err != nil {
 		refused(err)
 		return
@@ -285,6 +291,12 @@ func (s *Server) postReview(w http.ResponseWriter, r *http.Request, sess *sessio
 		return
 	}
 	id, err := s.storeReview(rv)
+	if errors.Is(err, errReviewTooLarge) {
+		s.renderText(w, http.StatusUnprocessableEntity, pageRefused, refusedView{textCommon: textCommon{CSRF: sess.CSRF},
+			App: app, Target: target, Tag: tag, Code: "too-large",
+			Message: "This review is larger than the hub stores (" + strconv.Itoa(maxReviewFile>>20) + " MiB): too large for the hub; use keisi-ship."})
+		return
+	}
 	if err != nil {
 		s.logf("keisi-hub: cannot store a review: %v", err)
 		s.textError(w, r, 500, "The review could not be saved on the hub.")
@@ -308,10 +320,12 @@ func (s *Server) storeReview(rv *review.Review) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	fp, err := rv.Fingerprint()
-	if err != nil {
-		return "", err
+	// What loadReview could not read back is not written.
+	if len(data) > maxReviewFile {
+		return "", errReviewTooLarge
 	}
+	sum := sha256.Sum256(data) // rv.Fingerprint(), without a second Marshal
+	fp := hex.EncodeToString(sum[:])
 	id := newID()
 	dir := s.reviewDir(id)
 	if err := os.Mkdir(dir, 0o700); err != nil {
