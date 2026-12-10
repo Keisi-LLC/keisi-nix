@@ -36,7 +36,7 @@ const (
 	SensMaxLines  = 4000     // SENS_MAX_LINES: patch lines shown for them, in all
 	SensMaxBytes  = 1048576  // SENS_MAX_BYTES: a larger sensitive file is not diffed
 	DiffMaxBytes  = 16777216 // DIFF_MAX_BYTES: a larger full diff is not shown
-	PageMaxLines  = 200000   // PAGE_MAX_LINES: keisi-ship makes no page past this (reported, not enforced here)
+	PageMaxLines  = 200000   // PAGE_MAX_LINES: keisi-ship makes no page past this (the hub refuses past it: PlanOptions.MaxDiffLines)
 	MaxJSONBytes  = 64 << 20 // any API reply
 	MaxBlobCount  = 256 << 20
 	MaxGoModBytes = 16 << 20

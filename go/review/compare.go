@@ -221,7 +221,7 @@ func parseCompare(b []byte) (*Comparison, error) {
 		c.FilesListed = len(*rep.Files)
 	}
 	// lines 560-565
-	if c.FilesListed >= 300 {
+	if c.FilesListed >= CompareMaxFiles {
 		c.Truncated = fmt.Sprintf("GitHub lists at most 300 changed files and this comparison has %d", c.FilesListed)
 	}
 	if c.CommitsListed < c.AheadBy {
@@ -241,20 +241,26 @@ var tagRE = regexp.MustCompile(`^v[0-9]{4}[.][0-9]{2}[.][0-9]{2}(?:[.][0-9]{1,3}
 // tags on the commits the comparison listed, for information only (anyone
 // with push access can create, move or delete tags). ok is false when the
 // tags cannot be listed ("(could not list tags)"), which is not a refusal.
+//
+// Unlike keisi-ship, which reads one page of git/matching-refs/tags/v, every
+// page is read (ListTagRefs).
 func (r *Reviewer) RangeTags(ctx context.Context, repo, releaseTag string, c *Comparison) (tags []string, ok bool) {
-	b, err := r.gh.Get(ctx, repo, "git/matching-refs/tags/v", mediaJSON, MaxJSONBytes)
+	raws, err := ListTagRefs(ctx, r.gh, repo)
 	if err != nil {
 		return nil, false
 	}
-	var refs []struct {
+	type refEnt struct {
 		Ref    *string `json:"ref"`
 		Object *struct {
 			Type json.RawMessage `json:"type"`
 			SHA  json.RawMessage `json:"sha"`
 		} `json:"object"`
 	}
-	if decode(b, &refs) != nil {
-		return nil, false
+	refs := make([]refEnt, len(raws))
+	for i, raw := range raws {
+		if decode(raw, &refs[i]) != nil {
+			return nil, false
+		}
 	}
 	type ent struct{ line, t, typ, sha string }
 	var list []ent
@@ -305,6 +311,50 @@ func (r *Reviewer) RangeTags(ctx context.Context, repo, releaseTag string, c *Co
 		}
 	}
 	return tags, true
+}
+
+// CompareMaxFiles is the most files GitHub's comparison lists: a list this
+// long may be cut.
+const CompareMaxFiles = 300
+
+// Tag listing pages: TagPageSize refs a page, at most TagMaxPages pages.
+const (
+	TagPageSize = 100
+	TagMaxPages = 50
+)
+
+// ListTagRefs is every entry of git/matching-refs/tags/v, page by page
+// (per_page=TagPageSize&page=1, 2, ...), each entry as GitHub sent it. It
+// stops at a page shorter than TagPageSize, or one that adds no entry not
+// already seen (an API that ignores the page number); more than TagMaxPages
+// pages is an error, as is any page that fails or is not a JSON array. It
+// builds each page's URL itself: it follows no URL GitHub sends.
+func ListTagRefs(ctx context.Context, gh GitHub, repo string) ([]json.RawMessage, error) {
+	var all []json.RawMessage
+	seen := map[string]bool{}
+	for page := 1; page <= TagMaxPages; page++ {
+		rel := "git/matching-refs/tags/v?per_page=" + strconv.Itoa(TagPageSize) + "&page=" + strconv.Itoa(page)
+		b, err := gh.Get(ctx, repo, rel, mediaJSON, MaxJSONBytes)
+		if err != nil {
+			return nil, err
+		}
+		var items []json.RawMessage
+		if err := decode(b, &items); err != nil || items == nil {
+			return nil, decodeError("the tag listing is not a JSON array")
+		}
+		fresh := 0
+		for _, it := range items {
+			if k := string(it); !seen[k] {
+				seen[k] = true
+				all = append(all, it)
+				fresh++
+			}
+		}
+		if len(items) < TagPageSize || fresh == 0 {
+			return all, nil
+		}
+	}
+	return nil, fmt.Errorf("more than %d pages of tags", TagMaxPages)
 }
 
 // jqInterp is "\(.)" of a JSON value that is a string or null (what GitHub

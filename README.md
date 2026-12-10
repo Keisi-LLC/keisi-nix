@@ -27,6 +27,9 @@ can pin it. Lives here only as the authoring home.
 | `checks.<sys>.keisi-ship` | NixOS VM test of the `ship` user (`nix flake check`; needs KVM) |
 | `checks.<sys>.keisi-ship-hub` | NixOS VM test of the `shiphub` user: nonces, approved deploys, replays, every refusal, and the `ship` user beside it (needs KVM) |
 | `checks.<sys>.keisi-ship-hub-guard` | `keisi.shipHub` refuses bad configurations (evaluation, and `check-keys` on a point off the curve) |
+| `nixosModules.hub` | `services.keisi-hub` (`modules/hub.nix`) — keisi-hub itself, on its own host: the phone web app that reviews a build and approves its deploy with a security key; behind Caddy with a Tailscale certificate |
+| `packages.<sys>.keisi-hub` | the hub (`go/hub`, `go/cmd/keisi-hub`); its build runs the unit tests of every package it is made from |
+| `checks.<sys>.keisi-hub` | NixOS VM test of keisi-hub end to end: sign-in, review, marks, approval and a real `shiphub` deploy over ssh, with a fake GitHub over TLS (needs KVM) |
 | `packages.<sys>.keisi-approve-verify` | checks a keisi-hub approval on a box (`go/approve`); `keisi-approve-testsign` is its test-only signer |
 | `checks.<sys>.staging-access` | NixOS VM test of a tailnet-only staging box: firewall, `restrictedClients` and the prodcopy flags, Mailpit's password and relay |
 | `checks.<sys>.keisi-stage` | NixOS VM test of `keisi.stagingCopy` (needs KVM) |
@@ -241,9 +244,99 @@ With `keys = [ ]` (the default) nothing changes on the box. A box with only
 the hub cannot make a first release: someone has to ship it from the
 terminal (or write its record as root) before the hub can deploy on it.
 
-A box with only
-the hub cannot make a first release: someone has to ship it from the
-terminal (or write its record as root) before the hub can deploy on it.
+### keisi-hub itself (`services.keisi-hub`)
+
+The hub runs on its own small host on the tailnet (import
+`nixosModules.hub` there, not `base`/`apps`). From a phone, at
+`https://<hostName>`:
+
+1. **Sign in** with a hardware security key and its PIN (WebAuthn, the
+   same enrolled keys as the servers; synced passkeys are refused). The login challenge is SHA-256 of
+   `keisi-hub-login-v1 <random>`; an approval's is SHA-256 of a
+   `keisi-approve-v1 ...` statement, so neither assertion can stand for the
+   other. Sessions last 30 days (`__Host-` cookie; every POST made with a
+   session carries its CSRF token and is Origin checked). The three public
+   POSTs (`/login/begin`, `/login/finish`, `/enroll/parse`) have no session
+   and so no CSRF token: they have the Origin check and a rate limit per
+   client address (`/login/finish` is not charged: it needs a challenge
+   from `/login/begin`, which is).
+2. **Dashboard**: for each app and server, what the server's record says is
+   live (`live <app>` over ssh) and the newest tag with a finished build
+   (GitHub). A push notification (Web Push; on an iPhone, add the page to
+   the Home Screen first) when a new build is ready.
+3. **Review**: keisi-ship's review (`go/review`): the release commit, the
+   commits, sensitive files in full, then every file, each with a
+   *Reviewed* mark bound to that file's content digest. Repo text is shown
+   only on pages that run no script (a CSP with no `script-src`). A diff
+   of more than 200000 lines, one with lines before its first file, or one
+   whose files are not the files GitHub's comparison lists is refused: use
+   keisi-ship for it.
+4. **Approve**: with every item marked, the hub checks again that the tag
+   has not moved and the server still runs the reviewed base, downloads the
+   build and hashes it, and only then asks the server for a nonce
+   (`nonce <app>`), so a refusal before that uses none up. It shows the
+   exact statement the key will sign, nonce included. The tap on *Approve*
+   asks the key (and its PIN); the hub sends the request line (as one
+   argument after `--`) and the binary to `shiphub`, whose keisi-hub-deploy
+   checks the signature and consumes the nonce itself. The job page shows
+   the server's output and the outcome in keisi-ship's words; it says
+   "live" only when the server's record, asked afterwards, names the
+   commit. Changing a mark after prepare cancels the prepared approval. The
+   server accepts each nonce once, whether or not the deploy works: after
+   any attempt, prepare again (a new nonce, a new touch).
+
+The hub adds no guarantee of its own beyond the one above: it is trusted
+for what the operator is shown, and a compromised hub VM can show an
+honest-looking review and get the touch for its own binary. Its own
+checks (login and approval assertions domain-separated and single-use,
+repo text kept off pages that run scripts, marks bound to content) make an
+honest hub hard to misuse; they do not protect against a compromised one.
+
+What it does not do, by design:
+
+- `/login/begin` gives the enrolled keys' credential ids to any tailnet
+  device that asks (a key without resident credentials needs them to
+  sign).
+- Caddy listens on every address; the firewall rule on
+  `firewallInterface` (`tailscale0` by default) is what keeps 443 to the
+  tailnet, so `firewallInterface = null` exposes the hub on whatever the
+  host's own firewall leaves open.
+
+```nix
+imports = [ keisi-nix.nixosModules.hub ];
+services.tailscale.enable = true;
+services.keisi-hub = {
+  enable = true;
+  hostName = "keisi-hub.taila70b3f.ts.net";        # also the WebAuthn rpId
+  apps.waitlist = { repo = "Keisi-LLC/waitlist"; targets = [ "lcbuild" ]; };
+  targets.lcbuild = { host = "lcbuild"; hostKey = "ssh-ed25519 AAAA..."; };
+  approvalKeys = [ { name = "yubikey-a"; credentialId = "..."; publicKey = "B..."; } ];
+  githubTokenFiles."Keisi-LLC" = config.sops.secrets."keisi-hub/github".path;  # read-only token
+  sshKeyFile = config.sops.secrets."keisi-hub/ssh".path;
+};
+```
+
+**First install.** A security key can only be enrolled on a page served at
+the hub's own origin, so the hub comes first, with no keys:
+
+1. Install the hub with `approvalKeys = [ ]` (evaluation warns). It serves
+   only `/enroll`; `/login` says no key is enrolled, nobody can sign in, and
+   nothing is polled (no ssh to the servers, no GitHub calls).
+2. Set a PIN on each key, open `https://<hostName>/enroll`, and enrol it.
+3. Add the printed entries to `services.keisi-hub.approvalKeys` and to each
+   server's `keisi.shipHub.approvalKeys`, and rebuild both.
+
+Each server needs `keisi.shipHub` with the hub's public ssh key, the same
+`approvalKeys`, `rpId = hostName`, `origin = "https://<hostName>"` and the
+same `requireUserVerification` (true by default on both). To enroll a key,
+set a PIN on it, then open `https://<hostName>/enroll` (no sign-in
+needed): it prints the `approvalKeys` entry to add to the configuration,
+and refuses a synced passkey (BE or BS set), which the servers would refuse
+at approval time; nothing at run time can add a key. State is in `/var/lib/keisi-hub` (0700): sessions (as
+hashes), reviews and marks, jobs and their output, `history.jsonl`, push
+subscriptions. The binary is deleted when its job ends. If the hub stops
+during a deploy, the job is recorded as *outcome unknown: check the
+server*. Logs: `journalctl -u keisi-hub`.
 
 ### Production copies on the staging box (`keisi.stagingCopy`)
 

@@ -17,6 +17,7 @@
       nixosModules = {
         base = import ./modules/base.nix; # ssh/firewall/deploy-user/gc/sops age; keisi.tailnetOnly, keisi.healthcheck
         apps = import ./modules/apps.nix; # the managed app runner (app@ + Caddy) + keisi-ship's `ship` user + Mailpit + opt-in PostgreSQL
+        hub = import ./modules/hub.nix; # keisi-hub: review and approve ships from a phone (its own host; not with base/apps)
       };
 
       # `keisi-nix.lib.mkHost { system; hostName; modules; }` → a nixosSystem.
@@ -29,6 +30,8 @@
         # logins: go/approve), and a software authenticator for tests only.
         keisi-approve-verify = pkgs.callPackage ./pkgs/keisi-approve-verify.nix { };
         keisi-approve-testsign = pkgs.callPackage ./pkgs/keisi-approve-testsign.nix { };
+        # The hub itself (services.keisi-hub, modules/hub.nix).
+        keisi-hub = pkgs.callPackage ./pkgs/keisi-hub.nix { };
       });
 
       # Scaffolds: `nix flake init -t github:<owner>/keisi-nix#app|#infra`
@@ -44,7 +47,8 @@
       };
 
       # `nix flake check`: VM tests (need KVM) of keisi-ship's `ship` user and
-      # keisi-hub's `shiphub` user, of a tailnet-only staging box (firewall,
+      # keisi-hub's `shiphub` user, of keisi-hub itself against those users and
+      # a fake GitHub, of a tailnet-only staging box (firewall,
       # restricted clients, Mailpit) and of keisi.stagingCopy, and
       # keisi.stagingCopy's refusal to evaluate on a production box (evaluation
       # only), and of services.keisi.postgres with keisi-deploy's pre-swap
@@ -53,6 +57,7 @@
         keisi-ship = import ./tests/keisi-ship.nix { inherit pkgs self sops-nix; };
         keisi-ship-hub = import ./tests/keisi-ship-hub.nix { inherit pkgs self sops-nix; };
         keisi-ship-hub-guard = import ./tests/keisi-ship-hub-guard.nix { inherit pkgs self sops-nix nixpkgs; };
+        keisi-hub = import ./tests/keisi-hub.nix { inherit pkgs self sops-nix; };
         staging-access = import ./tests/staging-access.nix { inherit pkgs self sops-nix; };
         keisi-stage = import ./tests/keisi-stage.nix { inherit pkgs self sops-nix; };
         keisi-stage-guard = import ./tests/keisi-stage-guard.nix { inherit pkgs self sops-nix nixpkgs; };

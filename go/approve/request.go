@@ -205,21 +205,34 @@ func ParseFields(f []string) (Request, error) {
 		return Request{}, ErrNonce
 	}
 	r.Nonce = f[6]
-	var a Assertion
-	if a.CredentialID, err = decodeField(f[7], MaxCredentialIDChars); err != nil {
-		return Request{}, ErrCredentialID
-	}
-	if a.AuthenticatorData, err = decodeField(f[8], MaxAuthDataChars); err != nil {
-		return Request{}, ErrAuthDataEncoding
-	}
-	if a.ClientDataJSON, err = decodeField(f[9], MaxClientDataChars); err != nil {
-		return Request{}, ErrClientDataEnc
-	}
-	if a.Signature, err = decodeField(f[10], MaxSignatureChars); err != nil {
-		return Request{}, ErrSignatureEnc
+	a, err := ParseAssertion(f[7], f[8], f[9], f[10])
+	if err != nil {
+		return Request{}, err
 	}
 	r.Assertion = a
 	return r, nil
+}
+
+// ParseAssertion decodes an assertion's four base64url fields (credential
+// id, authenticatorData, clientDataJSON, signature) with exactly the checks
+// ParseFields applies to them: alphabet, length caps, no padding, canonical.
+// keisi-hub uses it for the assertions its pages post.
+func ParseAssertion(credID, authData, clientData, sig string) (Assertion, error) {
+	var a Assertion
+	var err error
+	if a.CredentialID, err = decodeField(credID, MaxCredentialIDChars); err != nil {
+		return Assertion{}, ErrCredentialID
+	}
+	if a.AuthenticatorData, err = decodeField(authData, MaxAuthDataChars); err != nil {
+		return Assertion{}, ErrAuthDataEncoding
+	}
+	if a.ClientDataJSON, err = decodeField(clientData, MaxClientDataChars); err != nil {
+		return Assertion{}, ErrClientDataEnc
+	}
+	if a.Signature, err = decodeField(sig, MaxSignatureChars); err != nil {
+		return Assertion{}, ErrSignatureEnc
+	}
+	return a, nil
 }
 
 // decodeField decodes one base64url field: non-empty, at most max
