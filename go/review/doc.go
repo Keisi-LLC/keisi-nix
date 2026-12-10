@@ -55,6 +55,9 @@
 // type GitHub sends (a count that is not a whole number is an unexpected
 // reply); every reply has a size cap; the artifact entry must be a regular
 // file (keisi-ship finds a symlink entry only by its content not being ELF);
+// a release run counts only if its repository and head repository ids are
+// both numbers and equal (keisi-ship's jq comparison also holds when both
+// are missing, which GitHub never sends);
 // sensitive patches are prefixed "| " (keisi-ship indents them "    | ")
 // and their diff is this package's (UnifiedDiff), not /usr/bin/diff's.
 package review

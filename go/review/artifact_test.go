@@ -121,6 +121,12 @@ func TestArtifactRefusals(t *testing.T) {
 		{"run with no head repository is refused", func(t *testing.T, f *fake) {
 			f.set("actions_workflows_111_runs", runs(strings.Replace(runJSON(501, "push", TAG, SHA, "success", ""), `,"head_repository":{"id":7}`, ``, 1)))
 		}, CodeNoRun, "no successful push run"},
+		{"run with neither repository id is refused", func(t *testing.T, f *fake) {
+			f.set("actions_workflows_111_runs", runs(strings.Replace(runJSON(501, "push", TAG, SHA, "success", ""), `,"repository":{"id":7},"head_repository":{"id":7}`, ``, 1)))
+		}, CodeNoRun, "no successful push run"},
+		{"run with null repository ids is refused", func(t *testing.T, f *fake) {
+			f.set("actions_workflows_111_runs", runs(strings.Replace(runJSON(501, "push", TAG, SHA, "success", ""), `"repository":{"id":7},"head_repository":{"id":7}`, `"repository":{"id":null},"head_repository":null`, 1)))
+		}, CodeNoRun, "no successful push run"},
 		{"bad run id", func(t *testing.T, f *fake) {
 			f.set("actions_workflows_111_runs", runs(strings.Replace(runJSON(501, "push", TAG, SHA, "success", ""), `"id":501`, `"id":"501; x"`, 1)))
 		}, CodeNoRun, "bad run id"},

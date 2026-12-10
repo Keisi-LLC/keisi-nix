@@ -87,7 +87,7 @@ func (r *Reviewer) FindArtifact(ctx context.Context, app, tag, commit string) (A
 			jsonEq(run["event"], "push") && jsonEq(run["status"], "completed") && jsonEq(run["conclusion"], "success") &&
 			jsonEq(run["head_sha"], commit) && jsonEq(run["head_branch"], tag) &&
 			// .head_repository.id == .repository.id: not from a fork.
-			reflect.DeepEqual(field(run["head_repository"], "id"), field(run["repository"], "id"))) {
+			sameRepo(run)) {
 			continue
 		}
 		id, ok := intOf(run["id"])
@@ -160,6 +160,16 @@ func (r *Reviewer) FindArtifact(ctx context.Context, app, tag, commit string) (A
 func jsonEq(v any, want any) bool { return reflect.DeepEqual(v, want) }
 
 // field is .k of an object; null otherwise (jq: .k of null is null).
+// sameRepo: the run's head repository is the repository itself (not a
+// fork). Stricter than keisi-ship's `.head_repository.id == .repository.id`,
+// which also holds when both ids are missing: here both must be whole
+// numbers.
+func sameRepo(run map[string]any) bool {
+	head, ok1 := intOf(field(run["head_repository"], "id"))
+	repo, ok2 := intOf(field(run["repository"], "id"))
+	return ok1 && ok2 && head == repo
+}
+
 func field(v any, k string) any {
 	if m, ok := v.(map[string]any); ok {
 		return m[k]
