@@ -301,6 +301,18 @@ app_run() {
     "$bin" "$sub" "$inner/$app.db"
 }
 
+# regular_db <work dir>: w/<app>.db is a regular file and not a symlink, as
+# the sandbox sees it. Root itself never opens, stats or reads anything in
+# w/ once the app's code has run there (staging-scrub, staging-seed): the
+# app could have left a symlink that means one thing in the sandbox (whose
+# working directory is w/) and another to root. Nothing of the app's runs
+# meanwhile: systemd-run --wait returns once the unit has stopped, and
+# stopping it kills every process left in its cgroup.
+regular_db() {
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  sandboxed check "$1" -- "$BASH" -c '[ -f "$1" ] && [ ! -L "$1" ]' check "$inner/$app.db"
+}
+
 # scrubbed <work dir>: staging-scrub on w/<app>.db. True only if it exits 0
 # and the last line it writes to stdout is exactly `staging-scrub: ok`
 # (compared byte for byte, so a NUL or CR fails it). Each stream is kept to
@@ -397,8 +409,9 @@ integrity_ok() {
 }
 
 # incoming <work dir>: copy w/<app>.db, as apps, to a new
-# /var/lib/apps/<app>/.stage-incoming.* file; prints its path. Root reads the
-# source (in its own directory); apps creates and writes the destination.
+# /var/lib/apps/<app>/.stage-incoming.* file; prints its path. The sandbox
+# reads the source (a regular file, not a symlink) and root only passes the
+# bytes on; apps creates and writes the destination.
 incoming() {
   local dir=$1 dest
   if ! as_apps test -d "$data"; then
@@ -409,8 +422,9 @@ incoming() {
     return 1
   fi
   dest=$(as_apps mktemp "$data/.stage-incoming.XXXXXXXXXX") || return 1
-  # shellcheck disable=SC2016 # expanded by the inner shell
-  if ! as_apps "$BASH" -c 'exec cat >"$1"' copy "$dest" <"$dir/w/$app.db"; then
+  # shellcheck disable=SC2016 # expanded by the inner shells
+  if ! sandboxed copy "$dir" -- "$BASH" -c '[ -f "$1" ] && [ ! -L "$1" ] && exec "$2" -- "$1"' \
+    copy "$inner/$app.db" "$(type -P cat)" | as_apps "$BASH" -c 'exec cat >"$1"' copy "$dest"; then
     as_apps rm -f -- "$dest" || true
     return 1
   fi
@@ -557,6 +571,7 @@ load() {
   rm -f -- "$up"
   say "running $bin staging-scrub (as apps, no network, at most ${scrub_timeout}s)"
   scrubbed "$d" || abort_before_place "staging-scrub failed; the copy is deleted"
+  regular_db "$d" || abort_before_place "staging-scrub left no regular file at the path it was given; the copy is deleted"
   local out
   out=$(settle "$d" 'PRAGMA journal_mode=DELETE;' 'VACUUM;' 'PRAGMA integrity_check;') || out="failed: $out"
   if [ "$out" != "$(printf 'delete\nok')" ]; then
@@ -633,7 +648,7 @@ reset_app() {
     say "$app's live binary ($bin) does not provide staging-seed"
   elif ! quiet app_run "$d" staging-seed; then
     say "staging-seed failed"
-  elif [ ! -f "$d/w/$app.db" ] || [ "$(settle "$d" 'PRAGMA journal_mode=DELETE;' 'PRAGMA integrity_check;')" != "$(printf 'delete\nok')" ]; then
+  elif ! regular_db "$d" || [ "$(settle "$d" 'PRAGMA journal_mode=DELETE;' 'PRAGMA integrity_check;')" != "$(printf 'delete\nok')" ]; then
     say "staging-seed made no sound database at the path it was given"
   else
     seed=1

@@ -132,13 +132,15 @@ let
     {
       from = ''
         # incoming <work dir>: copy w/<app>.db, as apps, to a new
-        # /var/lib/apps/<app>/.stage-incoming.* file; prints its path. Root reads the
-        # source (in its own directory); apps creates and writes the destination.
+        # /var/lib/apps/<app>/.stage-incoming.* file; prints its path. The sandbox
+        # reads the source (a regular file, not a symlink) and root only passes the
+        # bytes on; apps creates and writes the destination.
       '';
       to = ''
         # incoming <work dir>: copy w/<app>.db, as app-<app>, to a new
-        # /var/lib/apps/<app>/.stage-incoming.* file; prints its path. Root reads the
-        # source (in its own directory); app-<app> creates and writes the destination.
+        # /var/lib/apps/<app>/.stage-incoming.* file; prints its path. The sandbox
+        # reads the source (a regular file, not a symlink) and root only passes the
+        # bytes on; app-<app> creates and writes the destination.
       '';
     }
     {

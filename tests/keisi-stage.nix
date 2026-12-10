@@ -81,6 +81,18 @@ let
             int(masked), int(os.path.exists(MARKER)), hidden, others))
         con.commit()
         con.close()
+        # "scrub-linger": leave a process behind, in a session of its own,
+        # that could change w/ after the scrub has said it is done.
+        if ctl("scrub-linger"):
+            r, w = os.pipe()
+            if os.fork() == 0:
+                os.setsid()
+                print("demo: lingering", file=sys.stderr, flush=True)
+                os.write(w, b"x")
+                time.sleep(300)
+                os._exit(0)
+            os.read(r, 1)
+        plant_symlink(path, "scrub-symlink")
         # (c) the acknowledgement, last on stdout; "scrub-ack" breaks it
         ack = ctl("scrub-ack")
         print("demo: scrubbed")
@@ -100,6 +112,19 @@ let
             print("staging-scrub: ok")
         # "none": no acknowledgement at all
 
+    def plant_symlink(path, name):
+        # "scrub-symlink" / "seed-symlink" <rel>: move the database to <rel>
+        # under its own directory and leave at its path a symlink to
+        # /proc/self/cwd/<rel>. In the sandbox (working directory: that
+        # directory) it is the database; to root (working directory /) it is
+        # /<rel>.
+        rel = ctl(name)
+        if rel:
+            d = os.path.dirname(path)
+            os.makedirs(os.path.join(d, os.path.dirname(rel)), exist_ok=True)
+            os.rename(path, os.path.join(d, rel))
+            os.symlink("/proc/self/cwd/" + rel, path)
+
     def seed(path):
         if os.path.exists(path):
             print("demo: staging-seed: %s exists" % path, file=sys.stderr)
@@ -110,6 +135,7 @@ let
         con.executescript(SCHEMA + "INSERT INTO meta VALUES ('seed'); INSERT INTO people VALUES ('Test Person');")
         con.commit()
         con.close()
+        plant_symlink(path, "seed-symlink")
 
     def serve():
         con = sqlite3.connect(os.environ["APP_DB"], check_same_thread=False)
@@ -628,5 +654,33 @@ pkgs.testers.runNixOSTest {
         box.succeed("keisi-stage-reset demo")
         never_booted_unscrubbed()
         no_leftovers()
+
+    with subtest("a scrub or seed that leaves a symlink: root reads nothing through it"):
+        # A root-only file, at the path the symlink means to root.
+        box.succeed("install -m 0400 /dev/null /etc/keisi-test/root-only && echo ROOT-ONLY-SECRET >/etc/keisi-test/root-only")
+        assert state()["db"] == "seed", state()
+        ctl("scrub-symlink", "etc/keisi-test/root-only")
+        ctl("scrub-linger", "1")
+        status, out = load("/root/p1.db")
+        ctl("scrub-symlink")
+        ctl("scrub-linger")
+        # Nothing of the scrub's outlived its unit (systemd-run --wait
+        # returns once the unit has stopped and its cgroup is empty).
+        box.fail("pgrep -f staging-scrub")
+        assert status == 1 and "no regular file" in out and "demo: lingering" in out, (status, out)
+        assert state()["db"] == "seed", state()
+        box.succeed(f"test ! -e {MARKER}")
+        nowhere_in_data("ROOT-ONLY-SECRET")
+        nowhere_in_data("prodcopy")
+        no_leftovers()
+        # The same from staging-seed: the reset changes nothing.
+        ctl("seed-symlink", "etc/keisi-test/root-only")
+        status, out = box.execute("keisi-stage-reset demo 2>&1")
+        ctl("seed-symlink")
+        assert status == 1 and "no sound database" in out and "nothing changed" in out, (status, out)
+        assert state()["db"] == "seed", state()
+        nowhere_in_data("ROOT-ONLY-SECRET")
+        no_leftovers()
+        box.succeed("grep -qx ROOT-ONLY-SECRET /etc/keisi-test/root-only")
   '';
 }

@@ -102,6 +102,38 @@ let
     echo "bad release" >&2
     exit 1
   '';
+
+  # Assertions, evaluated only (no VM): what perAppUsers refuses.
+  failedAssertions = extra: map (a: a.message) (lib.filter (a: !a.assertion)
+    (import "${pkgs.path}/nixos/lib/eval-config.nix" {
+      inherit (pkgs.stdenv.hostPlatform) system;
+      modules = [
+        self.nixosModules.base
+        self.nixosModules.apps
+        sops-nix.nixosModules.sops
+        {
+          networking.hostName = "guard";
+          keisi.caddyEmail = "test@example.invalid";
+          services.keisi = { enable = true; wildcardDomain = "example.test"; dnsProvider = "cloudflare"; perAppUsers = true; apps = [ "x" "y" ]; };
+          users.users.w = { isSystemUser = true; group = "w"; };
+          users.groups.w = { };
+          boot.loader.grub.enable = false;
+          fileSystems."/" = { device = "nodev"; fsType = "tmpfs"; };
+        }
+        extra
+      ];
+    }).config.assertions);
+  refuses = hint: extra: lib.any (lib.hasInfix hint) (failedAssertions extra)
+    || throw "per-app-users: expected a failed assertion containing `${hint}`";
+  guards =
+    assert failedAssertions { } == [ ] || throw "per-app-users: the good box fails: ${toString (failedAssertions { })}";
+    # app x runs as app-x, which would be app app-x's database role
+    assert refuses "may start with `app-`" { services.keisi.apps = [ "app-x" ]; };
+    # one writer for two apps would join them
+    assert refuses "serves one app only" { services.keisi.dataWriters = { x = [ "w" ]; y = [ "w" ]; }; };
+    "ok";
+
+  inherit (pkgs) lib;
 in
 pkgs.testers.runNixOSTest {
   name = "per-app-users";
@@ -166,6 +198,8 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     import base64, json
+
+    # evaluation-only guards: ${guards}
 
     box.wait_for_unit("multi-user.target")
     BASE = box.succeed("readlink -f /run/current-system").strip()
@@ -267,8 +301,10 @@ pkgs.testers.runNixOSTest {
             f"cd {D} && find alpha/backups alpha/uploads beta/backups -type f -print0 | sort -z | xargs -0 sha256sum"
         )
 
-    for app in ["alpha", "beta"]:
-        box.succeed(f"install -m 0400 /dev/null /etc/apps/{app}.env && echo SECRET={app}-secret-value >/etc/apps/{app}.env")
+    # beta's env file as a secret should be; alpha's as a hand-made one is
+    # (`sudo tee`: 0644). Switching on makes both root's, 0400.
+    box.succeed("install -m 0400 /dev/null /etc/apps/beta.env && echo SECRET=beta-secret-value >/etc/apps/beta.env")
+    box.succeed("umask 022 && echo SECRET=alpha-secret-value >/etc/apps/alpha.env && test $(stat -c %a /etc/apps/alpha.env) = 644")
 
     # ── Off: as the hosts run today ──────────────────────────────────────
     with subtest("off: both apps deployed and running as apps, Litestream as apps"):
@@ -277,6 +313,10 @@ pkgs.testers.runNixOSTest {
         assert state("alpha")["user"] == "apps" and state("beta")["user"] == "apps"
         box.wait_for_unit("litestream.service")
         assert proc_user("litestream.service") == "apps"
+        # An app deployed on the wildcard box but not in services.keisi.apps:
+        # the option off, keisi-deploy takes any name.
+        deploy("gamma", "${fakeApp}")
+        assert state("gamma")["user"] == "apps"
         nothing_failed("booted off")
         APPS_UID = box.succeed("id -u apps").strip()
 
@@ -345,10 +385,20 @@ pkgs.testers.runNixOSTest {
         assert set(o) <= {"app-alpha:app-alpha", "litestream:app-alpha"}, o
         assert o["app-alpha:app-alpha"] > 10, o
         assert set(owners(f"{D}/beta")) == {"app-beta:app-beta"}, owners(f"{D}/beta")
-        box.succeed(f"test -z \"$(find {D} /var/lib/ls-replica -uid {APPS_UID} -o -gid {APPS_UID} -o -nouser -o -nogroup)\"")
+        # (gamma, which has no user, keeps what it had: see below.)
+        box.succeed(f"test -z \"$(find {D}/alpha {D}/beta /var/lib/ls-replica -uid {APPS_UID} -o -gid {APPS_UID} -o -nouser -o -nogroup)\"")
         # Every file that existed before the switch is app-alpha's.
         box.succeed(f"cd {D}/alpha && test -z \"$(find backups uploads alpha.db -not -user app-alpha)\"")
+        # What Litestream (as apps) had made in the off phase, for the record.
+        print(box.succeed(f"cd {D}/alpha && find .alpha.db-litestream -printf '%M %u:%g %p\\n' | head -n 20"))
         assert set(owners("/var/lib/ls-replica")) == {"litestream:litestream"}
+
+    with subtest("switch on: a deployed app with no user is skipped, not failed"):
+        # The switch itself succeeded (switch() checks its status) and
+        # nothing failed (nothing_failed above).
+        box.fail("systemctl is-active app@gamma.service")
+        assert box.succeed("systemctl show -p ConditionResult --value app@gamma.service").strip() == "no"
+        box.succeed("journalctl -b -u keisi-apps-boot -o cat | grep -F 'not starting gamma: it is deployed under /opt/apps/gamma but has no user app-gamma'")
 
     with subtest("switch on: directory modes"):
         st = lambda p: box.succeed(f"stat -c '%U:%G %a' {p}").strip()
@@ -358,7 +408,7 @@ pkgs.testers.runNixOSTest {
         assert st(f"{D}/beta") == "app-beta:app-beta 750", st(f"{D}/beta")
         for app in ["alpha", "beta"]:
             assert st(f"/run/apps/{app}") == f"app-{app}:app-{app} 750", st(f"/run/apps/{app}")
-            assert st(f"/etc/apps/{app}.env") == "root:root 400"
+            assert st(f"/etc/apps/{app}.env") == "root:root 400"  # alpha's was 0644
         # what alpha owned is now group-writable for Litestream; directories setgid
         box.succeed(f"test -z \"$(find {D}/alpha -user app-alpha -type f ! -perm -0060)\"")
         box.succeed(f"test -z \"$(find {D}/alpha -user app-alpha -type d ! -perm -2070)\"")
@@ -386,10 +436,18 @@ pkgs.testers.runNixOSTest {
             box.fail(f"runuser -u litestream -- {cmd}")
         box.succeed(f"runuser -u litestream -- test -r {D}/alpha/alpha.db")
 
-    with subtest("setgid survives restarts"):
+    with subtest("setgid survives restarts; what the app keeps private stays private"):
+        # A file and a directory the app made private on purpose (no group
+        # permission at all): no start widens them.
+        can("alpha", f"umask 077 && echo private >{D}/alpha/private.bin && mkdir {D}/alpha/private && echo private >{D}/alpha/private/inner")
         for _ in range(2):
             box.succeed("systemctl restart app@alpha.service")
         assert box.succeed(f"stat -c %a {D}/alpha").strip() == "2770"
+        modes = box.succeed(f"stat -c '%A %U:%G %n' {D}/alpha/private.bin {D}/alpha/private {D}/alpha/private/inner")
+        assert [l.split()[0] for l in modes.splitlines()] == ["-rw-------", "drwx--S---", "-rw-------"], modes
+        for p in ["private.bin", "private/inner"]:
+            box.fail(f"runuser -u litestream -- cat {D}/alpha/{p}")
+        box.fail(f"runuser -u litestream -- ls {D}/alpha/private")
         note("alpha", "after-restarts")
 
     # ── What each app can reach from inside its own process ──────────────
@@ -421,6 +479,24 @@ pkgs.testers.runNixOSTest {
         # The test itself can read them, so the refusals above are real.
         box.succeed(f"grep -qa SECRET=beta-secret-value /proc/{main_pid('app@beta.service')}/environ")
 
+    with subtest("a hand-made env file (0644) is made root's 0400: at a switch's tmpfiles run, at the app's start"):
+        def hand_made(value):
+            box.succeed(f"rm /etc/apps/beta.env && umask 022 && echo SECRET={value} >/etc/apps/beta.env && test $(stat -c %a /etc/apps/beta.env) = 644")
+        hand_made("beta-secret-value")
+        box.succeed("systemctl restart systemd-tmpfiles-resetup.service")
+        assert box.succeed("stat -c '%U:%G %a' /etc/apps/beta.env").strip() == "root:root 400"
+        hand_made("beta-secret-value-2")
+        box.succeed("systemctl restart app@beta.service")
+        assert box.succeed("stat -c '%U:%G %a' /etc/apps/beta.env").strip() == "root:root 400"
+        box.succeed(f"grep -qa SECRET=beta-secret-value-2 /proc/{main_pid('app@beta.service')}/environ")
+        cannot("alpha", "cat /etc/apps/beta.env")
+        # A file one app reads itself: any name but *.env, root:app-<app> 0640.
+        box.succeed("install -m 0640 -g app-alpha /dev/null /etc/apps/alpha-allowlist.csv && echo a@example.test >/etc/apps/alpha-allowlist.csv")
+        assert "a@example.test" in can("alpha", "cat /etc/apps/alpha-allowlist.csv")
+        cannot("beta", "cat /etc/apps/alpha-allowlist.csv")
+        box.succeed("systemctl restart app@alpha.service")
+        assert box.succeed("stat -c '%U:%G %a' /etc/apps/alpha-allowlist.csv").strip() == "root:app-alpha 640"
+
     with subtest("no app can reach Litestream's environment or its environment file"):
         pid = main_pid("litestream.service")
         box.succeed(f"grep -qa litestream-secret-value /proc/{pid}/environ")
@@ -444,7 +520,7 @@ pkgs.testers.runNixOSTest {
         pid = main_pid("caddy.service")
         # As root, in Caddy's mount namespace: an empty, inaccessible directory.
         assert box.succeed(f"nsenter -t {pid} -m ls -A {D}").strip() == ""
-        assert box.succeed(f"ls -A {D}").split() == ["alpha", "beta"]
+        assert box.succeed(f"ls -A {D}").split() == ["alpha", "beta", "gamma"]
 
     # ── keisi-deploy as each app's user ──────────────────────────────────
     with subtest("deploy with a pre-swap backup, as the app's user"):
@@ -466,10 +542,23 @@ pkgs.testers.runNixOSTest {
         assert state("beta")["notes"] == notes and state("beta")["user"] == "app-beta"
 
     with subtest("an app with no user is refused before anything happens"):
-        box.succeed("cp ${fakeApp} /root/gamma.bin")
-        status, out = box.execute("keisi-deploy gamma /root/gamma.bin 2>&1")
-        assert status == 2 and "gamma is not in services.keisi.apps" in out and "app-gamma" in out, (status, out)
-        box.succeed("test ! -e /opt/apps/gamma && test -e /root/gamma.bin")
+        for app in ["gamma", "delta"]:  # deployed while off; never deployed
+            box.succeed(f"cp ${fakeApp} /root/{app}.bin")
+            before = box.succeed(f"ls -R /opt/apps/{app} 2>&1 || true")
+            status, out = box.execute(f"keisi-deploy {app} /root/{app}.bin 2>&1")
+            assert status == 2 and f"{app} is not in services.keisi.apps" in out and f"app-{app}" in out, (status, out)
+            assert box.succeed(f"ls -R /opt/apps/{app} 2>&1 || true") == before
+            box.succeed(f"test -e /root/{app}.bin")
+        box.succeed("test ! -e /opt/apps/delta")
+
+    with subtest("a data directory the app has not taken over yet: deployed with a warning, then taken over"):
+        box.succeed("systemctl stop app@beta.service")
+        # As it is after the switch until app@beta's first start.
+        box.succeed(f"chown -R {APPS_UID}:{APPS_UID} {D}/beta")
+        out = deploy("beta", "${fakeApp}")
+        assert f"WARNING {D}/beta is not app-beta's yet" in out and "WITHOUT a pre-swap backup" in out, out
+        assert set(owners(f"{D}/beta")) == {"app-beta:app-beta"}, owners(f"{D}/beta")
+        assert state("beta")["notes"] == ["beta-off"]
 
     with subtest("keisi-deploy never follows an app's symlinks as root"):
         box.succeed("install -d -m 0700 /root/target && touch /root/target/keep.db")
@@ -535,6 +624,9 @@ pkgs.testers.runNixOSTest {
         assert state("beta")["notes"] == ["beta-off"]
         assert box.succeed(f"stat -c '%U:%G %a' {D}").strip() == "apps:apps 750"
         assert proc_user("litestream.service") == "apps"
+        # gamma, skipped while on, is started again by the switch back.
+        box.wait_for_unit("app@gamma.service")
+        assert state("gamma")["user"] == "apps"
         note("alpha", "off-again")
         replicated("off-again")
         assert json.loads(via_caddy("alpha"))["user"] == "apps"

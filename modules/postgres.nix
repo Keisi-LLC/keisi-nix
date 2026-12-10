@@ -188,11 +188,22 @@ in
       # These lines go above the nixpkgs defaults, which stay: `postgres`
       # (root's way in, via `sudo -u postgres psql`) and same-name peer
       # login.
+      #
+      # perAppUsers: and then each app's role on any other database is
+      # refused outright, whoever asks, rather than left to the nixpkgs
+      # lines below (same-name peer login). The nightly dump (OS user
+      # postgres) logs in as each role to its own database only (the lines
+      # above); pgBackRest logs in as `postgres` (its own map, below).
       authentication = concatMapStrings
         (db: ''
           local "${db}" "${db}" peer map=keisi
         '')
-        pg.databases;
+        pg.databases
+      + lib.optionalString cfg.perAppUsers (concatMapStrings
+        (db: ''
+          local all "${db}" reject
+        '')
+        pg.databases);
       identMap = concatMapStrings
         (db: ''
           keisi ${if cfg.perAppUsers then "app-${db}" else "apps"} "${db}"

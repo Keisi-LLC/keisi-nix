@@ -159,7 +159,10 @@ state the app is in).
   `APP_STAGING=1` is in its environment, migrates the copy to the binary's
   schema first, then scrubs, and on success prints exactly
   `staging-scrub: ok` as its last line on stdout. The load fails unless it
-  exits 0 **and** that line is last; the app is not started on the copy.
+  exits 0 **and** that line is last **and** it leaves a regular file (not a
+  symlink) at the path; the app is not started on the copy. Root never
+  opens anything the scrub or seed could have changed: the copy is read in
+  the sandbox and reaches the app's directory as bytes on a pipe.
   So the copy is migrated by the **live** binary: to test a new migration
   against it, load the copy while the old release is live, then ship the
   new one.
@@ -230,16 +233,22 @@ services.keisi.dataWriters.purse = [ "litestream" ];   # only if something else 
 ```
 
 - **Users.** Each app in `services.keisi.apps` gets a system user and group
-  `app-<app>` (the name must be a valid user name of at most 31 characters).
-  `apps` is no longer declared. An app not in the list has no user, so
-  keisi-deploy refuses it before touching anything: **adding an app needs a
-  rebuild of the box first.**
+  `app-<app>` (the name must be a valid user name of at most 31 characters,
+  and must not itself start with `app-`). `apps` is no longer declared. An
+  app not in the list has no user, so keisi-deploy refuses it before
+  touching anything and `app@` skips it: **adding an app needs a rebuild of
+  the box first.**
 - **What it separates.** `app@<app>` runs as `app-<app>`, may write
   `/var/lib/apps/<app>` only, and sees no other user's processes
   (`ProtectProc=invisible`). `/var/lib/apps/<app>` and `/run/apps/<app>`
   are the app's (0750); `/var/lib/apps` and `/etc/apps` are root's, 0711
-  (an app reaches its own directory but cannot list the others); the env
-  files stay root's, read by systemd. keisi-deploy's backups and `pg_dump`,
+  (an app reaches its own directory but cannot list the others). The env
+  files, `/etc/apps/*.env`, are made root's and 0400 at boot, at each switch
+  and at each app start, however they were written (`sudo tee` makes
+  0644); systemd reads them as root. A file an app reads itself (an
+  allowlist) goes in `/etc/apps` under any other name, `root:app-<app>`,
+  0640. An app's database role is refused on every other database.
+  keisi-deploy's backups and `pg_dump`,
   keisi-stage's load, reset and sandboxed scrub and seed, and the PostgreSQL
   peer map use the app's user.
 - **What it does not.** The binaries under `/opt/apps` (world-readable), the
@@ -251,15 +260,21 @@ services.keisi.dataWriters.purse = [ "litestream" ];   # only if something else 
   `/var/lib/apps` is made inaccessible to it, so the group gives it no
   app's data. It can still read the files in `/run/apps/<app>`, which hold
   only the sockets.
-- **The switch.** Turning it on (or off) restarts every `app@` instance. On
+- **The switch.** Turning it on (or off) starts every deployed app, also
+  one that was stopped on purpose. On
   its first start as a new user, systemd changes the owner of everything
   under `/var/lib/apps/<app>` to that user (systemd.exec(5),
   `StateDirectory=`: "If the specified directories already exist and their
   owning user or group do not match the configured ones, all files and
   directories below the specified directories as well as the directories
   themselves will have their file ownership recursively changed").
-  Switching back off is the way back, to `apps`. An app that is stopped at
-  the switch is changed at its next start.
+  Switching back off is the way back, to `apps`. A deployed app that is not
+  in `services.keisi.apps` (the option off, keisi-deploy takes any name)
+  has no user, so it **stops at the switch** and is not started again
+  (`journalctl -u keisi-apps-boot` names it): compare `ls /opt/apps` with
+  `services.keisi.apps` before switching. A deploy before an app's first
+  start since the switch takes no pre-swap backup (its directory is not
+  the app's yet) and says so.
 - **Your own uses of `apps`.** Anything the host itself runs as `apps` (a
   Litestream or backup unit, a tmpfiles rule pre-making an app's directory
   as `apps`, an admin wrapper) must move in the same change. A tmpfiles
@@ -267,10 +282,17 @@ services.keisi.dataWriters.purse = [ "litestream" ];   # only if something else 
   recursive change above. A unit that has to write an app's data runs as a
   user of its own, listed in `dataWriters.<app>`: it joins `app-<app>`, the
   app's directory becomes 2770 (setgid), and at each start of `app@<app>`
-  everything the app owns there is made group-writable, as the app, so a
-  Litestream directory left from `apps` needs no manual step. Run such a
-  unit with `UMask=0007`, and restart it once after it is first added to the
-  group.
+  what the app owns there and the group can already read is made
+  group-writable, as the app, so a Litestream directory left from `apps`
+  needs no manual step; what has no group permission at all (a 0600
+  `pg_dump`, a 0700 directory) stays private. Run such a unit with
+  `UMask=0007`, and restart it once after it is first added to the group.
+  **One writer per app** (`litestream-<app>`; a user listed for two apps is
+  refused): a writer follows what the app plants in its directory (its
+  database replaced by a symlink into another app's), so a user in two
+  apps' groups joins them. A writer should not follow symlinks where it can
+  avoid it, and writes its output (replicas, snapshots) outside the app's
+  directory.
 
 `checks.<sys>.per-app-users` switches a box with live data and a running
 Litestream on and back off and checks each of these.

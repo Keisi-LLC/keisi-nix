@@ -208,6 +208,16 @@ pkgs.testers.runNixOSTest {
             box.fail(as_user(OTHER_USER, f"psql -XAt '{URL}' -c 'SELECT 1'"))
             box.fail(as_user(OTHER_USER, "psql -XAt 'postgres:///other?host=/run/postgresql&user=other' -c 'SELECT 1'"))
             box.fail("id apps")
+            # Nor to any database but its own, as any role: its role
+            # elsewhere is refused outright (no fall-through to same-name
+            # peer login), and app-kirkpatrick is no role at all.
+            for db in ["postgres", "template1", "other"]:
+                for role in ["kirkpatrick", "postgres", "app-kirkpatrick", "other"]:
+                    box.fail(as_user(APP_USER, f"psql -XAt 'postgres:///{db}?host=/run/postgresql&user={role}' -c 'SELECT 1'"))
+        # pg_hba for the role: its own database by the map; with perAppUsers
+        # nothing else at all.
+        hba = box.succeed("runuser -u postgres -- psql -XAtc \"SELECT database[1], user_name[1], auth_method FROM pg_hba_file_rules WHERE 'kirkpatrick' = ANY(user_name) ORDER BY line_number\"")
+        assert hba.split() == ["kirkpatrick|kirkpatrick|peer"] + (["all|kirkpatrick|reject"] if OTHER_USER else []), hba
         # The `keisi` map: the app's user as its role, and `postgres` as it,
         # which postgres-backup.nix adds (backup is on here) so the nightly
         # pg_dump logs in as the owning role rather than the superuser. The

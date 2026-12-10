@@ -31,14 +31,30 @@ let
   appUser = name: "app-${name}";
 
   # services.keisi.dataWriters: run by app@<app> as app-<app> (see the
-  # drop-in below). find never follows symlinks; chmod is given what find
-  # saw, and if the app swaps that for a symlink in between, the chmod
-  # still runs as app-<app> and changes nothing the app could not.
+  # drop-in below). It only adds write to what the group can already read:
+  # a file that is group-readable becomes group-writable, a directory the
+  # group can already enter and list becomes group-writable and setgid.
+  # Nothing with no group permission at all (a 0600 pg_dump, a 0700
+  # directory: private on purpose) is widened. find never follows symlinks;
+  # chmod is given what find saw, and if the app swaps that for a symlink
+  # in between, the chmod still runs as app-<app> and changes nothing the
+  # app could not.
   shareData = pkgs.writeShellScript "keisi-share-data" ''
     dir=/var/lib/apps/$1
     ${pkgs.findutils}/bin/find "$dir" -xdev -user "$(${pkgs.coreutils}/bin/id -u)" \( \
-      \( -type d ! -perm -2070 -exec ${pkgs.coreutils}/bin/chmod g+rwxs {} + \) -o \
-      \( -type f ! -perm -0060 -exec ${pkgs.coreutils}/bin/chmod g+rw {} + \) \)
+      \( -type d -perm -0050 ! -perm -2070 -exec ${pkgs.coreutils}/bin/chmod g+rwxs {} + \) -o \
+      \( -type f -perm -0040 ! -perm -0060 -exec ${pkgs.coreutils}/bin/chmod g+rw {} + \) \)
+  '';
+
+  # services.keisi.perAppUsers: at each app start (as root, "+"), the env
+  # files in /etc/apps root's and 0400, whatever made them (a hand-made
+  # file from `sudo tee` is 0644). A symlink (sops-nix's `path =`) is left
+  # alone: its target has the secret's own mode. Only root can write
+  # /etc/apps, so what find saw is what chown and chmod get.
+  lockEnvFiles = pkgs.writeShellScript "keisi-lock-env-files" ''
+    ${pkgs.findutils}/bin/find /etc/apps -mindepth 1 -maxdepth 1 -name '*.env' -type f \
+      \( ! -user root -o ! -group root -o -perm /0377 \) \
+      -exec ${pkgs.coreutils}/bin/chown root:root {} + -exec ${pkgs.coreutils}/bin/chmod 0400 {} +
   '';
   mailHost = host mp.uiHost;
   restricted = rc.addresses != [ ];
@@ -221,15 +237,20 @@ in
 
         On:
         - each app in `apps` gets a system user and group `app-<name>`,
-          declared when the box is built; `apps` itself is no longer
-          declared. An app that is not in `apps` has no user: keisi-deploy
-          refuses it, and adding an app now needs a rebuild of the box
-          first;
+          declared when the box is built (so no name may start with
+          `app-`); `apps` itself is no longer declared. An app that is not
+          in `apps` has no user: keisi-deploy refuses it, app@ skips it
+          (it is not started, and not failed), and adding an app now needs
+          a rebuild of the box first;
         - app@<name> runs as app-<name>, may write /var/lib/apps/<name>
           only, and sees no other user's processes (ProtectProc=invisible);
         - /var/lib/apps/<name> and /run/apps/<name> belong to app-<name>
           (0750); /var/lib/apps and /etc/apps are root's, 0711, so an app
           finds its own directory but cannot list the others;
+        - the env files, /etc/apps/*.env, are made root's and 0400 at boot,
+          at each switch and at each app start, however they were written
+          (systemd reads them as root). A file an app must read itself goes
+          in /etc/apps under any other name, root:app-<name>, 0640;
         - keisi-deploy (backups, pg_dump), keisi-stage (load, reset, the
           sandboxed scrub and seed) and the PostgreSQL peer map use the
           app's own user;
@@ -241,13 +262,15 @@ in
         (Mailpit's SMTP, RustFS, the PostgreSQL socket: those are guarded by
         their own credentials and the peer map).
 
-        Switching it on (or off) restarts every app@ instance, and on its
-        first start as its new user systemd changes the owner of everything
-        under that app's /var/lib/apps/<name>. Switching back off is the way
-        back: the same happens in reverse, to `apps`. Anything the host
-        runs as `apps` itself (a Litestream or backup unit, a tmpfiles rule,
-        an admin wrapper) must move to another user in the same change; see
-        `dataWriters`.
+        Switching it on (or off) starts every deployed app, also one that
+        was stopped on purpose, and on its first start as its new user
+        systemd changes the owner of everything under that app's
+        /var/lib/apps/<name>. A deployed app that is not in `apps` stops at
+        the switch (compare `ls /opt/apps` with `apps` first). Switching
+        back off is the way back: the same happens in reverse, to `apps`.
+        Anything the host runs as `apps` itself (a Litestream or backup
+        unit, a tmpfiles rule, an admin wrapper) must move to another user
+        in the same change; see `dataWriters`.
       '';
     };
 
@@ -261,14 +284,25 @@ in
         `sqlite3 .backup` running as a user of its own. Requires
         `perAppUsers`, and each user must be declared on the box.
 
+        One user per app (litestream-<app>, say): a user listed for two
+        apps is refused. A writer follows whatever the app plants in its
+        directory (its database replaced by a symlink into another app's
+        directory, say), so a user in two apps' groups would join them.
+        For the same reason a writer should not follow symlinks where it
+        can avoid it, and should write its output (replicas, snapshots)
+        outside the app's directory.
+
         Each user joins the group app-<app>. That app's directory becomes
         2770 (group-writable, and setgid so that what the users create there
         belongs to group app-<app>), and at each start of app@<app>,
-        before and after the app itself starts, everything in it that the
-        app owns is made group-readable and -writable (directories also
-        setgid), as app-<app>, never as root. That covers the database the
-        app created on its first start, and a Litestream directory carried
-        over from when Litestream ran as `apps`: no manual step.
+        before and after the app itself starts, what the app owns there and
+        the group can already read is made group-writable (directories the
+        group can already enter: also setgid), as app-<app>, never as root.
+        What has no group permission at all (a 0600 pg_dump, a 0700
+        directory) is left private. That covers the database the app
+        created on its first start (0640), and a Litestream directory
+        carried over from when Litestream ran as `apps` (0750, 0640): no
+        manual step.
 
         A user's unit must be restarted to pick up a group it was just given
         (a switch that also changes the unit does so). Run such units with
@@ -520,15 +554,28 @@ in
 
       # Root's, and 0711: each app user may pass through to its own
       # directory (/var/lib/apps/<app>, 0750, made by its unit), but none may
-      # list the others or create anything here. The same for /etc/apps,
-      # where the env files stay root's (0400: systemd reads them before it
-      # drops to the app's user); a file there that one app must read
-      # itself is made root:app-<app>, 0640, by whoever writes it.
+      # list the others or create anything here. The same for /etc/apps:
+      # 0711, not 0700, because a file there that one app must read itself
+      # (an allowlist it reads live) is made root:app-<app>, 0640, and named
+      # anything but *.env. The env files (*.env) are root's and 0400,
+      # enforced at boot, at each switch and at each app start
+      # (lockEnvFiles): systemd reads them as root before it drops to the
+      # app's user, and an app that guessed another's name reads nothing.
       systemd.tmpfiles.rules = [
         "d /opt/apps     0755 root root -"
         "d /var/lib/apps 0711 root root -"
         "d /etc/apps     0711 root root -"
+        # At boot and at each switch (systemd-tmpfiles-resetup). `z` leaves
+        # a symlink's target alone.
+        "z /etc/apps/*.env 0400 root root -"
       ];
+
+      # Which apps have a user (app-<name>): app@ starts only these (see its
+      # ConditionPathExists). A deployed app that is not in services.keisi.apps
+      # is skipped, not failed: no 217/USER, no failed switch or boot.
+      environment.etc = lib.listToAttrs (map (app: nameValuePair "keisi/app-users/${app}" {
+        text = "app-${app}\n";
+      }) cfg.apps);
 
       # Caddy reaches each app's sockets (/run/apps/<app>, 0750, and the
       # sockets in it, 0770: app@'s UMask) through that app's group. The
@@ -553,6 +600,12 @@ in
           message = "services.keisi.perAppUsers: each app's user is app-<name>, so each name in services.keisi.apps must be lower-case letters, digits and '-', start with a letter, and be at most 27 characters (a user name is at most 31).";
         }
         {
+          # App x's user, app-x, would be the name of app app-x's database
+          # role, and a plain same-name peer login would make it that role.
+          assertion = !(lib.any (lib.hasPrefix "app-") cfg.apps);
+          message = "services.keisi.perAppUsers: no name in services.keisi.apps may start with `app-` (app x runs as app-x, which would then be another app's name).";
+        }
+        {
           assertion = lib.all (app: builtins.elem app cfg.apps) (builtins.attrNames cfg.dataWriters);
           message = "services.keisi.dataWriters: each app must be in services.keisi.apps.";
         }
@@ -566,6 +619,14 @@ in
         {
           assertion = lib.all (u: u != "root" && u != "apps" && !(lib.hasPrefix "app-" u)) (lib.concatLists (builtins.attrValues cfg.dataWriters));
           message = "services.keisi.dataWriters: a writer is a user of its own (litestream, say), never root, `apps` or an app's user (app-<name>).";
+        }
+        {
+          # A user in two apps' groups follows what either app plants in its
+          # directory (its database replaced by a symlink into the other's)
+          # and so joins the two.
+          assertion = let all = lib.concatLists (builtins.attrValues cfg.dataWriters);
+            in builtins.length all == builtins.length (lib.unique all);
+          message = "services.keisi.dataWriters: a writer serves one app only (litestream-<app>, say); a user listed for two apps would join them.";
         }
       ];
     })
@@ -581,13 +642,15 @@ in
     #
     # shareData, as app-<app> (the unit's own User=, not "+": root never
     # touches the tree), before the app starts and again once it is healthy:
-    # everything app-<app> owns there becomes group-readable and -writable
-    # (directories also setgid). Before: what was carried over (from a
-    # Litestream that ran as `apps`, files chowned to app-<app> but 0640)
-    # and a database keisi-stage or a restore put in place. After: the
-    # database the app made on its first start (SQLite makes it 0644, less
-    # the UMask: 0640). A file another user owns is left alone; that user's
-    # UMask decides. The `-`: a failure is logged, never fails the app.
+    # what app-<app> owns there and the group can already read becomes
+    # group-writable (directories the group can enter: also setgid); what
+    # has no group permission stays private. Before: what was carried over
+    # (from a Litestream that ran as `apps`, chowned to app-<app> but
+    # 0750/0640) and a database keisi-stage or a restore put in place.
+    # After: the database the app made on its first start (SQLite makes it
+    # 0644, less the UMask: 0640). A file another user owns is left alone;
+    # that user's UMask decides. The `-`: a failure is logged, never fails
+    # the app.
     (mkIf (cfg.dataWriters != { }) {
       assertions = [{
         assertion = perApp;
@@ -622,10 +685,23 @@ in
         after = [ "network-online.target" ];
         wants = [ "network-online.target" ];
         serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
-        script = ''
+        script = if !perApp then ''
           for d in /opt/apps/*/; do
             app="$(basename "$d")"
             [ -e "$d/current" ] || continue
+            ${pkgs.systemd}/bin/systemctl start "app@$app.service" --no-block
+          done
+        '' else ''
+          for d in /opt/apps/*/; do
+            app="$(basename "$d")"
+            [ -e "$d/current" ] || continue
+            # Deployed, but with no user: an app that is not (or no longer)
+            # in services.keisi.apps. app@ would skip it anyway (its
+            # ConditionPathExists); say why here.
+            if ! ${pkgs.getent}/bin/getent passwd "app-$app" >/dev/null; then
+              echo "keisi-apps-boot: not starting $app: it is deployed under /opt/apps/$app but has no user app-$app (it is not in services.keisi.apps)" >&2
+              continue
+            fi
             ${pkgs.systemd}/bin/systemctl start "app@$app.service" --no-block
           done
         '';
@@ -651,11 +727,20 @@ in
         # systemd to start app@<name> (sops restartUnits on the app's env
         # secret, say) turns a first-time setup into a failed rebuild with
         # ExecStart=203/EXEC.
-        unitConfig.ConditionPathExists = "/opt/apps/%i/current";
+        unitConfig.ConditionPathExists =
+          if perApp
+          # perAppUsers: and only an app that has a user (app-%i); see
+          # /etc/keisi/app-users above. A restart by switch-to-configuration
+          # or a start by anything else leaves it skipped, not failed.
+          then [ "/opt/apps/%i/current" "/etc/keisi/app-users/%i" ]
+          else "/opt/apps/%i/current";
         after = [ "network-online.target" ];
         wants = [ "network-online.target" ];
         serviceConfig = {
           ExecStart = "/opt/apps/%i/current";
+          # perAppUsers: every env file in /etc/apps root's and 0400 before
+          # this one is read (lockEnvFiles; "+": as root).
+          ExecStartPre = mkIf perApp [ "+${lockEnvFiles}" ];
           # Blocks "started" until the socket answers /healthz → a broken
           # binary fails to activate and keisi-deploy rolls back.
           # A wait-LOOP, not curl --retry: before the app finishes booting

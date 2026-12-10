@@ -84,6 +84,13 @@ let
             quiet chown -- "app-$app:app-$app" "$data" || true
           fi
         fi
+        # A data directory app@<app> has not taken over yet (it has not started
+        # since perAppUsers was turned on): app-<app> can open nothing in it, so
+        # there is no backup to take. Root looks at the entry itself only
+        # (stat, not following it); its parent is root's.
+        if [ -d "$data" ] && [ ! -L "$data" ] && [ "$(stat -c %U -- "$data")" != "app-$app" ]; then
+          say "WARNING $data is not app-$app's yet (app@$app has not started since perAppUsers was turned on): deploying WITHOUT a pre-swap backup; its start below takes the directory over"
+        fi
       '';
     }
     { from = "as_apps "; to = "as_app "; times = 11; }
