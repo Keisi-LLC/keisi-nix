@@ -299,9 +299,14 @@ func (s *Server) cleanup() {
 		case err == nil && !busy:
 			var p pendingApproval
 			perr := readJSONFile(s.pendingPath(id), maxSmallFile, &p)
-			if perr == nil && p.NotAfter < now.Unix() {
+			switch {
+			case perr == nil && p.NotAfter < now.Unix():
 				s.dropPending(id, p.Dir)
-			} else if errors.Is(perr, os.ErrNotExist) {
+			case errors.Is(perr, os.ErrNotExist):
+				s.dropPending(id, "")
+			case perr != nil:
+				// Damaged (the pages only report it): dropped here.
+				s.problem("the prepared approval of review %s was damaged and is dropped: %v", id, perr)
 				s.dropPending(id, "")
 			}
 		}

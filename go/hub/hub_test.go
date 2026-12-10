@@ -1637,11 +1637,18 @@ func TestGetApproveHasNoSideEffects(t *testing.T) {
 	if n := strings.Count(strings.Join(e.s.problemList(), "\n"), "the prepared approval of review "+id+" is damaged"); n != 1 {
 		t.Fatalf("reported %d times", n)
 	}
-	if m := c.prepare(id); m["ok"] != true {
-		t.Fatalf("prepare: %v", m)
+	// cleanup (at start) drops it, and the stray download.
+	e.start()
+	if _, err := os.Stat(e.s.pendingPath(id)); err == nil {
+		t.Fatal("cleanup kept a damaged pending.json")
 	}
 	if _, err := os.Stat(filepath.Join(e.s.reviewDir(id), "dl-"+strings.Repeat("e", 32))); err == nil {
-		t.Fatal("prepare kept the stray download")
+		t.Fatal("cleanup kept the stray download")
+	}
+	// So does prepare.
+	os.WriteFile(e.s.pendingPath(id), []byte(`garbage`), 0o600)
+	if m := c.prepare(id); m["ok"] != true {
+		t.Fatalf("prepare: %v", m)
 	}
 }
 
