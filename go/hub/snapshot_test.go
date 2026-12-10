@@ -42,6 +42,13 @@ func TestSnapshots(t *testing.T) {
 	save("file-page", c.do("GET", "/review/"+id+"/file/1", nil, nil))
 	save("sensitive-page", c.do("GET", "/review/"+id+"/sensitive/1", nil, nil))
 	c.markAll(id)
+	e.rm.exit = 77
+	mf := c.prepare(id)
+	rf := c.approve(id, sign(e.key, b64d(t, mf["challenge"].(string)), softauthn.Options{}))
+	jf := rf.json(t)["job"].(string)
+	e.waitJob(jf)
+	save("job-failed", c.do("GET", "/job/"+jf, nil, nil))
+	e.rm.exit = 0
 	m := c.prepare(id)
 	save("approve", c.do("GET", "/review/"+id+"/approve", nil, nil))
 	r := c.approve(id, sign(e.key, b64d(t, m["challenge"].(string)), softauthn.Options{}))

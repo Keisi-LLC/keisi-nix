@@ -17,7 +17,8 @@
 <dt>Reviewed</dt><dd>{{.Marked}} of {{.Items}} items</dd>
 {{if .HasPending}}<dt>Binary sha256</dt><dd>{{.Pending.SHA256}}</dd>
 <dt>Size</dt><dd>{{.Pending.Size}} bytes</dd>
-<dt>Valid until</dt><dd>{{.Pending.NotAfter.Seconds}}</dd>{{end}}
+<dt>Valid until</dt><dd>{{.Pending.NotAfter.Seconds}}</dd>
+<dt>Nonce</dt><dd>{{.Pending.Nonce}} (from {{.Target}}, good for one deploy)</dd>{{end}}
 </dl>
 </section>
 {{if .NotShown}}<p class="notice bad">Not everything could be shown in this review (large releases are allowed on this hub). The review page says what.</p>{{end}}
@@ -27,8 +28,11 @@
 {{if .HasPending}}
 <section class="card">
 <h2>What your key signs</h2>
-<p class="pre">keisi-approve-v1 {{.Target}} {{.App}} {{.Pending.SHA256}} {{.Commit}} {{.Tag}} {{.Base}} {{.Pending.NotAfterUnix}}</p>
-<p class="mute">The challenge is the SHA-256 of this line.</p>
+<p class="pre">keisi-approve-v1 {{.Target}} {{.App}} {{.Pending.SHA256}} {{.Commit}} {{.Tag}} {{.Base}} {{.Pending.NotAfterUnix}} {{.Pending.Nonce}}</p>
+<p class="mute">The challenge is the SHA-256 of this line. The last word is a nonce {{.Target}} issued for this approval: it accepts it once. If this deploy fails for any reason, prepare again for a new one.</p>
+</section>
+<section class="card">
+<p>Hold your key to the phone, or touch it.{{if .Pending.RequireUV}} The browser will also ask for the key's PIN.{{end}}</p>
 </section>
 <div id="key" hidden data-challenge="{{.Pending.Challenge}}" data-rpid="{{.Pending.RPID}}" data-uv="{{if .Pending.RequireUV}}required{{else}}discouraged{{end}}" data-notafter="{{.Pending.NotAfterUnix}}">{{range .Pending.CredentialIDs}}<span data-cred="{{.}}"></span>{{end}}</div>
 <button id="approve" class="big" type="button">Approve with security key</button>
@@ -38,6 +42,6 @@
 <button class="big" type="button" disabled>Approve</button>
 {{else}}
 <button id="prepare" class="big" type="button">Download and check the binary</button>
-<p class="mute">The hub checks that the tag still names {{.Commit.Short}} and that {{.Target}} still runs {{.BaseTag}}, then downloads the build and shows its SHA-256 here for you to approve.</p>
+<p class="mute">The hub checks that the tag still names {{.Commit.Short}} and that {{.Target}} still runs {{.BaseTag}}, then downloads the build, asks {{.Target}} for a one-time nonce, and shows the binary's SHA-256 and the line your key signs.</p>
 {{end}}
 {{end}}

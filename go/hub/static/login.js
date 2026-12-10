@@ -46,7 +46,7 @@
     var p = pending;
     pending = null;
     btn.disabled = true;
-    say('Hold your key to the phone, or touch it.');
+    say('Hold your key to the phone, or touch it.' + (p.userVerification === 'required' ? ' Then enter its PIN when the browser asks.' : ''));
     // Called straight from the tap, so Safari counts it as a user gesture.
     navigator.credentials.get({
       publicKey: {

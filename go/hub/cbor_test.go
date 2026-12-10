@@ -43,6 +43,10 @@ func cborText(s string) []byte  { return append(cborHead(3, len(s)), s...) }
 // attestationObject is what a browser returns from create() with
 // attestation "none" (fmt, attStmt, authData).
 func attestationObject(t *testing.T, a *softauthn.Authenticator, rpID string) []byte {
+	return attestationObjectFlags(t, a, rpID, 0x45) // UP, UV, AT
+}
+
+func attestationObjectFlags(t *testing.T, a *softauthn.Authenticator, rpID string, flags byte) []byte {
 	t.Helper()
 	pub := a.PublicKey()
 	var key []byte
@@ -54,7 +58,7 @@ func attestationObject(t *testing.T, a *softauthn.Authenticator, rpID string) []
 	key = append(append(key, cborInt(-3)...), cborBytes(pub[33:65])...)
 
 	rp := sha256.Sum256([]byte(rpID))
-	ad := append(rp[:], 0x45, 0, 0, 0, 0)
+	ad := append(rp[:], flags, 0, 0, 0, 0)
 	ad = append(ad, make([]byte, 16)...) // aaguid
 	ad = binary.BigEndian.AppendUint16(ad, uint16(len(a.CredentialID)))
 	ad = append(ad, a.CredentialID...)

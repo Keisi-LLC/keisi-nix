@@ -165,8 +165,13 @@ in
 
     requireUserVerification = mkOption {
       type = types.bool;
-      default = false;
-      description = "Ask for and require user verification (a PIN or biometric), not only a touch. Must match keisi.shipHub.requireUserVerification.";
+      default = true;
+      description = ''
+        Ask for and require user verification (the key's PIN), not only a
+        touch, at sign-in, at enrolment and for approvals. Must match
+        keisi.shipHub.requireUserVerification (also true by default); the
+        enrol page then refuses a key that did not verify a PIN.
+      '';
     };
 
     githubTokenFiles = mkOption {

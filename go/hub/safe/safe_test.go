@@ -21,6 +21,7 @@ func TestParsers(t *testing.T) {
 		"commit": {func(s string) (string, error) { v, e := ParseCommit(s); return v.String(), e }, []string{sha}, []string{"", sha[:39], strings.ToUpper(sha), sha + "a", strings.Repeat("g", 40)}},
 		"hash":   {func(s string) (string, error) { v, e := ParseHash(s); return v.String(), e }, []string{strings.Repeat("0", 64)}, []string{"", strings.Repeat("0", 63), strings.Repeat("Z", 64)}},
 		"id":     {func(s string) (string, error) { v, e := ParseID(s); return v.String(), e }, []string{strings.Repeat("a", 32)}, []string{"", "../" + strings.Repeat("a", 29), strings.Repeat("A", 32)}},
+		"nonce":  {func(s string) (string, error) { v, e := ParseNonce(s); return v.String(), e }, []string{strings.Repeat("0", 32)}, []string{"", strings.Repeat("0", 31), strings.Repeat("F", 32), strings.Repeat("0", 32) + "\n"}},
 		"token":  {func(s string) (string, error) { v, e := ParseToken(s); return v.String(), e }, []string{strings.Repeat("f", 64)}, []string{"", strings.Repeat("f", 65), "\"" + strings.Repeat("f", 63)}},
 		"key":    {func(s string) (string, error) { v, e := ParseKeyName(s); return v.String(), e }, []string{"yubikey-a"}, []string{"", "Key A", "k\"", "k<"}},
 		"b64":    {func(s string) (string, error) { v, e := ParseB64(s); return v.String(), e }, []string{"AAAA", "a-_Z"}, []string{"", "AA==", "a+b/", "a b", "a\"", strings.Repeat("A", 4097)}},

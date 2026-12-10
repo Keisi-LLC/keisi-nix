@@ -366,6 +366,7 @@ func (s *Server) getReview(w http.ResponseWriter, r *http.Request, sess *session
 		v.JobID = lr.meta.Jobs[n-1]
 		if jr, err := s.loadJob(v.JobID); err == nil {
 			v.JobState = jr.State
+			v.JobSpent = nonceSpent(jr)
 		}
 	}
 	s.renderText(w, http.StatusOK, pageReview, v)

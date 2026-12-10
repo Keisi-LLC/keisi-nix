@@ -133,6 +133,19 @@ func ParseID(s string) (ID, error) {
 
 func (v ID) String() string { return v.s }
 
+// Nonce is a server-issued approval nonce: 32 lowercase hex.
+type Nonce struct{ s string }
+
+// ParseNonce checks a nonce.
+func ParseNonce(s string) (Nonce, error) {
+	if err := check(idRe, s); err != nil {
+		return Nonce{}, err
+	}
+	return Nonce{s}, nil
+}
+
+func (v Nonce) String() string { return v.s }
+
 // Token is a CSRF token the hub made: 64 lowercase hex.
 type Token struct{ s string }
 

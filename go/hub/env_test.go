@@ -54,6 +54,12 @@ type fakeRemote struct {
 	down    map[string]bool   // target unreachable
 	liveN   int
 	deploys []string
+	nonces  map[string]time.Time // issued, unused: "app nonce" -> issued
+	nonceN  int
+	// nonceExit, if set, is the exit status of `nonce`; nonceReply
+	// replaces its reply.
+	nonceExit  int
+	nonceReply string
 	// exit, if set, is returned by every deploy instead of deploying.
 	exit int
 	// hold, if set, keeps a deploy running until it is closed or ctx ends.
@@ -75,6 +81,24 @@ func (f *fakeRemote) Live(ctx context.Context, target, app string) ([]byte, erro
 		return []byte("keisi-live " + app + " " + st + "\n"), nil
 	}
 	return []byte("keisi-live " + app + " " + st + " 2026-12-01T10:00:00Z\n"), nil
+}
+
+func (f *fakeRemote) Nonce(ctx context.Context, target, app string) ([]byte, []byte, int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nonceN++
+	if f.down[target] {
+		return nil, nil, 255, nil
+	}
+	if f.nonceExit != 0 {
+		return nil, []byte("keisi-receive-hub: no nonce: \x1b[31m64 unused nonces\n"), f.nonceExit, nil
+	}
+	if f.nonceReply != "" {
+		return []byte(f.nonceReply), nil, 0, nil
+	}
+	n := randomHex(16)
+	f.nonces[app+" "+n] = f.clk.now()
+	return []byte("keisi-nonce " + app + " " + n + "\n"), nil, 0, nil
 }
 
 func (f *fakeRemote) setLive(app, target, commit, tag string) {
@@ -104,9 +128,18 @@ func (f *fakeRemote) Deploy(ctx context.Context, target, line string, bin io.Rea
 		fmt.Fprintln(out, "keisi-receive-hub: refused: malformed command")
 		return 2, nil
 	}
-	cfg := approve.Config{RPID: testRPID, Origin: testOrigin}
+	cfg := approve.Config{RPID: testRPID, Origin: testOrigin, RequireUserVerification: true}
 	if _, err := approve.VerifyRequest(cfg, f.keys, target, req, f.clk.now()); err != nil {
 		fmt.Fprintf(out, "keisi-approve-verify: %v\n", err)
+		return 77, nil
+	}
+	// The nonce is consumed here, whatever happens next.
+	f.mu.Lock()
+	issued, ok := f.nonces[req.App+" "+req.Nonce]
+	delete(f.nonces, req.App+" "+req.Nonce)
+	f.mu.Unlock()
+	if !ok || f.clk.now().Sub(issued) > 900*time.Second {
+		fmt.Fprintf(out, "keisi-hub-deploy: refused: nonce %s is not known (never issued, or already used)\n", req.Nonce)
 		return 77, nil
 	}
 	f.mu.Lock()
@@ -146,14 +179,15 @@ type env struct {
 func testConfig(dir, keysFile string) *Config {
 	return &Config{
 		Listen: "127.0.0.1:8470", Origin: testOrigin, RPID: testRPID, StateDir: dir,
-		Apps:              map[string]AppConfig{testApp: {Repo: testRepo, Targets: []string{testTarget}}},
-		Targets:           map[string]TargetConfig{testTarget: {Host: "box.test", KnownHostsFile: "/etc/keisi-hub/known_hosts"}},
-		SSH:               "/run/current-system/sw/bin/ssh",
-		SSHKeyFile:        "/run/credentials/keisi-hub.service/ssh-key",
-		GitHubTokenFiles:  map[string]string{"Keisi-LLC": "/run/credentials/keisi-hub.service/github-Keisi-LLC"},
-		EnrolledKeysFile:  keysFile,
-		PollSeconds:       300,
-		GitHubPollSeconds: 300,
+		Apps:                    map[string]AppConfig{testApp: {Repo: testRepo, Targets: []string{testTarget}}},
+		Targets:                 map[string]TargetConfig{testTarget: {Host: "box.test", KnownHostsFile: "/etc/keisi-hub/known_hosts"}},
+		SSH:                     "/run/current-system/sw/bin/ssh",
+		SSHKeyFile:              "/run/credentials/keisi-hub.service/ssh-key",
+		GitHubTokenFiles:        map[string]string{"Keisi-LLC": "/run/credentials/keisi-hub.service/github-Keisi-LLC"},
+		EnrolledKeysFile:        keysFile,
+		RequireUserVerification: true,
+		PollSeconds:             300,
+		GitHubPollSeconds:       300,
 	}
 }
 
@@ -181,7 +215,8 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.rm = &fakeRemote{clk: e.clk, keys: keys, live: map[string]string{testApp + " " + testTarget: fakegithub.Base + " " + fakegithub.BaseTag}, down: map[string]bool{}}
+	e.rm = &fakeRemote{clk: e.clk, keys: keys, live: map[string]string{testApp + " " + testTarget: fakegithub.Base + " " + fakegithub.BaseTag}, down: map[string]bool{},
+		nonces: map[string]time.Time{}}
 	e.cfg = testConfig(filepath.Join(dir, "state"), keysFile)
 	var mu sync.Mutex
 	e.deps = Deps{GitHub: ghc, Remote: e.rm, Now: e.clk.now, PushAnyEndpoint: true,
@@ -286,6 +321,9 @@ func sign(a *softauthn.Authenticator, challenge []byte, o softauthn.Options) ass
 	}
 	if o.Origin == "" {
 		o.Origin = testOrigin
+	}
+	if o.Flags == 0 {
+		o.Flags = 0x05 // user present and verified: the hub and servers require UV
 	}
 	o.Challenge = challenge
 	as, err := a.Assert(o)

@@ -63,7 +63,7 @@
   });
   btn.addEventListener('click', function () {
     btn.disabled = true;
-    say('Hold your key to the phone, or touch it.');
+    say('Hold your key to the phone, or touch it.' + (key.dataset.uv === 'required' ? ' Then enter its PIN when the browser asks.' : ''));
     // Straight from the tap: Safari needs a user gesture for WebAuthn.
     navigator.credentials.get({
       publicKey: {

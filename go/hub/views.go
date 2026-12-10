@@ -17,7 +17,8 @@ import (
 type scriptView interface{ scriptView() }
 
 type loginView struct {
-	SignedIn bool
+	SignedIn  bool
+	RequireUV bool
 }
 
 type enrollView struct {
@@ -136,6 +137,7 @@ type pendingView struct {
 	Size          int64
 	NotAfter      safe.Time
 	NotAfterUnix  int64
+	Nonce         safe.Nonce
 	Challenge     safe.B64
 	CredentialIDs []safe.B64
 	RPID          safe.Host
@@ -192,6 +194,7 @@ type reviewPageView struct {
 	LastError  string
 	JobID      string
 	JobState   string
+	JobSpent   bool
 	OtherNames []review.Text // compare files that are not in the diff (should be none)
 }
 
@@ -221,6 +224,7 @@ type jobPageView struct {
 	Outcome  string
 	Steps    []jobStep
 	ReviewID string
+	Again    bool // the approval is spent: prepare again for another try
 }
 
 type jobStep struct {

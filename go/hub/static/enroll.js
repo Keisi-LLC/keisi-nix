@@ -25,7 +25,7 @@
     var name = nameIn.value;
     if (!/^[a-z0-9-]{1,32}$/.test(name)) { say('The name must be 1 to 32 of a-z, 0-9 and -.'); return; }
     btn.disabled = true;
-    say('Hold your key to the phone, or touch it.');
+    say('Hold your key to the phone, or touch it.' + (cfg.dataset.uv === 'required' ? ' Then set or enter its PIN when the browser asks.' : ''));
     navigator.credentials.create({
       publicKey: {
         rp: { id: cfg.dataset.rpid, name: 'keisi-hub' },
@@ -33,18 +33,29 @@
         challenge: rand(32),
         pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
         attestation: 'none',
-        authenticatorSelection: { residentKey: 'discouraged', requireResidentKey: false, userVerification: cfg.dataset.uv },
+        // A hardware key, not a synced passkey: the servers refuse those.
+        authenticatorSelection: { authenticatorAttachment: 'cross-platform', residentKey: 'discouraged', requireResidentKey: false, userVerification: cfg.dataset.uv },
+        hints: ['security-key'],
         timeout: 120000
       }
     }).then(function (cred) {
       var r = cred.response, body = { name: name, credentialId: toB64u(cred.rawId), publicKey: '', attestationObject: '' };
+      // Both: the hub reads the flags (a synced passkey is refused) and the
+      // key from the attestationObject, and checks getPublicKey() against it.
       var spki = (typeof r.getPublicKey === 'function') ? r.getPublicKey() : null;
-      if (spki) body.publicKey = toB64u(spki); else body.attestationObject = toB64u(r.attestationObject);
+      if (spki) body.publicKey = toB64u(spki);
+      body.attestationObject = toB64u(r.attestationObject);
       return fetch('/enroll/parse', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
         .then(function (res) { return res.json(); })
         .then(function (d) {
           btn.disabled = false;
-          if (!d || d.ok !== true) { say('The hub could not read this key (' + ((d && d.code) || 'error') + '). Only ES256 (P-256) keys work.'); return; }
+          if (!d || d.ok !== true) {
+            var code = (d && d.code) || 'error';
+            if (code === 'synced') say('This is a synced passkey (iCloud Keychain, a phone or a password manager); the servers accept hardware keys only. Use a security key.');
+            else if (code === 'no-uv') say('The key did not verify a PIN. Set a PIN on the key and try again.');
+            else say('The hub could not read this key (' + code + '). Only ES256 (P-256) hardware keys work.');
+            return;
+          }
           document.getElementById('nix').textContent = d.nix;
           document.getElementById('line').textContent = d.line;
           document.getElementById('out').hidden = false;

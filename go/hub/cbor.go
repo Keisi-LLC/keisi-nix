@@ -135,51 +135,52 @@ func (d *cborDecoder) value() (any, error) {
 	return nil, errCBOR
 }
 
-// parseAttestationObject returns the credential id and P-256 public key in
-// an attestationObject's authenticator data, after checking the rpId hash.
-func parseAttestationObject(att []byte, rpID string) ([]byte, *ecdsa.PublicKey, error) {
+// parseAttestationObject returns the credential id, the P-256 public key
+// and the flags byte of an attestationObject's authenticator data, after
+// checking the rpId hash and that credential data is present (AT).
+func parseAttestationObject(att []byte, rpID string) ([]byte, *ecdsa.PublicKey, byte, error) {
 	d := &cborDecoder{b: att}
 	v, err := d.value()
 	if err != nil || len(d.b) != 0 {
-		return nil, nil, errCBOR
+		return nil, nil, 0, errCBOR
 	}
 	m, ok := v.(map[any]any)
 	if !ok {
-		return nil, nil, errCBOR
+		return nil, nil, 0, errCBOR
 	}
 	ad, ok := m["authData"].([]byte)
 	if !ok || len(ad) < 37+16+2 {
-		return nil, nil, errCBOR
+		return nil, nil, 0, errCBOR
 	}
 	rp := sha256.Sum256([]byte(rpID))
 	if !bytes.Equal(ad[:32], rp[:]) || ad[32]&0x40 == 0 {
-		return nil, nil, errors.New("not for this rpId, or no credential data")
+		return nil, nil, 0, errors.New("not for this rpId, or no credential data")
 	}
 	rest := ad[37+16:]
 	n := int(binary.BigEndian.Uint16(rest))
 	rest = rest[2:]
 	if n == 0 || n > len(rest) {
-		return nil, nil, errCBOR
+		return nil, nil, 0, errCBOR
 	}
 	cred := rest[:n]
 	kd := &cborDecoder{b: rest[n:]}
 	kv, err := kd.value()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 	key, ok := kv.(map[any]any)
 	if !ok {
-		return nil, nil, errCBOR
+		return nil, nil, 0, errCBOR
 	}
 	x, _ := key[int64(-2)].([]byte)
 	y, _ := key[int64(-3)].([]byte)
 	if key[int64(1)] != int64(2) || key[int64(3)] != int64(-7) || key[int64(-1)] != int64(1) || len(x) != 32 || len(y) != 32 {
-		return nil, nil, errors.New("not an ES256 P-256 key")
+		return nil, nil, 0, errors.New("not an ES256 P-256 key")
 	}
 	point := append(append([]byte{4}, x...), y...)
 	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), point)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
-	return append([]byte(nil), cred...), pub, nil
+	return append([]byte(nil), cred...), pub, ad[32], nil
 }

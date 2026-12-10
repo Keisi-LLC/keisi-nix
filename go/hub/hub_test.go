@@ -292,7 +292,7 @@ func TestLogin(t *testing.T) {
 	e := newEnv(t)
 	c := e.anon()
 	id, ch, m := beginLogin(t, c)
-	if m["rpId"] != testRPID || m["userVerification"] != "discouraged" {
+	if m["rpId"] != testRPID || m["userVerification"] != "required" {
 		t.Fatal(m)
 	}
 	ids := m["credentialIds"].([]any)
@@ -309,6 +309,8 @@ func TestLogin(t *testing.T) {
 		}},
 		{"wrong rpId", func(ch []byte) assertionJSON { return sign(e.key, ch, softauthn.Options{RPID: "evil.test.ts.net"}) }},
 		{"no user presence", func(ch []byte) assertionJSON { return sign(e.key, ch, softauthn.Options{Flags: 0x04}) }},
+		{"no user verification", func(ch []byte) assertionJSON { return sign(e.key, ch, softauthn.Options{Flags: 0x01}) }},
+		{"synced passkey", func(ch []byte) assertionJSON { return sign(e.key, ch, softauthn.Options{Flags: 0x0d}) }},
 		{"webauthn.create", func(ch []byte) assertionJSON { return sign(e.key, ch, softauthn.Options{Type: "webauthn.create"}) }},
 		{"other challenge", func(ch []byte) assertionJSON { return sign(e.key, make([]byte, 32), softauthn.Options{}) }},
 	}
@@ -478,8 +480,12 @@ func TestShipThroughTheHub(t *testing.T) {
 	if na != e.clk.now().Unix()+600 {
 		t.Fatalf("notafter %d", na)
 	}
+	nonce, _ := m["nonce"].(string)
+	if !idRe.MatchString(nonce) {
+		t.Fatalf("nonce %q", nonce)
+	}
 	want := approve.Statement{Target: testTarget, App: testApp, SHA256: sha, Commit: fakegithub.Release, Tag: fakegithub.ReleaseTag,
-		Expect: fakegithub.Base, NotAfter: na}
+		Expect: fakegithub.Base, NotAfter: na, Nonce: nonce}
 	if m["statement"] != want.String() || m["challenge"] != approve.EncodeB64(want.Challenge()) {
 		t.Fatalf("statement %v", m["statement"])
 	}
@@ -501,7 +507,7 @@ func TestShipThroughTheHub(t *testing.T) {
 		t.Fatal(e.rm.deploys)
 	}
 	req, err := approve.ParseRequest(e.rm.deploys[0])
-	if err != nil || req.Commit != fakegithub.Release || req.Expect != fakegithub.Base || req.SHA256 != sha || req.NotAfter != na {
+	if err != nil || req.Commit != fakegithub.Release || req.Expect != fakegithub.Base || req.SHA256 != sha || req.NotAfter != na || req.Nonce != nonce {
 		t.Fatalf("request %v %+v", err, req)
 	}
 	// The binary is gone; the approval too.
@@ -572,7 +578,7 @@ func TestPrepareOrder(t *testing.T) {
 		e.gh.SetTag(fakegithub.ReleaseTag, fakegithub.Later, true)
 		before := e.rm.liveN
 		m := c.prepare(id)
-		if m["code"] != "tag" || e.rm.liveN != before {
+		if m["code"] != "tag" || e.rm.liveN != before || e.rm.nonceN != 0 {
 			t.Fatalf("%v (live asked %d times)", m, e.rm.liveN-before)
 		}
 		if b := c.do("GET", "/review/"+id, nil, nil).Body; !strings.Contains(b, "moved while you were reading") {
@@ -586,8 +592,8 @@ func TestPrepareOrder(t *testing.T) {
 		c.markAll(id)
 		e.rm.setLive(testApp, testTarget, fakegithub.Later, "v2026.12.11")
 		m := c.prepare(id)
-		if m["code"] != "stale" {
-			t.Fatal(m)
+		if m["code"] != "stale" || e.rm.nonceN != 0 {
+			t.Fatal(m, e.rm.nonceN)
 		}
 		for _, u := range e.gh.Requests() {
 			if strings.Contains(u, "actions/") {
@@ -601,7 +607,7 @@ func TestPrepareOrder(t *testing.T) {
 		id := c.openReview(fakegithub.ReleaseTag)
 		c.markAll(id)
 		e.rm.down[testTarget] = true
-		if m := c.prepare(id); m["code"] != "unreachable" {
+		if m := c.prepare(id); m["code"] != "unreachable" || e.rm.nonceN != 0 {
 			t.Fatal(m)
 		}
 	})
@@ -611,7 +617,7 @@ func TestPrepareOrder(t *testing.T) {
 		c := e.login()
 		id := c.openReview("v2026.12.11")
 		c.markAll(id)
-		if m := c.prepare(id); m["code"] != "artifact" {
+		if m := c.prepare(id); m["code"] != "artifact" || e.rm.nonceN != 0 {
 			t.Fatal(m)
 		}
 	})
@@ -640,7 +646,7 @@ func TestApprovalRefusals(t *testing.T) {
 		}, 403},
 		{"statement for another binary", func(ch []byte) assertionJSON {
 			bad := approve.Statement{Target: testTarget, App: testApp, SHA256: strings.Repeat("a", 64), Commit: fakegithub.Release,
-				Tag: fakegithub.ReleaseTag, Expect: fakegithub.Base, NotAfter: e.clk.now().Unix() + 600}
+				Tag: fakegithub.ReleaseTag, Expect: fakegithub.Base, NotAfter: e.clk.now().Unix() + 600, Nonce: strings.Repeat("0", 32)}
 			return sign(e.key, bad.Challenge(), softauthn.Options{})
 		}, 403},
 		{"garbage", func(ch []byte) assertionJSON {
@@ -699,7 +705,7 @@ func TestJobStates(t *testing.T) {
 		}
 		return r.json(t)["job"].(string)
 	}
-	for code, words := range map[int]string{76: "changed while you were reviewing", 75: "did not start the deploy", 77: "refused the approval",
+	for code, words := range map[int]string{76: "changed while you were reviewing", 75: "is busy: another deploy", 77: "its nonce is unknown, expired or already used", 78: "could not check the approval",
 		97: "arrived damaged", 2: "refused the request", 1: "is NOT confirmed live"} {
 		e.rm.exit = code
 		j := e.waitJob(ship())
@@ -875,7 +881,10 @@ func TestConfig(t *testing.T) {
 
 func TestSSHArguments(t *testing.T) {
 	r := &SSHRemote{SSH: "/bin/ssh", KeyFile: "/k", Targets: map[string]TargetConfig{"box": {Host: "box.test", KnownHostsFile: "/kh"}}}
-	line := "approved demo " + strings.Repeat("a", 64) + " " + strings.Repeat("b", 40) + " v2026.12.10 " + strings.Repeat("c", 40) + " 1999999999 AA AA AA AA"
+	line := "approved demo " + strings.Repeat("a", 64) + " " + strings.Repeat("b", 40) + " v2026.12.10 " + strings.Repeat("c", 40) + " 1999999999 " + strings.Repeat("d", 32) + " AA AA AA AA"
+	if _, err := approve.ParseRequest(line); err != nil {
+		t.Fatal(err)
+	}
 	args, err := r.args("box", line)
 	if err != nil {
 		t.Fatal(err)
@@ -891,6 +900,9 @@ func TestSSHArguments(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Errorf("no %s", want)
 		}
+	}
+	if args, _ := r.args("box", "nonce demo"); args[len(args)-1] != "nonce demo" || args[len(args)-2] != "--" {
+		t.Fatal(args)
 	}
 	if _, err := r.args("other", line); err == nil {
 		t.Fatal("unknown target accepted")
@@ -909,32 +921,45 @@ func TestEnroll(t *testing.T) {
 	e := newEnv(t)
 	c := e.anon()
 	a, _ := softauthn.New()
+	other, _ := softauthn.New()
 	pub := a.PublicKey()
 	spki := mustSPKI(t, a)
-	r := c.do("POST", "/enroll/parse", map[string]string{"name": "yubikey-b", "credentialId": approve.EncodeB64(a.CredentialID),
-		"publicKey": approve.EncodeB64(spki), "attestationObject": ""}, nil)
-	m := r.json(t)
-	want := `{ name = "yubikey-b"; credentialId = "` + approve.EncodeB64(a.CredentialID) + `"; publicKey = "` + approve.EncodeB64(pub) + `"; }`
-	if m["nix"] != want {
-		t.Fatalf("%v\nwant %s", m, want)
-	}
-	// From an attestationObject (fmt none).
 	att := attestationObject(t, a, testRPID)
-	r = c.do("POST", "/enroll/parse", map[string]string{"name": "yubikey-b", "credentialId": approve.EncodeB64(a.CredentialID),
-		"publicKey": "", "attestationObject": approve.EncodeB64(att)}, nil)
-	if r.json(t)["nix"] != want {
-		t.Fatalf("attestationObject: %s", r.Body)
+	cred := approve.EncodeB64(a.CredentialID)
+	enroll := func(name, cred, spki, att string) resp {
+		return c.do("POST", "/enroll/parse", map[string]string{"name": name, "credentialId": cred, "publicKey": spki, "attestationObject": att}, nil)
 	}
-	// Refused: another rpId, another credential id, a bad name, garbage.
-	for name, body := range map[string]map[string]string{
-		"rpId":    {"name": "k", "credentialId": approve.EncodeB64(a.CredentialID), "publicKey": "", "attestationObject": approve.EncodeB64(attestationObject(t, a, "evil.test"))},
-		"credid":  {"name": "k", "credentialId": "AAAA", "publicKey": "", "attestationObject": approve.EncodeB64(att)},
-		"name":    {"name": "Key A", "credentialId": approve.EncodeB64(a.CredentialID), "publicKey": approve.EncodeB64(spki), "attestationObject": ""},
-		"garbage": {"name": "k", "credentialId": "AAAA", "publicKey": "", "attestationObject": "oWFhYWI"},
-	} {
-		if r := c.do("POST", "/enroll/parse", body, nil); r.Code != http.StatusBadRequest {
-			t.Errorf("%s: %d %s", name, r.Code, r.Body)
+	want := `{ name = "yubikey-b"; credentialId = "` + cred + `"; publicKey = "` + approve.EncodeB64(pub) + `"; }`
+	// Both (a browser with getPublicKey()), and the attestationObject alone.
+	for _, k := range []string{approve.EncodeB64(spki), ""} {
+		r := enroll("yubikey-b", cred, k, approve.EncodeB64(att))
+		if r.json(t)["nix"] != want {
+			t.Fatalf("%v\nwant %s", r.Body, want)
 		}
+	}
+	for name, cs := range map[string]struct {
+		r    resp
+		code string
+	}{
+		// getPublicKey() alone is not enough: the flags are in authData.
+		"no attestationObject": {enroll("k", cred, approve.EncodeB64(spki), ""), "attestation"},
+		"synced passkey (BE)":  {enroll("k", cred, "", approve.EncodeB64(attestationObjectFlags(t, a, testRPID, 0x4d))), "synced"},
+		"backed up (BS)":       {enroll("k", cred, "", approve.EncodeB64(attestationObjectFlags(t, a, testRPID, 0x55))), "synced"},
+		"no PIN (UV)":          {enroll("k", cred, "", approve.EncodeB64(attestationObjectFlags(t, a, testRPID, 0x41))), "no-uv"},
+		"key mismatch":         {enroll("k", cred, approve.EncodeB64(mustSPKI(t, other)), approve.EncodeB64(att)), "key-mismatch"},
+		"rpId":                 {enroll("k", cred, "", approve.EncodeB64(attestationObject(t, a, "evil.test"))), "attestation"},
+		"credid":               {enroll("k", "AAAA", "", approve.EncodeB64(att)), "credential"},
+		"name":                 {enroll("Key A", cred, approve.EncodeB64(spki), approve.EncodeB64(att)), "name"},
+		"garbage":              {enroll("k", "AAAA", "", "oWFhYWI"), "attestation"},
+	} {
+		if cs.r.Code != http.StatusBadRequest || cs.r.json(t)["code"] != cs.code {
+			t.Errorf("%s: %d %s (want %s)", name, cs.r.Code, cs.r.Body, cs.code)
+		}
+	}
+	// The page says what is needed.
+	p := c.do("GET", "/enroll", nil, nil).Body
+	if !strings.Contains(p, "with a PIN") || !strings.Contains(p, "Synced passkeys") {
+		t.Fatal("the enrol page does not say a hardware key with a PIN is needed")
 	}
 	// The enrolment stored nothing.
 	ents, _ := os.ReadDir(e.cfg.StateDir)
@@ -952,7 +977,7 @@ func TestCBORNeverPanics(t *testing.T) {
 		for _, b := range []byte{0x00, 0xff, 0x1b, 0x5b, 0xbf, 0x9f} {
 			m := append([]byte{}, att...)
 			m[i] = b
-			parseAttestationObject(m, testRPID)
+			parseAttestationObject(m, testRPID) // results ignored: it must only not panic
 			parseAttestationObject(m[:i], testRPID)
 		}
 	}
@@ -1055,5 +1080,100 @@ func TestPushAllowlist(t *testing.T) {
 	d := c.do("GET", "/", nil, nil).Body
 	if !strings.Contains(d, `name="vapid" content="`+approve.EncodeB64(e.s.vapid.Public())+`"`) {
 		t.Fatal("no VAPID key on the dashboard")
+	}
+}
+
+// The nonce: asked for last, parsed strictly, one per prepare, and spent by
+// any deploy attempt.
+func TestNonce(t *testing.T) {
+	e := newEnv(t)
+	c := e.login()
+	id := c.openReview(fakegithub.ReleaseTag)
+	if m := c.prepare(id); m["code"] != "unmarked" || e.rm.nonceN != 0 {
+		t.Fatalf("a nonce was asked for before the marks were checked: %v", m)
+	}
+	c.markAll(id)
+	// None could be issued (75).
+	e.rm.nonceExit = 75
+	if m := c.prepare(id); m["code"] != "nonce-busy" {
+		t.Fatal(m)
+	}
+	b := c.do("GET", "/review/"+id, nil, nil).Body
+	if !strings.Contains(b, "could not issue a nonce") || strings.Contains(b, "\x1b") || !strings.Contains(b, "64 unused nonces") {
+		t.Fatalf("review page: %s", b)
+	}
+	if ents, _ := filepath.Glob(filepath.Join(e.s.reviewDir(id), "dl-*")); len(ents) != 0 {
+		t.Fatalf("download kept after a refused nonce: %v", ents)
+	}
+	e.rm.nonceExit = 2
+	if m := c.prepare(id); m["code"] != "nonce-unexpected" {
+		t.Fatal(m)
+	}
+	e.rm.nonceExit = 0
+	n := strings.Repeat("a", 32)
+	for _, reply := range []string{
+		"keisi-nonce other " + n + "\n",
+		"keisi-nonce demo " + n,
+		"keisi-nonce demo " + n + "\nkeisi-nonce demo " + n + "\n",
+		"keisi-nonce demo " + strings.ToUpper(n) + "\n",
+		"keisi-nonce demo " + n[:31] + "\n",
+		"keisi-nonce  demo " + n + "\n",
+		"keisi-live demo " + n + "\n",
+		"",
+	} {
+		e.rm.nonceReply = reply
+		if reply == "" {
+			e.rm.nonceReply = "\n"
+		}
+		if m := c.prepare(id); m["code"] != "nonce-unexpected" {
+			t.Errorf("%q: %v", reply, m)
+		}
+	}
+	if b := c.do("GET", "/review/"+id, nil, nil).Body; !strings.Contains(b, "gave an unexpected answer") {
+		t.Fatal("no unexpected-answer reason on the review page")
+	}
+	e.rm.nonceReply = ""
+	e.rm.down[testTarget] = false
+	// Two prepares: two nonces, and the page shows the line with it.
+	m1 := c.prepare(id)
+	m2 := c.prepare(id)
+	if m1["ok"] != true || m2["ok"] != true || m1["nonce"] == m2["nonce"] {
+		t.Fatalf("%v %v", m1, m2)
+	}
+	if !strings.HasSuffix(m2["statement"].(string), " "+m2["nonce"].(string)) {
+		t.Fatal(m2["statement"])
+	}
+	ap := c.do("GET", "/review/"+id+"/approve", nil, nil).Body
+	if !strings.Contains(ap, m2["statement"].(string)) {
+		t.Fatalf("the approve page does not show the line with the nonce: %s", ap)
+	}
+	// The first nonce's statement is not the one prepared now.
+	if r := c.approve(id, sign(e.key, b64d(t, m1["challenge"].(string)), softauthn.Options{})); r.Code != http.StatusForbidden {
+		t.Fatalf("an earlier prepare's statement: %d", r.Code)
+	}
+	// A deploy that fails after the server consumed the nonce: the job and
+	// the review say the approval is used up; the job records the nonce.
+	m := c.prepare(id)
+	e.rm.setLive(testApp, testTarget, fakegithub.Later, "v2026.12.11") // after prepare: the server refuses with 76
+	r := c.approve(id, sign(e.key, b64d(t, m["challenge"].(string)), softauthn.Options{}))
+	if r.Code != 200 {
+		t.Fatalf("approve: %d %s", r.Code, r.Body)
+	}
+	j := e.waitJob(r.json(t)["job"].(string))
+	if j.Exit != 76 || j.Nonce != m["nonce"] {
+		t.Fatalf("%+v", j)
+	}
+	if jp := c.do("GET", "/job/"+j.ID, nil, nil).Body; !strings.Contains(jp, "This approval is used up") || !strings.Contains(jp, j.Nonce) {
+		t.Fatalf("job page: %s", jp)
+	}
+	if b := c.do("GET", "/review/"+id, nil, nil).Body; !strings.Contains(b, "Its approval is used up") {
+		t.Fatal("review page does not say the approval is used up")
+	}
+	// The same request again (a replay) is refused by the server: its nonce
+	// is gone.
+	e.rm.setLive(testApp, testTarget, fakegithub.Base, fakegithub.BaseTag)
+	code, _ := e.rm.Deploy(t.Context(), testTarget, e.rm.deploys[len(e.rm.deploys)-1], strings.NewReader(string(e.gh.Binary(fakegithub.Release))), &capped{max: 4096})
+	if code != 77 {
+		t.Fatalf("replay: %d", code)
 	}
 }

@@ -324,7 +324,7 @@ func (s *Server) postLogout(w http.ResponseWriter, r *http.Request, sess *sessio
 }
 
 func (s *Server) getLogin(w http.ResponseWriter, r *http.Request) {
-	s.renderScript(w, http.StatusOK, pageLogin, loginView{SignedIn: s.sessionFor(r) != nil})
+	s.renderScript(w, http.StatusOK, pageLogin, loginView{SignedIn: s.sessionFor(r) != nil, RequireUV: s.cfg.RequireUserVerification})
 }
 
 // ---- enrolment ----------------------------------------------------------------
@@ -349,8 +349,8 @@ func (s *Server) postEnrollParse(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name              string `json:"name"`
 		CredentialID      string `json:"credentialId"`
-		PublicKey         string `json:"publicKey"`         // SPKI DER (getPublicKey()), or ""
-		AttestationObject string `json:"attestationObject"` // CBOR, when getPublicKey() is missing
+		PublicKey         string `json:"publicKey"`         // SPKI DER (getPublicKey()), or "" (checked against the attestationObject)
+		AttestationObject string `json:"attestationObject"` // CBOR, always
 	}
 	if err := readJSON(r, &req); err != nil {
 		jsonError(w, http.StatusBadRequest, "malformed")
@@ -365,9 +365,37 @@ func (s *Server) postEnrollParse(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "credential")
 		return
 	}
-	var pub *ecdsa.PublicKey
-	switch {
-	case req.PublicKey != "":
+	// The attestationObject is required: its authenticator data says what
+	// kind of credential this is (the flags), whatever getPublicKey() gave.
+	if req.AttestationObject == "" {
+		jsonError(w, http.StatusBadRequest, "attestation")
+		return
+	}
+	att, err := decodeB64Field(req.AttestationObject, 16384)
+	if err != nil {
+		jsonError(w, http.StatusBadRequest, "attestation")
+		return
+	}
+	credFromAtt, pub, flags, err := parseAttestationObject(att, s.cfg.RPID)
+	if err != nil {
+		jsonError(w, http.StatusBadRequest, "attestation")
+		return
+	}
+	if subtle.ConstantTimeCompare(credFromAtt, cred) != 1 {
+		jsonError(w, http.StatusBadRequest, "credential")
+		return
+	}
+	// BE (backup eligible) or BS (backed up): a synced passkey (iCloud
+	// Keychain, a phone), which the servers refuse (approve.ErrBackup).
+	if flags&(approve.FlagBE|approve.FlagBS) != 0 {
+		jsonError(w, http.StatusBadRequest, "synced")
+		return
+	}
+	if s.cfg.RequireUserVerification && flags&approve.FlagUV == 0 {
+		jsonError(w, http.StatusBadRequest, "no-uv")
+		return
+	}
+	if req.PublicKey != "" {
 		der, err := decodeB64Field(req.PublicKey, 1024)
 		if err != nil {
 			jsonError(w, http.StatusBadRequest, "key")
@@ -379,26 +407,10 @@ func (s *Server) postEnrollParse(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, http.StatusBadRequest, "not-p256")
 			return
 		}
-		pub = ek
-	case req.AttestationObject != "":
-		att, err := decodeB64Field(req.AttestationObject, 16384)
-		if err != nil {
-			jsonError(w, http.StatusBadRequest, "attestation")
+		if !ek.Equal(pub) {
+			jsonError(w, http.StatusBadRequest, "key-mismatch")
 			return
 		}
-		credFromAtt, k, err := parseAttestationObject(att, s.cfg.RPID)
-		if err != nil {
-			jsonError(w, http.StatusBadRequest, "attestation")
-			return
-		}
-		if subtle.ConstantTimeCompare(credFromAtt, cred) != 1 {
-			jsonError(w, http.StatusBadRequest, "credential")
-			return
-		}
-		pub = k
-	default:
-		jsonError(w, http.StatusBadRequest, "key")
-		return
 	}
 	line, err := approve.FormatKey(approve.Key{Name: req.Name, CredentialID: cred, PublicKey: pub})
 	if err != nil {

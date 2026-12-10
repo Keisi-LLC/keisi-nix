@@ -44,6 +44,7 @@ type jobRecord struct {
 	Base     string    `json:"base"`
 	SHA256   string    `json:"sha256"`
 	NotAfter int64     `json:"notAfter"`
+	Nonce    string    `json:"nonce"` // the target's nonce the approval names
 	Signer   string    `json:"signer"`
 	Dir      string    `json:"dir"` // the review's dl-<hex> it uploads
 	Started  time.Time `json:"started"`
@@ -63,7 +64,7 @@ func (j *jobRecord) check(id string) error {
 		return errCorrupt
 	case !review.ValidTag(j.Tag) || !review.ValidSHA(j.Commit) || !review.ValidSHA(j.Base) || !hex64.MatchString(j.SHA256):
 		return errCorrupt
-	case !dlDirRe.MatchString(j.Dir):
+	case !dlDirRe.MatchString(j.Dir) || !idRe.MatchString(j.Nonce):
 		return errCorrupt
 	}
 	if _, err := ParseAppName(j.App); err != nil {
@@ -119,7 +120,7 @@ func (s *Server) startJob(lr *loadedReview, p *pendingApproval, signer, line str
 	release := func() { s.mu.Lock(); delete(s.running, key); s.mu.Unlock() }
 
 	j := &jobRecord{Version: 1, ID: id, Review: lr.meta.ID, App: p.App, Target: p.Target, Tag: p.Tag, Commit: p.Commit,
-		Base: p.Expect, SHA256: p.SHA256, NotAfter: p.NotAfter, Signer: signer, Dir: p.Dir, Started: s.now().UTC(),
+		Base: p.Expect, SHA256: p.SHA256, NotAfter: p.NotAfter, Nonce: p.Nonce, Signer: signer, Dir: p.Dir, Started: s.now().UTC(),
 		State: jobRunning, Exit: -1}
 	if err := mkdirs(s.jobDir(id)); err != nil {
 		release()
@@ -429,14 +430,23 @@ func exitMeaning(j *jobRecord) string {
 	case 2:
 		return j.Target + " refused the request (see its \"refused\" line above); nothing deployed."
 	case 75:
-		return j.Target + " did not start the deploy (another deploy of " + j.App + " may be under way, or the approval could not be checked; see above); nothing deployed."
+		return j.Target + " is busy: another deploy of " + j.App + " is under way there. Nothing deployed."
 	case 77:
-		return j.Target + " refused the approval (see its keisi-approve-verify line above); nothing deployed."
+		return j.Target + " refused the approval: the assertion is not valid or has expired, or its nonce is unknown, expired or already used (see its line above). Nothing deployed."
+	case 78:
+		return j.Target + " could not check the approval: its own configuration (keys file, rpId or origin) is wrong; see its line above and journalctl -t keisi-hub there. Nothing deployed."
 	case -1:
 		return "The deploy did not start."
 	}
 	return fmt.Sprintf("keisi-deploy on %s exited %d; %s %s is NOT confirmed live (see its output above; it rolls back on a failed health check).",
 		j.Target, j.Exit, j.App, j.Tag)
+}
+
+// nonceSpent reports whether a job that did not end live reached the
+// server with its approval, so the target may have consumed the nonce: any
+// deploy attempt does (except when the hub never sent it).
+func nonceSpent(j *jobRecord) bool {
+	return j.State != jobRunning && j.State != jobLive && j.Note != "binary-changed" && !(j.State == jobFailed && j.Exit == -1)
 }
 
 func (s *Server) getJob(w http.ResponseWriter, r *http.Request, sess *session) {
@@ -455,7 +465,7 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request, sess *session) {
 		s.textError(w, r, 500, "This job's record is damaged; see /problems. Check the server.")
 		return
 	}
-	v := jobPageView{textCommon: textCommon{CSRF: sess.CSRF}, Job: j, Running: j.State == jobRunning, Outcome: exitMeaning(j), ReviewID: j.Review}
+	v := jobPageView{textCommon: textCommon{CSRF: sess.CSRF}, Job: j, Running: j.State == jobRunning, Outcome: exitMeaning(j), ReviewID: j.Review, Again: nonceSpent(j)}
 	if raw, err := readCapped(filepath.Join(s.jobDir(id), "output.log"), maxJobOutput); err == nil {
 		v.Lost = len(raw) >= maxJobOutput
 		for _, l := range strings.Split(strings.TrimSuffix(string(review.Scrub(raw, "", false)), "\n"), "\n") {

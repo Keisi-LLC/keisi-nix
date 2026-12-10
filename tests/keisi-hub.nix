@@ -175,6 +175,9 @@ pkgs.testers.runNixOSTest {
     BASE = "${origin}"
     BASE_C, RELEASE_C, LATER_C = "1" * 40, "2" * 40, "3" * 40
     LIVE_DIR = "/var/lib/keisi-ship-live"
+    NONCES = "/var/lib/keisi-ship-hub/nonces"
+    def nonces_issued():
+        return int(box.succeed(f"ls {NONCES} | grep -c '^demo\\.' || true").strip())
     def fake_sha(commit):
         return hashlib.sha256(b"\x7fELF keisi-hub test binary for demo at " + commit.encode() + b"\n").hexdigest()
 
@@ -206,7 +209,8 @@ pkgs.testers.runNixOSTest {
         return code, body, headers
 
     def sign(statement, key="/root/approval_a"):
-        f = hub.succeed(f"{TS} sign {key} ${hubName} {BASE} {shlex.quote(statement)}").split()
+        # -flags 5: user present and verified (the servers and the hub require UV).
+        f = hub.succeed(f"{TS} sign -flags 5 {key} ${hubName} {BASE} {shlex.quote(statement)}").split()
         return {"credentialId": f[0], "authenticatorData": f[1], "clientDataJSON": f[2], "signature": f[3]}
 
     def login(key="/root/approval_a", jar="/root/jar"):
@@ -284,13 +288,20 @@ pkgs.testers.runNixOSTest {
         assert "script-src" not in h and "&lt;script&gt;alert(1)&lt;/script&gt;" in page and "<script>alert" not in page, page
         code, body, _ = curl("POST", f"/review/{rid}/prepare", json_body={}, csrf=csrf)
         assert code == 409 and json.loads(body)["code"] == "unmarked", body
+        assert nonces_issued() == 0
         n = mark_all(rid, csrf)
         assert n >= 4, n
         _, body, _ = curl("POST", f"/review/{rid}/prepare", json_body={}, csrf=csrf, expect=200)
         p = json.loads(body)
         sha = fake_sha(RELEASE_C)
-        want = f"keisi-approve-v1 box demo {sha} {RELEASE_C} v2026.12.10 {BASE_C} {p['notAfter']}"
+        # The nonce comes from the box (`nonce demo` over ssh), last.
+        assert re.fullmatch(r"[0-9a-f]{32}", p["nonce"]), p
+        box.succeed(f"test -f {NONCES}/demo.{p['nonce']}")
+        want = f"keisi-approve-v1 box demo {sha} {RELEASE_C} v2026.12.10 {BASE_C} {p['notAfter']} {p['nonce']}"
         assert p["statement"] == want and p["sha256"] == sha, p
+        _, ap, _ = curl("GET", f"/review/{rid}/approve", expect=200)
+        assert want in ap and ("key&#39;s PIN" in ap or "key's PIN" in ap), ap
+        first_nonce = p["nonce"]
         # A login's assertion is not an approval; and the approval is then used up.
         _, lb, _ = curl("POST", "/login/begin", json_body={}, jar="/root/jar_l", expect=200)
         code, body, _ = curl("POST", f"/review/{rid}/approve", json_body=sign(json.loads(lb)["statement"]), csrf=csrf)
@@ -301,7 +312,9 @@ pkgs.testers.runNixOSTest {
         # Again, properly.
         _, body, _ = curl("POST", f"/review/{rid}/prepare", json_body={}, csrf=csrf, expect=200)
         p = json.loads(body)
-        _, body, _ = curl("POST", f"/review/{rid}/approve", json_body=sign(p["statement"]), csrf=csrf, expect=200)
+        assert p["nonce"] != first_nonce, p
+        signed = sign(p["statement"])
+        _, body, _ = curl("POST", f"/review/{rid}/approve", json_body=signed, csrf=csrf, expect=200)
         job = json.loads(body)["job"]
         for _ in range(120):
             _, jp, h = curl("GET", f"/job/{job}", expect=200)
@@ -316,6 +329,21 @@ pkgs.testers.runNixOSTest {
         assert RELEASE_C in hist and "yubikey-a" in hist, hist
         # The binary is not kept.
         hub.succeed(f"! ls -d /var/lib/keisi-hub/reviews/{rid}/dl-* 2>/dev/null")
+        # The nonce is consumed on the box.
+        box.succeed(f"! test -e {NONCES}/demo.{p['nonce']}")
+
+    with subtest("the same approval replayed after the deploy: the box refuses it (77)"):
+        line = " ".join(["approved", "demo", sha, RELEASE_C, "v2026.12.10", BASE_C, str(p["notAfter"]), p["nonce"],
+                         signed["credentialId"], signed["authenticatorData"], signed["clientDataJSON"], signed["signature"]])
+        hub.succeed(f"printf '\\177ELF keisi-hub test binary for demo at %s\\n' {RELEASE_C} >/root/rel.bin")
+        assert hub.succeed("sha256sum </root/rel.bin | cut -d' ' -f1").strip() == sha
+        status, out = hub.execute(
+            "ssh -F none -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
+            f"-o LogLevel=ERROR -i /etc/keisi-hub-test/ssh-key shiphub@box -- {shlex.quote(line)} </root/rel.bin 2>&1")
+        assert status == 77, (status, out)
+        rec = box.succeed(f"cat {LIVE_DIR}/demo").split()
+        assert rec[0] == RELEASE_C, rec
+        box.succeed(f"journalctl -t keisi-hub | grep -q 'nonce {p['nonce']} was already used'")
 
     with subtest("a moved tag, and a changed live commit, are refused before anything is sent"):
         control("tag", {"tag": "v2026.12.11", "commit": LATER_C, "built": True})
@@ -323,12 +351,15 @@ pkgs.testers.runNixOSTest {
         rid2 = open_review("v2026.12.11", csrf)
         mark_all(rid2, csrf)
         control("tag", {"tag": "v2026.12.11", "commit": RELEASE_C, "built": True})
+        before = nonces_issued()
         code, body, _ = curl("POST", f"/review/{rid2}/prepare", json_body={}, csrf=csrf)
         assert code == 409 and json.loads(body)["code"] == "tag", body
         control("tag", {"tag": "v2026.12.11", "commit": LATER_C, "built": True})
         box.succeed(f"sed -i 's/^{RELEASE_C}/{'4' * 40}/' {LIVE_DIR}/demo")
         code, body, _ = curl("POST", f"/review/{rid2}/prepare", json_body={}, csrf=csrf)
         assert code == 409 and json.loads(body)["code"] == "stale", body
+        # Neither refusal asked the box for a nonce.
+        assert nonces_issued() == before, (before, nonces_issued())
         box.succeed(f"sed -i 's/^{'4' * 40}/{RELEASE_C}/' {LIVE_DIR}/demo")
 
     with subtest("restart: the session and the state survive; files are private"):
