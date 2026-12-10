@@ -25,6 +25,10 @@
       # The on-box deploy tool, also exposed so you can `nix run` / inspect it.
       packages = forAllSystems (pkgs: {
         keisi-deploy = pkgs.callPackage ./pkgs/keisi-deploy.nix { };
+        # keisi-hub approvals: the server's verifier (also the hub's, for
+        # logins: go/approve), and a software authenticator for tests only.
+        keisi-approve-verify = pkgs.callPackage ./pkgs/keisi-approve-verify.nix { };
+        keisi-approve-testsign = pkgs.callPackage ./pkgs/keisi-approve-testsign.nix { };
       });
 
       # Scaffolds: `nix flake init -t github:<owner>/keisi-nix#app|#infra`
