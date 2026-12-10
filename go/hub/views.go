@@ -138,6 +138,8 @@ type approveView struct {
 	Pending    pendingView
 	// The last attempt was refused (the reason is on the review page).
 	Refused bool
+	// TestGitHub: as loginView's.
+	TestGitHub bool
 }
 
 type pendingView struct {
@@ -164,6 +166,8 @@ func (approveView) scriptView()   {}
 
 type textCommon struct {
 	CSRF string
+	// TestGitHub: as loginView's (shown on the review page).
+	TestGitHub bool
 }
 
 type errorView struct {
@@ -228,6 +232,8 @@ type jobPageView struct {
 	Running bool
 	// Confirmed: live, as the server's record said afterwards.
 	Confirmed bool
+	// StateWord: the state as the page says it (jobStateWord).
+	StateWord string
 	Output    []review.Text
 	Lost      bool
 	Outcome   string

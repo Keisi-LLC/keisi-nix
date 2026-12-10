@@ -376,7 +376,7 @@ func (s *Server) getReview(w http.ResponseWriter, r *http.Request, sess *session
 		return
 	}
 	id := lr.meta.ID
-	v := reviewPageView{textCommon: textCommon{CSRF: sess.CSRF}, ID: id, Meta: lr.meta, Review: lr.rv, LastError: lr.meta.LastError}
+	v := reviewPageView{textCommon: textCommon{CSRF: sess.CSRF, TestGitHub: s.cfg.TestGitHubBaseURL != ""}, ID: id, Meta: lr.meta, Review: lr.rv, LastError: lr.meta.LastError}
 	for i, e := range lr.rv.Sensitive.Entries {
 		n := i + 1
 		v.Sensitive = append(v.Sensitive, itemRow{N: n, Name: e.Path, Sub: e.Status, Marked: lr.sensitiveMarked(n),
@@ -393,10 +393,7 @@ func (s *Server) getReview(w http.ResponseWriter, r *http.Request, sess *session
 	if n := len(lr.meta.Jobs); n > 0 {
 		v.JobID = lr.meta.Jobs[n-1]
 		if jr, err := s.loadJob(v.JobID); err == nil {
-			v.JobState = jr.State
-			if jr.State == jobLive && !jobConfirmed(jr) {
-				v.JobState = "ended (exit 0), not confirmed live"
-			}
+			v.JobState = jobStateWord(jr)
 			v.JobSpent = nonceSpent(jr)
 		}
 	}

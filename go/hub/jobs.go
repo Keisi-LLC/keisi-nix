@@ -299,6 +299,10 @@ func (s *Server) cleanup() {
 		case err == nil && !busy:
 			var p pendingApproval
 			perr := readJSONFile(s.pendingPath(id), maxSmallFile, &p)
+			if perr == nil && (p.Version != 1 || p.Review != id || p.Target != m.Target || p.App != m.App || p.Commit != m.Commit || p.Tag != m.Tag ||
+				p.Expect != m.Base || !dlDirRe.MatchString(p.Dir) || p.statement().Validate() != nil) {
+				perr = errCorrupt
+			}
 			switch {
 			case perr == nil && p.NotAfter < now.Unix():
 				s.dropPending(id, p.Dir)
@@ -308,6 +312,14 @@ func (s *Server) cleanup() {
 				// Damaged (the pages only report it): dropped here.
 				s.problem("the prepared approval of review %s was damaged and is dropped: %v", id, perr)
 				s.dropPending(id, "")
+			}
+		case err != nil && !errors.Is(err, os.ErrNotExist):
+			// A review whose meta.json does not read: no page shows it.
+			// Reported once, and removed when the directory is as old as
+			// any review may get.
+			s.problemOnce("meta "+id, "review %s has a damaged meta.json (%v); it is removed when it is %d days old", id, err, int(reviewMaxAge/(24*time.Hour)))
+			if fi, serr := os.Stat(s.reviewDir(id)); serr == nil && now.Sub(fi.ModTime()) > reviewMaxAge {
+				os.RemoveAll(s.reviewDir(id))
 			}
 		}
 		mu.Unlock()
@@ -456,11 +468,11 @@ func exitMeaning(j *jobRecord) string {
 		j.Target, j.Exit, j.App, j.Tag)
 }
 
-// nonceSpent reports whether a job that did not end live reached the
+// nonceSpent reports whether a job that did not end confirmed live reached the
 // server with its approval, so the target may have consumed the nonce: any
 // deploy attempt does (except when the hub never sent it).
 func nonceSpent(j *jobRecord) bool {
-	return j.State != jobRunning && j.State != jobLive && j.Note != "binary-changed" && !(j.State == jobFailed && j.Exit == -1)
+	return j.State != jobRunning && !jobConfirmed(j) && j.Note != "binary-changed" && !(j.State == jobFailed && j.Exit == -1)
 }
 
 func (s *Server) getJob(w http.ResponseWriter, r *http.Request, sess *session) {
@@ -479,7 +491,7 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request, sess *session) {
 		s.textError(w, r, 500, "This job's record is damaged; see /problems. Check the server.")
 		return
 	}
-	v := jobPageView{textCommon: textCommon{CSRF: sess.CSRF}, Job: j, Running: j.State == jobRunning, Confirmed: jobConfirmed(j),
+	v := jobPageView{textCommon: textCommon{CSRF: sess.CSRF}, Job: j, Running: j.State == jobRunning, Confirmed: jobConfirmed(j), StateWord: jobStateWord(j),
 		Outcome: exitMeaning(j), ReviewID: j.Review, Again: nonceSpent(j)}
 	if raw, err := readCapped(filepath.Join(s.jobDir(id), "output.log"), maxJobOutput); err == nil {
 		v.Lost = len(raw) >= maxJobOutput
@@ -506,6 +518,15 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request, sess *session) {
 // jobConfirmed: the deploy exited 0 and the server's record, asked
 // afterwards, names the commit.
 func jobConfirmed(j *jobRecord) bool { return j.State == jobLive && j.Note == "" }
+
+// jobStateWord is a job's state as the pages say it: "live" only when
+// confirmed.
+func jobStateWord(j *jobRecord) string {
+	if j.State == jobLive && !jobConfirmed(j) {
+		return "ended, not confirmed live"
+	}
+	return j.State
+}
 
 // lastStep is the job page's last step: ticked only when confirmed.
 func lastStep(j *jobRecord) jobStep {

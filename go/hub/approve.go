@@ -119,6 +119,7 @@ func (s *Server) getApprove(w http.ResponseWriter, r *http.Request, sess *sessio
 		Additions:  rv.Compare.Additions,
 		Deletions:  rv.Compare.Deletions,
 		Refused:    lr.meta.LastError != "",
+		TestGitHub: s.cfg.TestGitHubBaseURL != "",
 	}
 	var errs []error
 	pe := func(e error) { errs = append(errs, e) }
@@ -387,6 +388,12 @@ func (s *Server) postApprove(w http.ResponseWriter, r *http.Request, sess *sessi
 		s.setLastError(id, msg)
 		s.logf("keisi-hub: review %s: approval refused (%s)", id, code)
 		jsonError(w, http.StatusForbidden, code)
+	}
+	// As at prepare: a review made under allowLarge is not approved once
+	// the configuration has it off.
+	if (lr.rv.NotShown != "" || lr.rv.AllowLarge) && !s.cfg.AllowLarge {
+		burn("large", "This review was made while allowLarge was on, and the hub's configuration now has it off; the approval is used up. Start a new review.")
+		return
 	}
 	// Every item must still be marked (marks changed since prepare drop
 	// the approval too; this is the check at the point of use).

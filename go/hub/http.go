@@ -317,10 +317,10 @@ func (l *limiter) allow(key string, now time.Time) bool {
 			}
 		}
 		for len(l.m) >= l.maxKeys {
-			oldest := ""
+			oldest, found := "", false
 			for k, x := range l.m {
-				if oldest == "" || x.start.Before(l.m[oldest].start) {
-					oldest = k
+				if !found || x.start.Before(l.m[oldest].start) {
+					oldest, found = k, true
 				}
 			}
 			delete(l.m, oldest)

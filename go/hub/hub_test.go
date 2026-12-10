@@ -1512,6 +1512,12 @@ func TestJobLiveNotConfirmed(t *testing.T) {
 			!strings.Contains(b, "box reported: approval and upload checked") {
 			t.Errorf("%s: job page: %s", name, b)
 		}
+		// No row of the page says "live" for it, and the approval is said
+		// to be used up (the server consumed the nonce).
+		if strings.Contains(b, "<dd>live") || !strings.Contains(b, "<dd>ended, not confirmed live (exit 0)</dd>") ||
+			!strings.Contains(b, "This approval is used up") {
+			t.Errorf("%s: job page state: %s", name, b)
+		}
 		lr, _ := e.s.loadReview(rid)
 		if e.s.reviewDeployed(lr.meta) {
 			t.Errorf("%s: the review counts as deployed", name)
@@ -1609,8 +1615,22 @@ func TestAllowLargeTurnedOff(t *testing.T) {
 	}
 	e.cfg.AllowLarge = true
 	e.start()
-	if m := c.prepare(id); m["ok"] != true {
+	m := c.prepare(id)
+	if m["ok"] != true {
 		t.Fatalf("prepare with allowLarge on: %v", m)
+	}
+	// Turned off between prepare and approve: refused at approve too, and
+	// the approval is used up.
+	e.cfg.AllowLarge = false
+	e.start()
+	if r := c.approve(id, sign(e.key, b64d(t, m["challenge"].(string)), softauthn.Options{})); r.Code != http.StatusForbidden || r.json(t)["code"] != "large" {
+		t.Fatalf("approve with allowLarge off: %d %s", r.Code, r.Body)
+	}
+	if _, err := os.Stat(e.s.pendingPath(id)); err == nil {
+		t.Fatal("the refused approval was kept")
+	}
+	if len(e.rm.deploys) != 0 {
+		t.Fatal("a deploy was started")
 	}
 }
 
@@ -1718,10 +1738,16 @@ func TestDiffMismatchNames(t *testing.T) {
 	if m := diffMismatch(rv); len(m) != 2 || !strings.Contains(m[0], "cannot be compared") || !strings.Contains(m[1], `"a/sp\303\251cial"`) {
 		t.Fatalf("one unplain name too many: %v", m)
 	}
-	rv.Compare.Truncated = "GitHub lists at most 300 changed files"
+	// A short commit list does not turn the file check off; a file list at
+	// GitHub's limit (it may be cut) does.
+	rv.Compare.Truncated = "GitHub listed only 250 of 300 commits"
 	rv.Compare.Files = rv.Compare.Files[:1]
+	if m := diffMismatch(rv); len(m) != 2 {
+		t.Fatalf("a whole file list with a short commit list is compared: %v", m)
+	}
+	rv.Compare.FilesListed = review.CompareMaxFiles
 	if m := diffMismatch(rv); len(m) != 0 {
-		t.Fatalf("a truncated list is not compared: %v", m)
+		t.Fatalf("a cut file list is not compared: %v", m)
 	}
 }
 
@@ -1741,6 +1767,80 @@ func TestTestGitHubBanner(t *testing.T) {
 	}
 	if strings.Contains(c.do("GET", "/", nil, nil).Body, e.ghsrv.URL) {
 		t.Fatal("the page shows the configured URL")
+	}
+	// And where the decision is made: the review and approve pages.
+	id := c.openReview(fakegithub.ReleaseTag)
+	for _, path := range []string{"/review/" + id, "/review/" + id + "/approve"} {
+		if !strings.Contains(c.do("GET", path, nil, nil).Body, banner) {
+			t.Fatalf("no banner on %s", path)
+		}
+	}
+}
+
+// One client address cannot push another's login challenge out: each holds
+// at most maxLoginsPerAddr, replacing its own oldest.
+func TestPendingLoginsPerAddress(t *testing.T) {
+	ls := newLoginStore()
+	now := time.Unix(1_700_000_000, 0)
+	ls.add("victim", pendingLogin{expires: now.Add(loginLife), addr: "100.64.0.1"}, now)
+	for i := 0; i < 500; i++ {
+		at := now.Add(time.Duration(i) * time.Millisecond)
+		ls.add(fmt.Sprintf("a%d", i), pendingLogin{expires: at.Add(loginLife), addr: "100.64.0.2"}, at)
+		ls.add(fmt.Sprintf("b%d", i), pendingLogin{expires: at.Add(loginLife), addr: ""}, at)
+	}
+	if len(ls.m) != 1+2*maxLoginsPerAddr {
+		t.Fatalf("%d challenges held", len(ls.m))
+	}
+	if _, ok := ls.take("a0", now); ok {
+		t.Fatal("an address kept more than its own newest challenges")
+	}
+	if _, ok := ls.take("a499", now); !ok {
+		t.Fatal("an address lost its newest challenge")
+	}
+	if _, ok := ls.take("victim", now.Add(time.Minute)); !ok {
+		t.Fatal("another address's challenges pushed this one out")
+	}
+}
+
+// cleanup drops a prepared approval that reads but is not this review's,
+// and reports a review whose meta.json does not read.
+func TestCleanupDamagedState(t *testing.T) {
+	e := newEnv(t)
+	c := e.login()
+	id := c.openReview(fakegithub.ReleaseTag)
+	c.markAll(id)
+	if m := c.prepare(id); m["ok"] != true {
+		t.Fatalf("prepare: %v", m)
+	}
+	var p pendingApproval
+	if err := readJSONFile(e.s.pendingPath(id), maxSmallFile, &p); err != nil {
+		t.Fatal(err)
+	}
+	p.Review = strings.Repeat("f", 32)
+	if err := writeJSONFile(e.s.pendingPath(id), &p); err != nil {
+		t.Fatal(err)
+	}
+	e.s.cleanup()
+	if _, err := os.Stat(e.s.pendingPath(id)); err == nil {
+		t.Fatal("cleanup kept an approval that is not this review's")
+	}
+	if _, err := os.Stat(filepath.Join(e.s.reviewDir(id), p.Dir)); err == nil {
+		t.Fatal("cleanup kept its download")
+	}
+	os.WriteFile(filepath.Join(e.s.reviewDir(id), "meta.json"), []byte("garbage"), 0o600)
+	e.s.cleanup()
+	e.s.cleanup()
+	if n := strings.Count(strings.Join(e.s.problemList(), "\n"), "review "+id+" has a damaged meta.json"); n != 1 {
+		t.Fatalf("reported %d times", n)
+	}
+	if _, err := os.Stat(e.s.reviewDir(id)); err != nil {
+		t.Fatal("a new damaged review was removed at once")
+	}
+	old := e.s.now().Add(-reviewMaxAge - time.Hour)
+	os.Chtimes(e.s.reviewDir(id), old, old)
+	e.s.cleanup()
+	if _, err := os.Stat(e.s.reviewDir(id)); err == nil {
+		t.Fatal("an old damaged review was kept")
 	}
 }
 

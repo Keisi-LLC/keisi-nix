@@ -39,13 +39,13 @@ func diffRefusal(rv *review.Review) (string, string) {
 }
 
 // diffMismatch compares the comparison's file list with the diff's files,
-// when the list is whole (not truncated). A listed file whose names are
+// when the list is whole (fewer than GitHub's limit of 300 files). A listed file whose names are
 // plain (printable ASCII, no space, quote, backslash or '?', at most 200
 // characters: git writes them unquoted and Scrub leaves them alone) must
 // have the header "a/<previous name> b/<name>"; the other listed files are
 // matched by count against the diff's files left over.
 func diffMismatch(rv *review.Review) []string {
-	if rv.Compare == nil || rv.Compare.Truncated != "" {
+	if rv.Compare == nil || rv.Compare.FilesListed >= review.CompareMaxFiles {
 		return nil
 	}
 	headers := map[string]int{}

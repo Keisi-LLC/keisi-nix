@@ -5,6 +5,7 @@
 <script src="/static/approve.js" defer></script>{{end}}
 {{define "body"}}
 <header class="bar"><h1>Ship to {{.Target}}?</h1><a href="/review/{{.ID}}">Review</a></header>
+{{if .TestGitHub}}<p class="notice bad"><strong>Test configuration.</strong> This hub talks to a test GitHub (services.keisi-hub.internal.testGitHubBaseURL is set), not to github.com. Do not ship real releases from it.</p>{{end}}
 <p class="mute">Your security key signs this exact binary for this server. The server checks the signature itself before it deploys.</p>
 <section class="card">
 <dl class="facts">

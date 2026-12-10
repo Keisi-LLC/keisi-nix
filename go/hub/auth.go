@@ -193,16 +193,22 @@ func setSessionCookie(w http.ResponseWriter, v string, maxAge int) {
 // ---- login ------------------------------------------------------------------
 
 const (
-	loginLife       = 5 * time.Minute
-	maxPendingLogin = 32
+	loginLife = 5 * time.Minute
+	// A client address holds at most maxLoginsPerAddr challenges (a new one
+	// replaces its own oldest), so one device cannot push out another's.
+	// The table holds that many for every address the limiter tracks.
+	maxLoginsPerAddr = 4
+	maxPendingLogin  = maxLoginsPerAddr * limiterClients
 )
 
 type pendingLogin struct {
 	challenge []byte
 	expires   time.Time
+	addr      string // the client address that asked (clientAddr)
 }
 
-// loginStore holds login challenges in memory: single use, 5 minutes.
+// loginStore holds login challenges in memory: single use, 5 minutes, at
+// most maxLoginsPerAddr per client address.
 type loginStore struct {
 	mu sync.Mutex
 	m  map[string]pendingLogin
@@ -230,16 +236,33 @@ func (ls *loginStore) add(id string, p pendingLogin, now time.Time) {
 			delete(ls.m, k)
 		}
 	}
-	for len(ls.m) >= maxPendingLogin {
-		var oldest string
-		for k, x := range ls.m {
-			if oldest == "" || x.expires.Before(ls.m[oldest].expires) {
-				oldest = k
-			}
-		}
-		delete(ls.m, oldest)
+	// The oldest of this address's, then (only with more addresses than
+	// the limiter tracks) the oldest of all.
+	for ls.evictOldest(func(x pendingLogin) bool { return x.addr == p.addr }, maxLoginsPerAddr) {
+	}
+	for ls.evictOldest(func(pendingLogin) bool { return true }, maxPendingLogin) {
 	}
 	ls.m[id] = p
+}
+
+// evictOldest removes the oldest entry that match accepts, if at least max
+// of them are held; it reports whether it removed one.
+func (ls *loginStore) evictOldest(match func(pendingLogin) bool, max int) bool {
+	n, oldest, found := 0, "", false
+	for k, x := range ls.m {
+		if !match(x) {
+			continue
+		}
+		n++
+		if !found || x.expires.Before(ls.m[oldest].expires) {
+			oldest, found = k, true
+		}
+	}
+	if n < max || !found {
+		return false
+	}
+	delete(ls.m, oldest)
+	return true
 }
 
 // credentialIDs are the enrolled keys' credential ids, base64url.
@@ -293,7 +316,7 @@ func (s *Server) postLoginBegin(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "internal")
 		return
 	}
-	s.logins.add(id.String(), pendingLogin{challenge: ch[:], expires: now.Add(loginLife)}, now)
+	s.logins.add(id.String(), pendingLogin{challenge: ch[:], expires: now.Add(loginLife), addr: clientAddr(r)}, now)
 	writeJSONResponse(w, http.StatusOK, loginBeginReply{
 		OK: true, ID: id, Challenge: challenge, Statement: text,
 		CredentialIDs: creds, RPID: rpID, UserVerification: uv,

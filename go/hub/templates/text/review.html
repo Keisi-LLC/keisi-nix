@@ -2,6 +2,7 @@
 {{define "head"}}{{end}}
 {{define "body"}}{{$rv := .Review}}{{$c := .Review.Compare}}
 <header class="bar"><h1>{{$rv.App}} {{$rv.Tag}}</h1><a href="/">Dashboard</a></header>
+{{if .TestGitHub}}<p class="notice bad"><strong>Test configuration.</strong> This hub talks to a test GitHub (services.keisi-hub.internal.testGitHubBaseURL is set), not to github.com. Do not ship real releases from it.</p>{{end}}
 <p class="mute">to {{$rv.Target}} · since {{$rv.BaseTag}} ({{$rv.BaseWhen}}) · {{$c.CommitsListed}} commits, {{$c.FilesListed}} files, +{{$c.Additions}} -{{$c.Deletions}}</p>
 {{if .LastError}}<div class="notice bad"><strong>The last attempt was refused.</strong><p class="pre">{{.LastError}}</p></div>{{end}}
 {{if $rv.NotShown}}<div class="notice bad"><strong>Not everything could be shown here:</strong> {{$rv.NotShown}}. Large releases are allowed on this hub: read this release in full on GitHub before you approve it.<p class="mono">{{$rv.CompareURL}}</p></div>{{end}}

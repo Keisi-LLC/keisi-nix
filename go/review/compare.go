@@ -221,7 +221,7 @@ func parseCompare(b []byte) (*Comparison, error) {
 		c.FilesListed = len(*rep.Files)
 	}
 	// lines 560-565
-	if c.FilesListed >= 300 {
+	if c.FilesListed >= CompareMaxFiles {
 		c.Truncated = fmt.Sprintf("GitHub lists at most 300 changed files and this comparison has %d", c.FilesListed)
 	}
 	if c.CommitsListed < c.AheadBy {
@@ -312,6 +312,10 @@ func (r *Reviewer) RangeTags(ctx context.Context, repo, releaseTag string, c *Co
 	}
 	return tags, true
 }
+
+// CompareMaxFiles is the most files GitHub's comparison lists: a list this
+// long may be cut.
+const CompareMaxFiles = 300
 
 // Tag listing pages: TagPageSize refs a page, at most TagMaxPages pages.
 const (
