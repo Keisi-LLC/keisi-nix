@@ -32,6 +32,8 @@
         keisi-approve-testsign = pkgs.callPackage ./pkgs/keisi-approve-testsign.nix { };
         # The hub itself (services.keisi-hub, modules/hub.nix).
         keisi-hub = pkgs.callPackage ./pkgs/keisi-hub.nix { };
+        # The apps' outbound proxy (services.keisi.egress, modules/egress.nix).
+        keisi-egress = pkgs.callPackage ./pkgs/keisi-egress.nix { };
       });
 
       # Scaffolds: `nix flake init -t github:<owner>/keisi-nix#app|#infra`
