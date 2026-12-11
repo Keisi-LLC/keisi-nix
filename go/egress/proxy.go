@@ -282,12 +282,15 @@ func (s *Server) logEvent(e *event) {
 	if e.silent {
 		return
 	}
-	// Allowed connections are always logged. Everything else (refused,
-	// would-refuse, unreadable, failed) is what an app can produce as
-	// fast as it can connect, so it goes through the app's limiter; what
-	// is held back is counted on the next line, or in a summary.
+	// Connections that reached an upstream are always logged: allowed
+	// ones, and log mode's would-refuse ones that went through (the lines
+	// a rollout is read from). Everything else (refused, unreadable,
+	// failed) is what an app can produce as fast as it can connect, so it
+	// goes through the app's limiter; what is held back is counted on the
+	// next line, or in a summary.
+	tunneled := e.err == "" && (e.decision == "allowed" || (e.decision == "would-refuse" && e.remote != ""))
 	var suppressed int
-	if e.decision != "allowed" || e.err != "" {
+	if !tunneled {
 		n, ok := e.app.refusals.allow(time.Now())
 		if !ok {
 			return

@@ -9,8 +9,9 @@ import (
 // "allowed": refusals, would-refuse, unreadable requests, failures and
 // "too many connections". An app can make those as fast as it can
 // connect; without a limit it could fill the journal and push the proxy's
-// other lines out of journald's own rate limit. Allowed connections are
-// never limited (each needed a real upstream and a ClientHello for it).
+// other lines out of journald's own rate limit. Connections that reached
+// an upstream (allowed, and log mode's would-refuse that went through)
+// are never limited: each needed a real upstream and a ClientHello.
 //
 // limitBurst lines at once, then limitRate per second. What it holds back
 // is counted and reported on the next line it lets through, or in a

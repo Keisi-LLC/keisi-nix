@@ -615,6 +615,28 @@ func TestRefusalLimit(t *testing.T) {
 	f.logs.waitLog(t, "app=alpha", "target=other.test:443", "suppressed=")
 }
 
+// Log mode's would-refuse lines for connections that went through are
+// what a rollout is read from: never limited.
+func TestWouldRefuseNotLimited(t *testing.T) {
+	f := newFixture(t, testApps, testNames)
+	const n = limitBurst + 10
+	for i := 0; i < n; i++ {
+		if _, err := f.get("gamma", "denied.test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for strings.Count(f.logs.String(), "target=denied.test:443 decision=would-refuse") < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d would-refuse lines, want %d", strings.Count(f.logs.String(), "target=denied.test:443 decision=would-refuse"), n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if strings.Contains(f.logs.String(), "suppressed") {
+		t.Errorf("lines suppressed:\n%s", f.logs.String())
+	}
+}
+
 func TestLimiterSummary(t *testing.T) {
 	var l limiter
 	now := time.Unix(1000, 0)
