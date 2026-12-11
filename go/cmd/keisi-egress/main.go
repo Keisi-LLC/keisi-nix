@@ -2,6 +2,7 @@
 // egress allowlist (package egress, modules/egress.nix).
 //
 //	keisi-egress <config.json>
+//	keisi-egress probe <enforce|log> <app> <address> <proxy port>   (probe.go)
 //
 // It reads the configuration (strictly: an unknown field or a bad value
 // stops it), takes every app's proxy port and forwards from systemd
@@ -31,6 +32,10 @@ func die(format string, a ...any) {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "probe" {
+		runProbe()
+		return
+	}
 	if len(os.Args) != 2 {
 		die("usage: keisi-egress <config.json>")
 	}
