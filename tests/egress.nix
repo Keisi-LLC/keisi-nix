@@ -9,18 +9,21 @@
 #              logged; nothing direct (the upstream over IPv4 and IPv6,
 #              127.0.0.1, DNS, UDP to its own address, the box's own
 #              listeners at its address); a /run of its own (its sockets,
-#              the journal, PostgreSQL's socket, also after PostgreSQL and
-#              nscd restart; no nscd, D-Bus, nix-daemon); its Mailpit-style
-#              forward works; a restart keeps all of this
+#              the journal, PostgreSQL's socket, a runPaths file, also after
+#              PostgreSQL and nscd restart; no nscd, D-Bus, nix-daemon, also
+#              not through /proc/<pid>/root of another app); its
+#              Mailpit-style forward works; a restart keeps all of this
 #     beta     cannot use alpha's proxy address; a name that resolves to a
 #              private address is refused by default (no privateNetworks)
 #     gamma    everything goes through, what enforce would refuse is
 #              logged as would-refuse, and direct connections are logged by
 #              the kernel, also after a restart (a new cgroup)
 #     plain    unchanged: no drop-in, no proxy variables, direct access
-#     also     the probe; no egress app can bind an IP address, also while
-#              keisi-egress is down (its socket stays), and a connection
-#              brings keisi-egress back; an enforce app does not start
+#     also     the probe; no egress app can bind a TCP address (enforce: no
+#              IP address at all), also while keisi-egress is down (its
+#              socket stays), and a connection brings keisi-egress back; no
+#              app can stall the nftables sync through its lock; no
+#              abstract stream socket on the box; an enforce app does not start
 #              without the guard; a switch (specialisation `switched`:
 #              gamma to enforce, a new app delta) restarts the apps cleanly
 #              and the guard is never absent meanwhile
@@ -129,6 +132,7 @@ pkgs.testers.runNixOSTest {
               allow = [ "allowed.test" ];
               privateNetworks = [ "192.168.1.0/24" ];
               forwards."1025" = "127.0.0.1:1025";
+              runPaths = [ "/run/keisi-test-secret" ];
             };
             beta = {
               address = "127.0.10.2";
@@ -146,6 +150,8 @@ pkgs.testers.runNixOSTest {
       ];
       # alpha has a database: its sandbox keeps /run/postgresql.
       services.keisi.postgres.databases = [ "alpha" ];
+      # and a secret it reads by path (runPaths)
+      systemd.tmpfiles.rules = [ "f /run/keisi-test-secret 0644 root root - s3cret" ];
       # Mailpit's SMTP, as far as an app can tell.
       systemd.services.smtp-stub = socatService "TCP-LISTEN:1025,bind=127.0.0.1,reuseaddr,fork SYSTEM:'echo 220 stub-smtp'";
 
@@ -258,8 +264,13 @@ pkgs.testers.runNixOSTest {
         assert show("beta", "IPAddressAllow") == "127.0.10.2/32", show("beta", "IPAddressAllow")
         assert "0.0.0.0/0" in show("alpha", "IPAddressDeny") and "::/0" in show("alpha", "IPAddressDeny"), show("alpha", "IPAddressDeny")
         assert show("gamma", "IPAddressDeny") == "", show("gamma", "IPAddressDeny")
-        for a in ["alpha", "beta", "gamma"]:
+        for a in ["alpha", "beta"]:
             assert show(a, "SocketBindDeny") == "any", (a, show(a, "SocketBindDeny"))
+            assert show(a, "PrivatePIDs") == "yes", (a, show(a, "PrivatePIDs"))
+        # (systemctl shows these as "ipv4:tcpany" and "ipv6:tcpany": the port range, any, glued on)
+        g = show("gamma", "SocketBindDeny").split()
+        assert len(g) == 2 and all(r.startswith(("ipv4:tcp", "ipv6:tcp")) for r in g), g
+        assert show("gamma", "PrivatePIDs") == "no", show("gamma", "PrivatePIDs")
         assert "HTTPS_PROXY=http://127.0.10.1:3128" in show("alpha", "Environment")
         assert "https_proxy=http://127.0.10.3:3128" in show("gamma", "Environment")
         # plain: the template alone
@@ -352,7 +363,7 @@ pkgs.testers.runNixOSTest {
 
         # a /run of its own: its sockets, the journal and PostgreSQL only
         ok("plain", "test -S /run/nscd/socket && test -S /run/dbus/system_bus_socket && test -S /nix/var/nix/daemon-socket/socket")
-        assert sorted(ok("alpha", "ls -A /run").split()) == ["apps", "postgresql", "systemd"], ok("alpha", "ls -A /run")
+        assert sorted(ok("alpha", "ls -A /run").split()) == ["apps", "keisi-test-secret", "postgresql", "systemd"], ok("alpha", "ls -A /run")
         assert ok("alpha", "ls -A /run/apps").split() == ["alpha"]  # not the other apps' sockets
         run_systemd = ok("alpha", "ls -A /run/systemd").split()
         assert "journal" in run_systemd and "resolve" not in run_systemd, run_systemd
@@ -364,7 +375,27 @@ pkgs.testers.runNixOSTest {
         ok("alpha", "logger -t alpha-logger hello-from-alpha")  # the journal's socket
         box.wait_until_succeeds("journalctl -t alpha-logger -o cat | grep -q hello-from-alpha", timeout=30)
         ok("gamma", "test -S /run/nscd/socket")  # log mode changes nothing here
+        # runPaths: there, read-only, for alpha only
+        assert ok("alpha", "cat /run/keisi-test-secret").strip() == "s3cret"
+        fails("alpha", "echo x >> /run/keisi-test-secret")
+        fails("beta", "test -e /run/keisi-test-secret")
 
+    with subtest("(d) enforce: no way back to the full /run through /proc"):
+        # The way it would go: /proc/<pid>/root of another process with the
+        # same uid. plain (no egress, the same `apps` user) reaches nscd,
+        # D-Bus and nix-daemon through gamma's (log mode) root.
+        gamma_pid = box.succeed("systemctl show app@gamma -p MainPID --value").strip()
+        for f in ["run/nscd/socket", "run/dbus/system_bus_socket", "nix/var/nix/daemon-socket/socket"]:
+            ok("plain", f"test -S /proc/{gamma_pid}/root/{f}")
+        # alpha has a PID namespace and /proc of its own: none of the box's
+        # other processes are there, so none of their roots.
+        out = ok("alpha", "ls -d /proc/[0-9]*")
+        print(f"alpha's /proc: {out.split()}")
+        assert f"/proc/{gamma_pid}" not in out.split(), out
+        assert len(out.split()) < 10, out
+        out = ok("alpha", "for p in /proc/[0-9]*/root; do for f in run/nscd/socket run/dbus/system_bus_socket nix/var/nix/daemon-socket/socket; do if test -e $p/$f; then echo REACHABLE $p/$f; fi; done; done")
+        assert "REACHABLE" not in out, out
+        fails("alpha", f"test -e /proc/{gamma_pid}/root/run/nscd/socket")
     with subtest("(d) daemons restarting do not come back into the sandbox"):
         box.succeed("systemctl restart nscd")
         box.succeed("systemctl restart postgresql")
@@ -423,10 +454,16 @@ pkgs.testers.runNixOSTest {
     with subtest("no egress app can bind an IP address, also while keisi-egress is down"):
         box.succeed("systemctl stop keisi-egress.service")
         box.succeed("systemctl is-active keisi-egress.socket")
-        for app in ["alpha", "gamma"]:  # enforce and log
+        for app in ["alpha", "gamma"]:  # enforce and log: no TCP bind
             for addr, port in [("127.0.10.1", 3128), ("127.0.10.1", 1025), ("127.0.10.200", 4000), ("0.0.0.0", 4001), ("127.0.0.1", 4002)]:
                 out = fails(app, bind(addr, port))
                 assert "Operation not permitted" in out, (app, addr, port, out)
+            out = fails(app, "timeout 2 socat -T1 TCP6-LISTEN:4005,bind=[::1] /dev/null")
+            assert "Operation not permitted" in out, (app, out)
+        # UDP: enforce cannot bind it either; log mode can (HTTP/3 and the like keep working)
+        out = fails("alpha", "timeout 2 socat -u UDP4-RECV:4003,bind=127.0.0.1 /dev/null")
+        assert "Operation not permitted" in out, out
+        ok("gamma", "timeout 2 socat -u UDP4-RECV:4003,bind=127.0.0.1 /dev/null; test $? = 124")
         # anyone else: the address is taken (by systemd), not free
         out = box.fail(f"{bind('127.0.10.1', 3128)} 2>&1")
         assert "Address already in use" in out, out
@@ -437,6 +474,44 @@ pkgs.testers.runNixOSTest {
         # unix sockets are not affected: the app listens on its own (the
         # fake app is socat on app.sock) and can make another
         ok("alpha", "timeout 2 socat UNIX-LISTEN:/run/apps/alpha/extra.sock /dev/null; test $? = 124")
+
+    with subtest("no app can stall the nftables sync by holding its lock"):
+        lock = "/var/lib/keisi-egress-nft/lock"
+        box.succeed(f"test -f {lock} && test $(stat -c %a {lock}) = 600 && test $(stat -c %a {lock.rsplit('/', 1)[0]}) = 700")
+        for app in ["alpha", "gamma", "plain"]:
+            fails(app, f"exec 9<{lock}")
+        # what an app can open and flock (the cgroup root, say) no longer matters
+        ok("gamma", "setsid flock /sys/fs/cgroup sleep 60 >/dev/null 2>&1 </dev/null & sleep 0.5; flock -n /sys/fs/cgroup true; test $? = 1")
+        t0 = time.monotonic()
+        box.succeed("systemctl restart app@alpha")
+        assert time.monotonic() - t0 < 8, f"restart took {time.monotonic() - t0:.1f}s"
+        # even the real lock held (by root: no app can) only delays a sync by 10 s
+        box.succeed(f"systemd-run --unit hold-lock /run/current-system/sw/bin/flock {lock} /run/current-system/sw/bin/sleep 600")
+        box.wait_until_succeeds(f"! flock -n {lock} true", timeout=30)
+        t0 = time.monotonic()
+        box.succeed("systemctl restart app@alpha")
+        took = time.monotonic() - t0
+        print(f"restart with the lock held: {took:.1f}s")
+        assert 9 < took < 30, took
+        journal(box, "app@alpha", "is held for more than 10 s; going on without it")
+        box.succeed("systemctl reload keisi-egress-nft")
+        box.succeed("nft list table inet keisi-egress-log | grep -q log-gamma")
+        assert ok("alpha", f"{CURL} https://allowed.test/").strip() == "upstream ok"
+        box.succeed("systemctl stop hold-lock")
+        box.succeed("systemctl restart app@gamma")  # and its flock with it
+        box.wait_for_unit("app@gamma.service")
+
+    with subtest("abstract unix sockets on the box (not hidden by a mount namespace)"):
+        # An enforce app shares the host's network namespace, so it can
+        # connect to every abstract socket (@name) that listens on the box.
+        out = box.succeed("ss -xlpH | grep ' @' || true")
+        print(f"abstract listening sockets on box:\n{out}")
+        abstract = [l for l in out.splitlines() if l.strip()]
+        # No abstract stream or seqpacket listener: nothing that serves
+        # requests. (What there is, a datagram socket, is printed above.)
+        assert not [l for l in abstract if l.split()[0] in ("u_str", "u_seq")], abstract
+        # On this box: systemd-udevd's own (its workers report to it), and nothing else.
+        assert all('"systemd-udevd"' in l for l in abstract), abstract
 
     with subtest("enforce survives restarts of the app, the proxy and the tables"):
         box.succeed("systemctl restart app@alpha")

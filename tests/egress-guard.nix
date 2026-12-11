@@ -107,8 +107,13 @@ assert svc."app@citadel".environment.HTTPS_PROXY == "http://127.0.10.1:3128";
 assert bresson.IPAddressAllow == "127.0.10.20/32";
 assert goodSystem.config.systemd.sockets.keisi-egress.listenStreams
   == [ "127.0.10.20:3128" "127.0.10.1:3128" "127.0.10.1:1025" ];
-# Both modes: no binding of IP addresses.
-assert bresson.SocketBindDeny == "any" && citadel.SocketBindDeny == "any";
+# No binding of IP addresses: none in enforce, no TCP in log mode.
+assert bresson.SocketBindDeny == "any" && citadel.SocketBindDeny == [ "ipv4:tcp" "ipv6:tcp" ];
+# enforce: a PID namespace of its own (no /proc/<pid>/root into the full /run).
+assert bresson.PrivatePIDs && !(citadel ? PrivatePIDs);
+# The sync's lock: root's only.
+assert lib.elem "f /var/lib/keisi-egress-nft/lock 0600 root root -" goodSystem.config.systemd.tmpfiles.rules;
+assert goodSystem.config.systemd.services.keisi-egress-nft.serviceConfig.TimeoutStartSec == 60;
 # enforce: a /run of its own, with what it needs (and runPaths) bound back in.
 assert bresson.TemporaryFileSystem == [ "/run:ro" "/nix/var:ro" ];
 assert bresson.BindPaths == [ "/run/apps/%i" ];
