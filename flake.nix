@@ -69,6 +69,7 @@
         # services.keisi.egress: enforce and log mode on an iptables and an
         # nftables host (VM), and its evaluation-time checks (no VM).
         egress = import ./tests/egress.nix { inherit pkgs self sops-nix; };
+        egress-per-app-users = import ./tests/egress.nix { inherit pkgs self sops-nix; perAppUsers = true; };
         egress-guard = import ./tests/egress-guard.nix { inherit pkgs self sops-nix nixpkgs; };
         staging-access = import ./tests/staging-access.nix { inherit pkgs self sops-nix; };
         keisi-stage = import ./tests/keisi-stage.nix { inherit pkgs self sops-nix; };

@@ -1,4 +1,4 @@
-{ pkgs, self, sops-nix }:
+{ pkgs, self, sops-nix, perAppUsers ? false }:
 
 # NixOS VM test of services.keisi.egress (modules/egress.nix, go/egress):
 #
@@ -35,6 +35,14 @@
 #              on IPv4 and IPv6, a UDP "DNS server" on 53
 #
 #   nix build .#checks.x86_64-linux.egress -L
+#   nix build .#checks.x86_64-linux.egress-per-app-users -L
+#
+# The second is the same test with services.keisi.perAppUsers on both
+# boxes: every app runs as app-<app> (the probe too), an enforce app's
+# /run/apps/<app> in its own /run is still that user's, Caddy reaches every
+# app's socket through the apps' groups (delta's too, after the switch that
+# adds it), and an app cannot see another's process at all, so not its root
+# either.
 #
 # The upstream is on the VM network (192.168.1.0/24), which keisi-egress
 # refuses by default as private: the apps that should reach it list it in
@@ -98,7 +106,7 @@ let
       # Caddy too, as on a real box (one more listener on 0.0.0.0).
       wildcardDomain = "keisi.test";
       wildcardTls = "issuer internal";
-      inherit egress;
+      inherit egress perAppUsers;
     };
     networking.hosts."192.168.1.3" = [ "allowed.test" "denied.test" "other.test" ];
     security.pki.certificateFiles = [ "${certs}/ca.pem" ];
@@ -117,7 +125,7 @@ let
   '';
 in
 pkgs.testers.runNixOSTest {
-  name = "egress";
+  name = if perAppUsers then "egress-per-app-users" else "egress";
 
   nodes = {
     # 192.168.1.1
@@ -206,6 +214,15 @@ pkgs.testers.runNixOSTest {
     import base64, re, shlex, time
 
     UP = "192.168.1.3"
+    PER_APP = ${if perAppUsers then "True" else "False"}
+
+    def user(app):
+        """The user app@<app> runs as."""
+        return f"app-{app}" if PER_APP else "apps"
+
+    def via_caddy(app):
+        """Caddy answers for app (its socket, through the wildcard vhost)."""
+        box.wait_until_succeeds(f"curl -skf --max-time 10 --resolve {app}.keisi.test:443:127.0.0.1 https://{app}.keisi.test/healthz | grep -qx ok", timeout=60)
 
     def run(node, app, cmd):
         """Run cmd as app (its environment, sandbox and cgroup): (status, output)."""
@@ -296,7 +313,7 @@ pkgs.testers.runNixOSTest {
         m = re.search(r"(/nix/store/[^ ;]*/bin/keisi-egress) probe", pre)
         assert m, pre
         probe = f"{m.group(1)} probe enforce t 127.0.10.1 3128"
-        run_as = "systemd-run --wait --collect -q -p User=apps"
+        run_as = f"systemd-run --wait --collect -q -p User={user('alpha')}"
         both = "-p IPAddressDeny=any -p IPAddressAllow=127.0.10.1/32 -p SocketBindDeny=any"
         box.succeed(f"{run_as} {both} {probe}")
         box.fail(f"{run_as} {probe}")  # no filter at all
@@ -306,6 +323,17 @@ pkgs.testers.runNixOSTest {
         # and why, in the journal
         box.execute(f"{run_as} -p SyslogIdentifier=probe-test {probe}")
         box.wait_until_succeeds("journalctl -t probe-test -o cat | grep -F 'can send to 127.0.0.1: the kernel is not applying IPAddressDeny; refusing to start'", timeout=30)
+
+    with subtest("each app runs as its user, and Caddy reaches its socket"):
+        box.wait_for_unit("caddy.service")
+        for a in ["alpha", "beta", "gamma", "plain"]:
+            assert ok(a, "id -un").strip() == user(a), (a, ok(a, "id -un"))
+            assert box.succeed(f"stat -c '%U %G %a' /run/apps/{a}").strip() == f"{user(a)} {user(a)} 750"
+            via_caddy(a)
+        # enforce: the same directory in its own (read-only) /run
+        assert ok("alpha", "stat -c '%U %G %a' /run/apps/alpha").strip() == f"{user('alpha')} {user('alpha')} 750"
+        ok("alpha", "test -S /run/apps/alpha/app.sock && test -w /run/apps/alpha")
+        fails("alpha", "touch /run/x")
 
     with subtest("(a) enforce: an allowed host through the proxy"):
         assert ok("alpha", f"{CURL} https://allowed.test/").strip() == "upstream ok"
@@ -383,10 +411,17 @@ pkgs.testers.runNixOSTest {
     with subtest("(d) enforce: no way back to the full /run through /proc"):
         # The way it would go: /proc/<pid>/root of another process with the
         # same uid. plain (no egress, the same `apps` user) reaches nscd,
-        # D-Bus and nix-daemon through gamma's (log mode) root.
+        # D-Bus and nix-daemon through gamma's (log mode) root. With
+        # perAppUsers there is no such process: plain does not even see
+        # gamma's (ProtectProc=invisible), nor its root.
         gamma_pid = box.succeed("systemctl show app@gamma -p MainPID --value").strip()
         for f in ["run/nscd/socket", "run/dbus/system_bus_socket", "nix/var/nix/daemon-socket/socket"]:
-            ok("plain", f"test -S /proc/{gamma_pid}/root/{f}")
+            if PER_APP:
+                fails("plain", f"test -e /proc/{gamma_pid}/root/{f}")
+            else:
+                ok("plain", f"test -S /proc/{gamma_pid}/root/{f}")
+        if PER_APP:
+            fails("plain", f"test -e /proc/{gamma_pid}")
         # alpha has a PID namespace and /proc of its own: none of the box's
         # other processes are there, so none of their roots.
         out = ok("alpha", "ls -d /proc/[0-9]*")
@@ -571,8 +606,10 @@ pkgs.testers.runNixOSTest {
         assert ok("gamma", f"{CURL} https://allowed.test/").strip() == "upstream ok"
         fails("gamma", f"socat -T3 /dev/null TCP4:{UP}:8080,connect-timeout=3")
         assert "log-gamma" not in box.succeed("nft list table inet keisi-egress-log")
-        # delta works through its own address
+        # delta works through its own address, as its own user, behind Caddy
         assert ok("delta", "printenv KEISI_EGRESS_ADDR").strip() == "127.0.10.4"
+        assert ok("delta", "id -un").strip() == user("delta")
+        via_caddy("delta")
         assert ok("delta", f"{CURL} https://allowed.test/").strip() == "upstream ok"
         journal(box, "keisi-egress", "app=delta", "target=allowed.test:443", "decision=allowed")
         fails("delta", f"{CURL} -x http://127.0.10.1:3128 https://allowed.test/")
