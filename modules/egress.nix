@@ -9,6 +9,7 @@
 # box's data anywhere else.
 #
 #   services.keisi.egress.apps.citadel = {
+#     address = "127.0.10.1";
 #     mode = "log";                       # then "enforce"
 #     allow = [ "keisi-citadel.s3.us-west-004.backblazeb2.com" "api.resend.com" ];
 #     forwards."1025" = "127.0.0.1:1025"; # Mailpit's SMTP (mailpit.nix)
@@ -17,45 +18,65 @@
 # How (for each app listed in `apps`; every other app is left exactly as
 # the template in apps.nix makes it):
 #
-#   app@citadel ──► 127.0.10.<n>:3128 ──► keisi-egress ──► allowed host:443
+#   app@citadel ──► 127.0.10.1:3128 ──► keisi-egress ──► allowed host:443
 #    (its cgroup may reach      (CONNECT only, allowlist, public addresses
-#     127.0.10.<n> and nothing   only, SNI must match; logs every connection)
+#     127.0.10.1 and nothing     only, SNI must match; logs every connection)
 #     else: IPAddressDeny=any,
-#     IPAddressAllow=<n>/32)    127.0.10.<n>:1025 ──► 127.0.0.1:1025 (a forward)
+#     IPAddressAllow=…/32)      127.0.10.1:1025 ──► 127.0.0.1:1025 (a forward)
 #
-# - Each app gets a loopback address of its own, 127.0.10.<n> (the whole of
-#   127.0.0.0/8 is local on Linux, so nothing has to be configured on lo).
-#   <n> is the app's position in the sorted names of `apps`, from 1, unless
-#   `address` pins it. Not 127.0.0.1: allowing that would open every
-#   loopback service on the box to the app.
+# - Each app has a loopback address of its own, `address`, in
+#   127.0.10.1–254 (the whole of 127.0.0.0/8 is local on Linux, so nothing
+#   has to be configured on lo). Not 127.0.0.1: allowing that would open
+#   every loopback service on the box to the app. Set by hand, never
+#   derived, so that adding an app never moves another one's.
+# - keisi-egress.socket holds every app's proxy port and forwards for good
+#   (socket activation): they stay bound while keisi-egress restarts or is
+#   down, and a connection starts it again. Every app listed here also gets
+#   SocketBindDeny=any (log and enforce): it cannot bind an IP address at
+#   all (it listens on unix sockets), so it cannot take another app's
+#   address and port. An app NOT listed here is not changed, so it could
+#   bind an address in 127.0.10.0/24 that no app uses yet (README).
 # - enforce: app@<app> gets IPAddressDeny=any and IPAddressAllow=<its
 #   address>/32. systemd attaches these to the unit's cgroup as BPF
 #   programs, so they hold for every process of the app whatever it does
 #   (no capability can lift them: the app has none). DNS is blocked with
 #   everything else, so lookups cannot carry data out either; the proxy
-#   resolves names, and only names on the allowlist. The local daemons
-#   that would resolve a name for it over a unix socket (nscd, resolved,
-#   D-Bus, tailscaled) are hidden from it. A direct connection is dropped,
-#   not refused: the app sees its connect time out.
-# - The app gets HTTPS_PROXY (and https_proxy) = http://<address>:3128 and
-#   an empty NO_PROXY; Go's net/http and the AWS SDK honour these. Plain
-#   HTTP is never proxied. Unix sockets (its own app.sock, PostgreSQL's
-#   /run/postgresql) are not IP and are not affected.
-# - log: the same proxy and variables, but no IPAddressDeny; the proxy
-#   allows everything and logs what enforce would refuse ("would-refuse").
-#   What goes around the proxy is logged by the kernel (nftables, below).
+#   resolves names, and only names on the allowlist. A direct connection
+#   is dropped, not refused: the app sees its connect time out.
+# - enforce: the app gets a /run of its own, empty and read-only
+#   (TemporaryFileSystem), with only these bound back in: /run/apps/<app>
+#   (its sockets, at the same path, so Caddy and the health gate find
+#   them), /run/systemd/journal (logging), /run/postgresql for an app in
+#   services.keisi.postgres.databases, and the app's `runPaths`. Every
+#   other local daemon that would make a request for the app over a unix
+#   socket, which is the network by another road (nscd and resolved look
+#   names up, D-Bus, tailscaled, …), is not there at all, also after it
+#   restarts. /nix/var is hidden the same way: nix-daemon's socket would
+#   fetch any URL for it.
+# - The app gets HTTPS_PROXY (and https_proxy) = http://<address>:3128,
+#   KEISI_EGRESS_ADDR = <address> and an empty NO_PROXY; Go's net/http and
+#   the AWS SDK honour these. Plain HTTP is never proxied. Unix sockets
+#   (its own app.sock, PostgreSQL's) are not IP and are not affected.
+# - log: the same proxy, variables and SocketBindDeny, but no IP filter and
+#   the usual /run; the proxy allows everything and logs what enforce would
+#   refuse ("would-refuse"). What goes around the proxy is logged by the
+#   kernel (nftables, below).
 #
-# One nftables table, `inet keisi-egress`, loaded by keisi-egress-nft
-# (not part of networking.firewall or networking.nftables, so it works the
-# same on the default iptables firewall, which these hosts use, and on an
-# nftables one; it only rejects connections to 127.0.10.0/24 and only logs
-# the rest, so it cannot open or close anything else):
+# Two nftables tables (neither is part of networking.firewall, so they
+# work the same on the default iptables firewall, which these hosts use,
+# and on an nftables one; they only reject connections to 127.0.10.0/24
+# and only log the rest, so they cannot open or close anything else):
 #
-# - The guard: a new connection to 127.0.10.0/24 is refused unless it is to
-#   an app's proxy port or one of its forwards. Without it, an app in
-#   enforce mode could reach every service on the box that listens on
-#   0.0.0.0 or [::] (sshd, Caddy, …) at its own address.
-# - Log mode: a rule per app matching its cgroup
+# - `inet keisi-egress-guard`, static: a new connection to 127.0.10.0/24
+#   is refused unless it is TCP to an app's proxy port or one of its
+#   forwards. Without it, an app in enforce mode could reach every service
+#   on the box that listens on 0.0.0.0 or [::] (sshd, Caddy, …) at its own
+#   address. With networking.nftables on, it is one of
+#   networking.nftables.tables, so it is loaded in the same transaction as
+#   the rest of the ruleset (and its flush): never absent. Otherwise
+#   keisi-egress-nft loads it, replacing it atomically on each change.
+# - `inet keisi-egress-log`, rebuilt as apps start: a rule per log-mode app
+#   matching its cgroup
 #   (socket cgroupv2 … "system.slice/system-app.slice/app@<app>.service")
 #   logs, rate-limited, each new connection it opens other than to its own
 #   address: `journalctl -k --grep 'keisi-egress direct'`. nft resolves a
@@ -64,11 +85,13 @@
 #   lock) at every start of an egress app, as root, before its main process
 #   (ExecStartPre=+), and by keisi-egress-nft at boot and on each switch.
 #
-# enforce fails closed: before an app in enforce mode starts, the table is
-# (re)loaded and the start fails if it cannot be, and a probe run as the
-# app, inside its sandbox, must fail to send a UDP datagram to 127.0.0.1;
-# if the kernel did not apply the IP filter (no cgroup BPF), the app does
-# not start.
+# enforce fails closed: before an app in enforce mode starts, the tables
+# are (re)loaded and the start fails unless the guard is in place; then
+# `keisi-egress probe`, run as the app inside its sandbox, requires a
+# datagram to 127.0.0.1 and a bind of its own proxy port to fail with
+# EPERM (the IP and bind filters are in force) and a connection to its
+# own proxy port to succeed. If the kernel did not apply a filter (no
+# cgroup BPF), the app does not start.
 #
 # Works the same with the shared `apps` user and with a user per app: the
 # identity is the cgroup and the address, never the user.
@@ -81,13 +104,15 @@ let
   apps = cfg.apps;
   names = attrNames apps; # sorted
   logApps = attrNames (filterAttrs (_: a: a.mode == "log") apps);
+  enforceApps = attrNames (filterAttrs (_: a: a.mode == "enforce") apps);
+  nftablesHost = config.networking.nftables.enable;
 
-  # ── Addresses ─────────────────────────────────────────────────────────
-  indexOf = name: lib.lists.findFirstIndex (n: n == name) null names + 1;
-  addressOf = name:
-    if apps.${name}.address != null then apps.${name}.address
-    else "127.0.10.${toString (indexOf name)}";
+  addressOf = name: apps.${name}.address;
   proxyUrl = name: "http://${addressOf name}:${toString cfg.proxyPort}";
+
+  # Apps with a PostgreSQL database (postgres.nix): their enforce sandbox
+  # keeps /run/postgresql.
+  usesPostgres = name: keisi.enable && builtins.elem name keisi.postgres.databases;
 
   # ── Eval-time syntax checks (keisi-egress checks everything again) ───
   octet = "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])";
@@ -122,6 +147,12 @@ let
     builtins.match "${ipv4Re}:(${portRe})" s != null && validPort (lib.last (lib.splitString ":" s))
     || builtins.match "[[][0-9a-f:.]+[]]:(${portRe})" s != null && validPort (lib.last (lib.splitString ":" s));
   appAddrRe = "127\\.0\\.10\\.(25[0-4]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[1-9])";
+  # A path under /run, optionally "-" (may be missing); no "..", no ":"
+  # (BindReadOnlyPaths= would read it as source:destination).
+  validRunPath = p:
+    builtins.match "-?/run/[^:]+" p != null
+    && !(builtins.elem ".." (lib.splitString "/" p))
+    && builtins.match "-?/run/apps(/.*)?" p == null;
 
   bad = pred: list: builtins.filter (x: !pred x) list;
   badEntries = lib.concatLists (mapAttrsToList (n: a: map (e: "${n}: ${e}") (bad validEntry a.allow)) apps);
@@ -130,6 +161,7 @@ let
     mapAttrsToList (p: t: "${n}: ${p} = ${t}")
       (filterAttrs (p: t: !(validPort p && lib.toInt p >= 1024 && lib.toInt p != cfg.proxyPort && validTarget t)) a.forwards))
     apps);
+  badRunPaths = lib.concatLists (mapAttrsToList (n: a: map (e: "${n}: ${e}") (bad validRunPath a.runPaths)) apps);
   addresses = map addressOf names;
 
   # ── keisi-egress's configuration ─────────────────────────────────────
@@ -145,18 +177,51 @@ let
     }) names;
   });
 
-  # ── nftables: the guard, and log mode's direct-connection logging ────
-  nft = "${pkgs.nftables}/bin/nft";
-  # Every (address . port) keisi-egress listens on.
+  # Every address and port keisi-egress serves (keisi-egress.socket).
   served = lib.concatLists (map (name:
-    [ "${addressOf name} . ${toString cfg.proxyPort}" ]
-    ++ map (p: "${addressOf name} . ${p}") (attrNames apps.${name}.forwards)) names);
+    map (port: { addr = addressOf name; inherit port; })
+      ([ (toString cfg.proxyPort) ] ++ attrNames apps.${name}.forwards)) names);
 
+  # ── nftables (see the top) ───────────────────────────────────────────
+  nft = "${pkgs.nftables}/bin/nft";
+  guardTable = "keisi-egress-guard";
+  logTable = "keisi-egress-log";
+
+  # The guard's body; networking.nftables.tables or keisi-egress-nft wraps
+  # it in `table inet keisi-egress-guard { … }`.
+  guardContent = ''
+    chain output {
+      type filter hook output priority filter; policy accept;
+      ip daddr 127.0.10.0/24 ct state new ip daddr . tcp dport { ${concatMapStringsSep ", " (s: "${s.addr} . ${s.port}") served} } accept
+      ip daddr 127.0.10.0/24 ct state new meta l4proto tcp counter reject with tcp reset
+      ip daddr 127.0.10.0/24 ct state new counter reject
+    }
+  '';
+
+  # Rebuilds the log table, and on an iptables host the guard with it in
+  # the same transaction. Exits 0 only if the guard is in place at the end:
+  # the log rules are best effort, the guard is not.
+  #
+  # It runs as ExecStartPre=+ of the apps, and systemd runs that inside the
+  # app's mount namespace (root, but with the app's /run: no systemctl, no
+  # writable /run). So it needs neither: the lock is on the cgroup root
+  # (flock(2) needs no write access, and it is the same inode in every
+  # namespace), and a running app is found by its cgroup directory.
   nftSync = pkgs.writeShellScript "keisi-egress-nft" ''
     set -u
-    PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.util-linux pkgs.systemd pkgs.nftables ]}
-    exec 9>/run/keisi-egress-nft.lock
+    PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.util-linux pkgs.nftables ]}
+    exec 9</sys/fs/cgroup
     flock 9
+
+    guard() {
+      cat <<'EOF'
+    table inet ${guardTable}
+    delete table inet ${guardTable}
+    table inet ${guardTable} {
+    ${guardContent}
+    }
+    EOF
+    }
 
     # One chain per log-mode app that is running now (its cgroup exists).
     log_chains="" log_jumps=""
@@ -165,8 +230,9 @@ let
       local app addr cg
       while read -r app addr; do
         [ -n "$app" ] || continue
-        cg="$(systemctl show -p ControlGroup --value "app@$app.service" 2>/dev/null)" || continue
-        [ -n "$cg" ] && [ -d "/sys/fs/cgroup$cg" ] || continue
+        # app@'s cgroup: the template sets no Slice=.
+        cg="/system.slice/system-app.slice/app@$app.service"
+        [ -d "/sys/fs/cgroup$cg" ] || continue
         log_chains+="
       chain log-$app {
         ip daddr $addr return
@@ -179,45 +245,62 @@ let
     EOF
     }
 
-    load() {
-      nft -f - <<EOF
-    table inet keisi-egress
-    delete table inet keisi-egress
-    table inet keisi-egress {
+    log() {
+      cat <<EOF
+    table inet ${logTable}
+    delete table inet ${logTable}
+    table inet ${logTable} {
       $log_chains
       chain output {
         type filter hook output priority filter; policy accept;
         $log_jumps
-        ip daddr 127.0.10.0/24 ct state new ip daddr . tcp dport { ${concatStringsSep ", " served} } accept
-        ip daddr 127.0.10.0/24 ct state new meta l4proto tcp counter reject with tcp reset
-        ip daddr 127.0.10.0/24 ct state new counter reject
       }
     }
     EOF
     }
 
+    load() {
+      ${if nftablesHost then ''
+        # networking.nftables loads the guard (nftables.service). Should it
+        # be missing all the same, put it back until nftables does.
+        if ! nft list table inet ${guardTable} >/dev/null 2>&1; then
+          echo "keisi-egress-nft: the guard was missing (is nftables.service up?); loading it" >&2
+          guard | nft -f -
+        fi
+        log | nft -f -
+      '' else ''
+        { guard; log; } | nft -f -
+      ''}
+    }
+
     # A log-mode app stopping between the scan and the load makes nft
-    # refuse its (now missing) cgroup: scan again. The guard matters more
-    # than the logging, so as a last resort load it alone.
+    # refuse its (now missing) cgroup: scan again. As a last resort, no
+    # log rules.
+    loaded=""
     for _ in 1 2 3; do
       scan
-      load && exit 0
+      if load; then loaded=1; break; fi
       sleep 0.2
     done
-    echo "keisi-egress-nft: loading the log-mode rules failed; loading the guard alone" >&2
-    log_chains="" log_jumps=""
-    load
-  '';
+    if [ -z "$loaded" ]; then
+      echo "keisi-egress-nft: loading the log-mode rules failed; loading without them" >&2
+      log_chains="" log_jumps=""
+      ${if nftablesHost then "load" else ''
+        if ! load; then
+          echo "keisi-egress-nft: loading the guard failed" >&2
+          exit 1
+        fi
+      ''}
+    fi
 
-  # Run as the app, in its sandbox, before it starts (enforce): sending to
-  # 127.0.0.1 must fail. If it does not, the kernel is not applying
-  # IPAddressDeny (no cgroup BPF), and the app must not run unconfined.
-  filterProbe = pkgs.writeShellScript "keisi-egress-probe" ''
-    if (echo probe >/dev/udp/127.0.0.1/9) 2>/dev/null; then
-      echo "keisi-egress: app@$1 can send to 127.0.0.1: the kernel is not enforcing IPAddressDeny; refusing to start" >&2
+    if ! nft list table inet ${guardTable} >/dev/null 2>&1; then
+      echo "keisi-egress-nft: the guard (table inet ${guardTable}) is not loaded" >&2
       exit 1
     fi
   '';
+
+  # keisi-egress probe (go/cmd/keisi-egress/probe.go), run as the app.
+  probe = name: "${cfg.package}/bin/keisi-egress probe ${apps.${name}.mode} %i ${addressOf name} ${toString cfg.proxyPort}";
 in
 {
   options.services.keisi.egress = {
@@ -231,6 +314,7 @@ in
       example = lib.literalExpression ''
         {
           citadel = {
+            address = "127.0.10.1";
             mode = "log";
             allow = [ "keisi-citadel.s3.us-west-004.backblazeb2.com" "api.resend.com" ];
             forwards."1025" = "127.0.0.1:1025";
@@ -289,14 +373,28 @@ in
             '';
           };
           address = mkOption {
-            type = types.nullOr types.str;
-            default = null;
-            example = "127.0.10.20";
+            type = types.str;
+            example = "127.0.10.1";
             description = ''
-              The app's own address, in 127.0.10.1–254. Null: 127.0.10.<n>,
-              <n> its position (from 1) in the sorted names of
-              services.keisi.egress.apps. Pin it if an app's address must
-              not move when another app is added.
+              The app's own address, in 127.0.10.1–254, different for each
+              app: its proxy port and forwards are there, and in enforce
+              mode it is the only address the app can reach. Required, so
+              that an app's address never moves when another app is added.
+            '';
+          };
+          runPaths = mkOption {
+            type = types.listOf types.str;
+            default = [ ];
+            example = [ "/run/secrets/citadel-signing-key" ];
+            description = ''
+              enforce: what else under /run the app may read. An app in
+              enforce mode gets a /run of its own with only /run/apps/<app>,
+              /run/systemd/journal and, if it has a database,
+              /run/postgresql; list here what else it reads at run time
+              (a sops secret it opens by path, say), read-only. A leading
+              `-`: may be missing. Not a daemon's socket that would make
+              requests for the app (nscd, D-Bus, …). Env files
+              (EnvironmentFile) are read by systemd and need nothing here.
             '';
           };
         };
@@ -329,168 +427,204 @@ in
     };
   };
 
-  config = mkIf (apps != { }) {
-    assertions = [
-      {
-        assertion = keisi.enable;
-        message = "services.keisi.egress.apps is set but services.keisi.enable is not.";
-      }
-      {
-        assertion = lib.all (n: builtins.elem n keisi.apps) names;
-        message = "services.keisi.egress.apps: not in services.keisi.apps: ${concatStringsSep ", " (lib.subtractLists keisi.apps names)}.";
-      }
-      {
-        assertion = lib.all (n: builtins.match "[a-z0-9][a-z0-9-]{0,39}" n != null) names;
-        message = "services.keisi.egress.apps: an app name is lowercase letters, digits and '-', at most 40 (it goes into nftables rules and log prefixes).";
-      }
-      {
-        assertion = lib.length names <= 254;
-        message = "services.keisi.egress.apps: at most 254 apps (127.0.10.1–254).";
-      }
-      {
-        assertion = lib.all (a: builtins.match appAddrRe a != null) addresses;
-        message = "services.keisi.egress.apps.<app>.address must be in 127.0.10.1–254 (the range keisi-egress-nft guards).";
-      }
-      {
-        assertion = lib.allUnique addresses;
-        message = "services.keisi.egress.apps: two apps have the same address (${concatStringsSep ", " (map (n: "${n}=${addressOf n}") names)}); pin `address` so they differ.";
-      }
-      {
-        assertion = badEntries == [ ];
-        message = "services.keisi.egress.apps.<app>.allow: not `host`, `host:port`, an IPv4 address or `[IPv6]` (lowercase, port 1–65535): ${concatStringsSep ", " badEntries}.";
-      }
-      {
-        assertion = badNets == [ ];
-        message = "services.keisi.egress.apps.<app>.privateNetworks: not a CIDR: ${concatStringsSep ", " badNets}.";
-      }
-      {
-        assertion = badForwards == [ ];
-        message = "services.keisi.egress.apps.<app>.forwards: the port must be 1024–65535 and not proxyPort (${toString cfg.proxyPort}), the target `ip:port`: ${concatStringsSep ", " badForwards}.";
-      }
-      {
-        assertion = cfg.proxyPort >= 1024;
-        message = "services.keisi.egress.proxyPort must be 1024 or more (keisi-egress has no capabilities).";
-      }
-    ];
-
-    systemd.services = lib.mkMerge ([
-      {
-        # ── The proxy ─────────────────────────────────────────────────────────
-        keisi-egress = {
-          description = "keisi-egress: the keisi apps' outbound proxy";
-          wantedBy = [ "multi-user.target" ];
-          wants = [ "network-online.target" ];
-          after = [ "network-online.target" "nss-lookup.target" ];
-          serviceConfig = {
-            Type = "notify";
-            NotifyAccess = "main";
-            ExecStart = "${cfg.package}/bin/keisi-egress ${configFile}";
-            Restart = "always";
-            RestartSec = 1;
-            DynamicUser = true;
-            # Two descriptors per connection, plus room.
-            LimitNOFILE = 2 * cfg.maxConnsPerApp * lib.length names + 1024;
-            MemoryMax = "512M";
-            Environment = [ "GOMEMLIMIT=384MiB" ];
-            TasksMax = 256;
-
-            NoNewPrivileges = true;
-            CapabilityBoundingSet = "";
-            AmbientCapabilities = "";
-            ProtectSystem = "strict";
-            ProtectHome = true;
-            PrivateTmp = true;
-            PrivateDevices = true;
-            PrivateIPC = true;
-            ProtectKernelTunables = true;
-            ProtectKernelModules = true;
-            ProtectKernelLogs = true;
-            ProtectControlGroups = true;
-            ProtectClock = true;
-            ProtectHostname = true;
-            ProtectProc = "invisible";
-            ProcSubset = "pid";
-            # AF_UNIX for sd_notify only.
-            RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
-            RestrictNamespaces = true;
-            RestrictRealtime = true;
-            RestrictSUIDSGID = true;
-            LockPersonality = true;
-            MemoryDenyWriteExecute = true;
-            RemoveIPC = true;
-            SystemCallArchitectures = "native";
-            SystemCallFilter = [ "@system-service" "~@privileged" "~@resources" ];
-            SystemCallErrorNumber = "EPERM";
-            DevicePolicy = "closed";
-            UMask = "0077";
-          };
-        };
-
-        # ── The nftables table (see the top) ─────────────────────────────────
-        keisi-egress-nft = {
-          description = "keisi-egress: nftables guard of the apps' addresses and log-mode logging";
-          wantedBy = [ "multi-user.target" ];
-          # Ordering only: after whichever firewall the host has, never needing it.
-          after = [ "firewall.service" "nftables.service" ];
-          # A switch rebuilds the table in place (one atomic nft transaction)
-          # rather than stopping and starting, which would leave a moment
-          # without the guard.
-          reloadIfChanged = true;
-          serviceConfig = {
-            Type = "oneshot";
-            RemainAfterExit = true;
-            ExecStart = nftSync;
-            ExecReload = nftSync;
-            # Gone from the configuration (or stopped): the table goes too.
-            ExecStop = "-${nft} delete table inet keisi-egress";
-          };
-        } // optionalAttrs config.networking.nftables.enable {
-          # networking.nftables with flushRuleset (on by default with a
-          # hand-written ruleset) deletes every table, this one included, at
-          # each start and reload: load it again after.
-          partOf = [ "nftables.service" ];
-          unitConfig.ReloadPropagatedFrom = [ "nftables.service" ];
-        };
-      }
-    ]
-      # ── Each app: a drop-in for app@<app> only ───────────────────────────
-      ++ map (name:
-        let
-          a = apps.${name};
-          enforce = a.mode == "enforce";
-          url = proxyUrl name;
-        in
+  config = mkIf (apps != { }) (lib.mkMerge [
+    {
+      assertions = [
         {
-          "app@${name}" = {
-            overrideStrategy = "asDropin";
-            wants = [ "keisi-egress.service" "keisi-egress-nft.service" ];
-            after = [ "keisi-egress.service" "keisi-egress-nft.service" ];
-            environment = {
-              HTTPS_PROXY = url;
-              https_proxy = url;
-              NO_PROXY = "";
-              no_proxy = "";
-              KEISI_EGRESS_ADDR = addressOf name;
-            };
-            serviceConfig = if enforce then {
-              IPAddressDeny = "any";
-              IPAddressAllow = "${addressOf name}/32";
-              # Local daemons that would look a name up for the app, which
-              # is DNS by another road: nscd (on by default on NixOS; any
-              # name to its socket becomes a DNS query from nscd's own,
-              # unfiltered cgroup), systemd-resolved's varlink and D-Bus
-              # APIs, and tailscaled's local API. Static Go apps use none of
-              # them.
-              InaccessiblePaths = [ "-/run/nscd" "-/run/systemd/resolve" "-/run/dbus" "-/run/tailscale" ];
-              # As root (+): the table must load, or the app does not start.
-              # Then the probe, as the app: the filter must be in force.
-              ExecStartPre = [ "+${nftSync}" "${filterProbe} %i" ];
-            } else {
-              # As root (+), and only best effort (-): logging must not keep
-              # an app in log mode from starting.
-              ExecStartPre = [ "-+${nftSync}" ];
+          assertion = keisi.enable;
+          message = "services.keisi.egress.apps is set but services.keisi.enable is not.";
+        }
+        {
+          assertion = lib.all (n: builtins.elem n keisi.apps) names;
+          message = "services.keisi.egress.apps: not in services.keisi.apps: ${concatStringsSep ", " (lib.subtractLists keisi.apps names)}.";
+        }
+        {
+          assertion = lib.all (n: builtins.match "[a-z0-9][a-z0-9-]{0,39}" n != null) names;
+          message = "services.keisi.egress.apps: an app name is lowercase letters, digits and '-', at most 40 (it goes into nftables rules and log prefixes).";
+        }
+        {
+          assertion = lib.all (a: builtins.match appAddrRe a != null) addresses;
+          message = "services.keisi.egress.apps.<app>.address must be in 127.0.10.1–254 (the range the guard covers): ${concatStringsSep ", " (map (n: "${n}=${addressOf n}") names)}.";
+        }
+        {
+          assertion = lib.allUnique addresses;
+          message = "services.keisi.egress.apps: two apps have the same address (${concatStringsSep ", " (map (n: "${n}=${addressOf n}") names)}).";
+        }
+        {
+          assertion = badEntries == [ ];
+          message = "services.keisi.egress.apps.<app>.allow: not `host`, `host:port`, an IPv4 address or `[IPv6]` (lowercase, port 1–65535): ${concatStringsSep ", " badEntries}.";
+        }
+        {
+          assertion = badNets == [ ];
+          message = "services.keisi.egress.apps.<app>.privateNetworks: not a CIDR: ${concatStringsSep ", " badNets}.";
+        }
+        {
+          assertion = badForwards == [ ];
+          message = "services.keisi.egress.apps.<app>.forwards: the port must be 1024–65535 and not proxyPort (${toString cfg.proxyPort}), the target `ip:port`: ${concatStringsSep ", " badForwards}.";
+        }
+        {
+          assertion = badRunPaths == [ ];
+          message = "services.keisi.egress.apps.<app>.runPaths: a path under /run (optionally `-` first), without `..` or `:`, and not under /run/apps (the app's own is there already): ${concatStringsSep ", " badRunPaths}.";
+        }
+        {
+          assertion = cfg.proxyPort >= 1024;
+          message = "services.keisi.egress.proxyPort must be 1024 or more (keisi-egress has no capabilities).";
+        }
+      ];
+
+      # ── The proxy's addresses, held by systemd ───────────────────────────
+      # For good: while keisi-egress restarts or is down they stay bound (a
+      # connection starts it again), so no process can take one meanwhile.
+      systemd.sockets.keisi-egress = {
+        description = "keisi-egress: the keisi apps' proxy ports and forwards";
+        wantedBy = [ "sockets.target" ];
+        listenStreams = map (s: "${s.addr}:${s.port}") served;
+      };
+
+      systemd.services = lib.mkMerge ([
+        {
+          # ── The proxy ───────────────────────────────────────────────────────
+          keisi-egress = {
+            description = "keisi-egress: the keisi apps' outbound proxy";
+            wantedBy = [ "multi-user.target" ];
+            requires = [ "keisi-egress.socket" ];
+            wants = [ "network-online.target" ];
+            after = [ "keisi-egress.socket" "network-online.target" "nss-lookup.target" ];
+            serviceConfig = {
+              Type = "notify";
+              NotifyAccess = "main";
+              ExecStart = "${cfg.package}/bin/keisi-egress ${configFile}";
+              Restart = "always";
+              RestartSec = 1;
+              DynamicUser = true;
+              # Two descriptors per connection, plus room.
+              LimitNOFILE = 2 * cfg.maxConnsPerApp * lib.length names + 1024;
+              MemoryMax = "512M";
+              Environment = [ "GOMEMLIMIT=384MiB" ];
+              TasksMax = 256;
+
+              NoNewPrivileges = true;
+              CapabilityBoundingSet = "";
+              AmbientCapabilities = "";
+              ProtectSystem = "strict";
+              ProtectHome = true;
+              PrivateTmp = true;
+              PrivateDevices = true;
+              PrivateIPC = true;
+              ProtectKernelTunables = true;
+              ProtectKernelModules = true;
+              ProtectKernelLogs = true;
+              ProtectControlGroups = true;
+              ProtectClock = true;
+              ProtectHostname = true;
+              ProtectProc = "invisible";
+              ProcSubset = "pid";
+              # AF_UNIX for sd_notify only.
+              RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
+              RestrictNamespaces = true;
+              RestrictRealtime = true;
+              RestrictSUIDSGID = true;
+              LockPersonality = true;
+              MemoryDenyWriteExecute = true;
+              RemoveIPC = true;
+              SystemCallArchitectures = "native";
+              SystemCallFilter = [ "@system-service" "~@privileged" "~@resources" ];
+              SystemCallErrorNumber = "EPERM";
+              DevicePolicy = "closed";
+              UMask = "0077";
             };
           };
-        }) names);
-  };
+
+          # ── The nftables tables (see the top) ───────────────────────────────
+          keisi-egress-nft = {
+            description = "keisi-egress: nftables guard of the apps' addresses and log-mode logging";
+            wantedBy = [ "multi-user.target" ];
+            # Ordering only: after whichever firewall the host has, never needing it.
+            after = [ "firewall.service" "nftables.service" ];
+            # A switch rebuilds the tables in place (one atomic nft
+            # transaction) rather than stopping and starting, which would
+            # leave a moment without the guard.
+            reloadIfChanged = true;
+            serviceConfig = {
+              Type = "oneshot";
+              RemainAfterExit = true;
+              ExecStart = nftSync;
+              ExecReload = nftSync;
+              # Gone from the configuration (or stopped): the tables go too;
+              # with networking.nftables, the guard goes with nftables'
+              # own next load.
+              ExecStop = [ "-${nft} delete table inet ${logTable}" ]
+                ++ lib.optional (!nftablesHost) "-${nft} delete table inet ${guardTable}";
+            };
+          } // optionalAttrs nftablesHost {
+            # networking.nftables with flushRuleset (on by default with a
+            # hand-written ruleset) deletes every table, the log table
+            # included, at each start and reload: load it again after.
+            partOf = [ "nftables.service" ];
+            unitConfig.ReloadPropagatedFrom = [ "nftables.service" ];
+          };
+        }
+      ]
+        # ── Each app: a drop-in for app@<app> only ─────────────────────────
+        ++ map (name:
+          let
+            a = apps.${name};
+            url = proxyUrl name;
+          in
+          {
+            "app@${name}" = {
+              overrideStrategy = "asDropin";
+              wants = [ "keisi-egress.socket" "keisi-egress-nft.service" ];
+              after = [ "keisi-egress.socket" "keisi-egress-nft.service" ];
+              environment = {
+                HTTPS_PROXY = url;
+                https_proxy = url;
+                NO_PROXY = "";
+                no_proxy = "";
+                KEISI_EGRESS_ADDR = addressOf name;
+              };
+              serviceConfig = {
+                # No bind() to any IP address or port (cgroup bind hooks; unix
+                # sockets are not affected): the app cannot take another
+                # app's proxy address, nor anything else, at any time.
+                SocketBindDeny = "any";
+              } // (if a.mode == "enforce" then {
+                IPAddressDeny = "any";
+                IPAddressAllow = "${addressOf name}/32";
+                # A /run of its own: only what is bound back in below is
+                # there (see the top). /nix/var: nix-daemon's socket.
+                TemporaryFileSystem = [ "/run:ro" "/nix/var:ro" ];
+                BindPaths = [ "/run/apps/%i" ];
+                BindReadOnlyPaths = [ "-/run/systemd/journal" ]
+                  ++ lib.optional (usesPostgres name) "/run/postgresql"
+                  ++ a.runPaths;
+                # As root (+): the guard must be in place, or the app does not
+                # start. Then the probe, as the app: the filters must be in
+                # force.
+                ExecStartPre = [ "+${nftSync}" (probe name) ];
+              } else {
+                # Best effort (-): logging must not keep an app in log mode
+                # from starting. The probe says so if SocketBindDeny is not
+                # in force.
+                ExecStartPre = [ "-+${nftSync}" "-${probe name}" ];
+              });
+            };
+          }) names);
+    }
+
+    # ── networking.nftables: the guard goes with the rest of the ruleset ──
+    (mkIf nftablesHost {
+      networking.nftables.tables.${guardTable} = {
+        family = "inet";
+        content = guardContent;
+      };
+    })
+
+    # ── PostgreSQL: an enforce app sees /run/postgresql through a bind mount,
+    # which would keep showing the old, emptied directory once PostgreSQL
+    # restarted and systemd made it anew: keep it instead.
+    (mkIf (lib.any usesPostgres enforceApps) {
+      systemd.services.postgresql.serviceConfig.RuntimeDirectoryPreserve = "yes";
+    })
+  ]);
 }
