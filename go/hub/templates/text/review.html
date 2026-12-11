@@ -1,0 +1,43 @@
+{{define "title"}}Review {{.Review.App}} {{.Review.Tag}}{{end}}
+{{define "head"}}{{end}}
+{{define "body"}}{{$rv := .Review}}{{$c := .Review.Compare}}
+<header class="bar"><h1>{{$rv.App}} {{$rv.Tag}}</h1><a href="/">Dashboard</a></header>
+{{if .TestGitHub}}<p class="notice bad"><strong>Test configuration.</strong> This hub talks to a test GitHub (services.keisi-hub.internal.testGitHubBaseURL is set), not to github.com. Do not ship real releases from it.</p>{{end}}
+<p class="mute">to {{$rv.Target}} · since {{$rv.BaseTag}} ({{$rv.BaseWhen}}) · {{$c.CommitsListed}} commits, {{$c.FilesListed}} files, +{{$c.Additions}} -{{$c.Deletions}}</p>
+{{if .LastError}}<div class="notice bad"><strong>The last attempt was refused.</strong><p class="pre">{{.LastError}}</p></div>{{end}}
+{{if $rv.NotShown}}<div class="notice bad"><strong>Not everything could be shown here:</strong> {{$rv.NotShown}}. Large releases are allowed on this hub: read this release in full on GitHub before you approve it.<p class="mono">{{$rv.CompareURL}}</p></div>{{end}}
+{{if .JobID}}<p class="notice">A deploy was started from this review: <a href="/job/{{.JobID}}">job {{.JobState}}</a>.{{if .JobSpent}} Its approval is used up ({{.Meta.Target}} accepts each nonce once, whether or not the deploy worked): to try again, prepare a new approval.{{end}}</p>{{end}}
+<section class="card">
+<h2>Release commit</h2>
+<p class="mono">{{$rv.Commit}}</p>
+<p>{{$rv.HeadlineDate}} {{$rv.HeadlineSubject}}</p>
+<p class="mute">Replaces <span class="mono">{{$rv.Base}}</span> ({{$rv.BaseTag}}), what {{$rv.Target}} says is live.</p>
+</section>
+<section class="card">
+<h2>Commits</h2>
+<ul class="check">{{range $c.Commits}}<li><span><span class="mono">{{.SHA}}</span> {{.Date}} {{.Author}}<br>{{.Subject}}</span></li>{{end}}</ul>
+{{if $c.Truncated}}<p class="notice bad">{{$c.Truncated}}</p>{{end}}
+{{if $rv.RangeTagsListed}}{{if $rv.RangeTags}}<p class="notice">Other tags in this range (information only: anyone with push access can move tags): {{range $rv.RangeTags}}<span class="mono">{{.}}</span> {{end}}</p>{{end}}{{else}}<p class="mute">(could not list tags)</p>{{end}}
+</section>
+<section class="card">
+<h2>Files GitHub lists</h2>
+<ul class="check">{{range $c.Files}}<li><span class="mono grow">{{if .Renamed}}{{.PreviousName}} -&gt; {{end}}{{.Name}}</span><span class="state">{{if .Sensitive}}<span class="pill warn">sensitive</span> {{end}}{{.Status}} +{{.Additions}} -{{.Deletions}}</span></li>{{end}}</ul>
+</section>
+<section class="card">
+<h2>Sensitive files</h2>
+{{if .Sensitive}}<p class="mute">CI, deploy configuration, go.mod and go.sum, vendored code, submodules: shown in full. Read these first.</p>
+<ul class="check">{{range .Sensitive}}<li><a class="name" href="{{.Href}}">{{.Name}}</a><span class="state">{{.Sub}} {{if .Marked}}<span class="pill ok">reviewed</span>{{else}}<span class="pill">not reviewed</span>{{end}}</span></li>{{end}}</ul>
+{{if $rv.Sensitive.Cut}}<p class="notice bad">{{$rv.Sensitive.Cut}}</p>{{end}}
+{{else}}<p class="mute">No sensitive file changed.</p>{{end}}
+</section>
+<section class="card">
+<h2>All files</h2>
+{{if .Files}}<ul class="check">{{range .Files}}<li><a class="name" href="{{.Href}}">{{.Name}}</a><span class="state">{{.Sub}} {{if .Marked}}<span class="pill ok">reviewed</span>{{else}}<span class="pill">not reviewed</span>{{end}}</span></li>{{end}}</ul>
+{{else}}<p class="mute">The diff has no files.</p>{{end}}
+</section>
+<p>{{.Marked}} of {{.Items}} items reviewed</p>
+<progress max="{{.Items}}" value="{{.Marked}}">{{.Marked}} of {{.Items}}</progress>
+{{if .AllMarked}}<a class="btn big" href="/review/{{.ID}}/approve">Approve</a>
+{{else}}<a class="btn big" href="{{.NextHref}}">Read the next item ({{sub .Items .Marked}} left)</a>
+<span class="btn big off">Approve ({{sub .Items .Marked}} left)</span>{{end}}
+{{end}}

@@ -1,0 +1,7 @@
+{{define "title"}}Problems{{end}}
+{{define "head"}}{{end}}
+{{define "body"}}
+<header class="bar"><h1>Problems</h1><a href="/">Dashboard</a></header>
+<p class="mute">Files of the hub's own state that did not read back, since it started. Each is also in the journal (journalctl -u keisi-hub).</p>
+{{if .Problems}}<section class="card"><ul class="check">{{range .Problems}}<li class="pre">{{.}}</li>{{end}}</ul></section>{{else}}<p>None.</p>{{end}}
+{{end}}

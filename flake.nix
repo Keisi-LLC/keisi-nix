@@ -16,7 +16,8 @@
       # ── Reusable NixOS pieces (imported by box configs) ──────────────────
       nixosModules = {
         base = import ./modules/base.nix; # ssh/firewall/deploy-user/gc/sops age; keisi.tailnetOnly, keisi.healthcheck
-        apps = import ./modules/apps.nix; # the managed app runner (app@ + Caddy) + keisi-ship's `ship` user + Mailpit + opt-in PostgreSQL
+        apps = import ./modules/apps.nix; # the managed app runner (app@ + Caddy) + keisi-ship's `ship` user + Mailpit + opt-in PostgreSQL + opt-in egress allowlists
+        hub = import ./modules/hub.nix; # keisi-hub: review and approve ships from a phone (its own host; not with base/apps)
       };
 
       # `keisi-nix.lib.mkHost { system; hostName; modules; }` → a nixosSystem.
@@ -25,6 +26,14 @@
       # The on-box deploy tool, also exposed so you can `nix run` / inspect it.
       packages = forAllSystems (pkgs: {
         keisi-deploy = pkgs.callPackage ./pkgs/keisi-deploy.nix { };
+        # keisi-hub approvals: the server's verifier (also the hub's, for
+        # logins: go/approve), and a software authenticator for tests only.
+        keisi-approve-verify = pkgs.callPackage ./pkgs/keisi-approve-verify.nix { };
+        keisi-approve-testsign = pkgs.callPackage ./pkgs/keisi-approve-testsign.nix { };
+        # The hub itself (services.keisi-hub, modules/hub.nix).
+        keisi-hub = pkgs.callPackage ./pkgs/keisi-hub.nix { };
+        # The apps' outbound proxy (services.keisi.egress, modules/egress.nix).
+        keisi-egress = pkgs.callPackage ./pkgs/keisi-egress.nix { };
       });
 
       # Scaffolds: `nix flake init -t github:<owner>/keisi-nix#app|#infra`
@@ -39,19 +48,28 @@
         };
       };
 
-      # `nix flake check`: VM tests (need KVM) of keisi-ship's `ship` user, of
-      # a tailnet-only staging box (firewall, restricted clients, Mailpit) and
-      # of keisi.stagingCopy, and keisi.stagingCopy's refusal to evaluate on a
-      # production box (evaluation only), and of services.keisi.postgres with
-      # keisi-deploy's pre-swap pg_dump, of RustFS, and of
-      # services.keisi.perAppUsers (per-app-users: the switch there and back,
-      # what each app can reach, deploys, Litestream as a data writer).
+      # `nix flake check`: VM tests (need KVM) of keisi-ship's `ship` user and
+      # keisi-hub's `shiphub` user, of keisi-hub itself against those users and
+      # a fake GitHub, of a tailnet-only staging box (firewall,
+      # restricted clients, Mailpit) and of keisi.stagingCopy, and
+      # keisi.stagingCopy's refusal to evaluate on a production box (evaluation
+      # only), and of services.keisi.postgres with keisi-deploy's pre-swap
+      # pg_dump, of RustFS, and of services.keisi.perAppUsers (per-app-users:
+      # the switch there and back, what each app can reach, deploys,
+      # Litestream as a data writer).
       #
       # With services.keisi.perAppUsers off (the default), as keisi-ship,
       # staging-access, keisi-stage and postgres run; with it on, as
       # keisi-stage-per-app-users, postgres-per-app-users and rustfs run.
       checks = forAllSystems (pkgs: {
         keisi-ship = import ./tests/keisi-ship.nix { inherit pkgs self sops-nix; };
+        keisi-ship-hub = import ./tests/keisi-ship-hub.nix { inherit pkgs self sops-nix; };
+        keisi-ship-hub-guard = import ./tests/keisi-ship-hub-guard.nix { inherit pkgs self sops-nix nixpkgs; };
+        keisi-hub = import ./tests/keisi-hub.nix { inherit pkgs self sops-nix; };
+        # services.keisi.egress: enforce and log mode on an iptables and an
+        # nftables host (VM), and its evaluation-time checks (no VM).
+        egress = import ./tests/egress.nix { inherit pkgs self sops-nix; };
+        egress-guard = import ./tests/egress-guard.nix { inherit pkgs self sops-nix nixpkgs; };
         staging-access = import ./tests/staging-access.nix { inherit pkgs self sops-nix; };
         keisi-stage = import ./tests/keisi-stage.nix { inherit pkgs self sops-nix; };
         keisi-stage-per-app-users = import ./tests/keisi-stage.nix { inherit pkgs self sops-nix; perAppUsers = true; };

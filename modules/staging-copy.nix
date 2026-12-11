@@ -79,7 +79,9 @@ let
     expirySecs = cfg.expiryDays * 86400;
     scrubTimeout = cfg.scrubTimeoutSec;
     markerDir = rc.prodCopyDir;
-    shipLockDir = lib.optionalString (config.keisi.shipKeys != [ ]) "/var/lib/keisi-ship";
+    # keisi-ship's per-app locks exist when the `ship` or the `shiphub`
+    # user does (modules/ship.nix); both deploy under them.
+    shipLockDir = lib.optionalString (config.keisi.shipKeys != [ ] || config.keisi.shipHub.keys != [ ]) "/var/lib/keisi-ship";
     mailpitPurge = keisiCfg.mailpit.enable && rc.addresses != [ ];
     perAppUsers = keisiCfg.perAppUsers;
   };

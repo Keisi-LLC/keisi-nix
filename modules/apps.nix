@@ -189,7 +189,7 @@ in
   # production copies for a staging box (off until keisi.stagingCopy.enable),
   # and PostgreSQL with its backups for apps listed in
   # services.keisi.postgres.databases (inert until then).
-  imports = [ ./ship.nix ./mailpit.nix ./staging-copy.nix ./postgres.nix ./postgres-backup.nix ./rustfs.nix ];
+  imports = [ ./ship.nix ./mailpit.nix ./staging-copy.nix ./postgres.nix ./postgres-backup.nix ./rustfs.nix ./egress.nix ];
 
   options.services.keisi = {
     enable = mkEnableOption "the keisi managed app runner";

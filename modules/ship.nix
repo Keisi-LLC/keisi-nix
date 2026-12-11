@@ -52,6 +52,26 @@
 # --target-host` still uses them.
 #
 # Off until keisi.shipKeys is set.
+#
+# keisi-hub's way onto the box: the `shiphub` user (keisi.shipHub). The hub,
+# a web service the operator uses from a phone, has a key that reaches
+# `shiphub`, whose forced command keisi-receive-hub answers `live <app>`
+# (exactly as for ship) and `nonce <app>` (a single-use nonce, recorded in
+# /var/lib/keisi-ship-hub/nonces), and passes `approved ...` requests,
+# through one sudoers rule, to keisi-hub-deploy. That verifies (as the
+# unprivileged user shiphub-verify) and before reading the binary, a
+# WebAuthn assertion by an enrolled key (keisi.shipHub.approvalKeys) over
+# the statement
+#
+#   keisi-approve-v1 <networking.hostName> <app> <sha256> <commit> <tag> <expect> <notafter> <nonce>
+#
+# consumes the nonce (moving it into the root-only
+# /var/lib/keisi-ship-hub/used), and then execs the same keisi-ship-deploy as
+# above (lock, <expect> check, SHA-256, deploy, record). The hub key alone
+# can only ask `live` and `nonce`. The upload directory, the locks and the
+# live records are shared by both users and exist when either is on. Off
+# until keisi.shipHub.keys is set; with both lists empty this module changes
+# nothing.
 
 let
   inherit (lib) mkOption mkIf types;
@@ -74,6 +94,40 @@ let
     sudo = "${config.security.wrapperDir}/sudo";
   };
   receiveBin = "${keisi-receive}/bin/keisi-receive";
+
+  hub = config.keisi.shipHub;
+  shipOn = shipKeys != [ ];
+  hubOn = hub.keys != [ ];
+
+  keisi-hub-deploy = pkgs.callPackage ../pkgs/keisi-hub-deploy.nix {
+    apps = keisiCfg.apps;
+    inherit keisi-ship-deploy;
+    keisi-approve-verify = pkgs.callPackage ../pkgs/keisi-approve-verify.nix { };
+    approvalKeys = hub.approvalKeys;
+    rpId = toString hub.rpId;
+    origin = toString hub.origin;
+    requireUserVerification = hub.requireUserVerification;
+    target = config.networking.hostName;
+  };
+  keisi-receive-hub = pkgs.callPackage ../pkgs/keisi-receive-hub.nix {
+    apps = keisiCfg.apps;
+    inherit keisi-hub-deploy;
+    sudo = "${config.security.wrapperDir}/sudo";
+  };
+  receiveHubBin = "${keisi-receive-hub}/bin/keisi-receive-hub";
+
+  # The key itself (type and base64), without its comment.
+  # A key's base64 blob, and every word of a list of key lines (with or
+  # without options or comments): a hub key's blob must be none of them.
+  keyBlob = k: builtins.elemAt (lib.splitString " " k) 1;
+  wordsOf = lib.concatMap (lib.splitString " ");
+  hostRe = "[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?";
+  # A 65-byte uncompressed P-256 point (0x04 || X || Y), base64url without
+  # padding: 87 characters, starting "B" then A-P (0x04 and X's top bits),
+  # ending in a character whose low two bits are zero. Whether it is on the
+  # curve is checked when the keys file is built (keisi-approve-verify).
+  pubKeyRe = "B[A-P][A-Za-z0-9_-]{84}[AEIMQUYcgkosw048]";
+  unique = l: lib.length (lib.unique l) == lib.length l;
 in
 {
   options.keisi = {
@@ -95,81 +149,279 @@ in
       default = 512 * 1024 * 1024;
       description = "Largest release binary keisi-ship-deploy accepts, in bytes.";
     };
-  };
 
-  config = mkIf (shipKeys != [ ]) {
-    assertions = [
-      {
-        assertion = config.security.sudo.enable;
-        message = "keisi.shipKeys needs security.sudo.enable: ship reaches keisi-ship-deploy through one sudoers rule.";
-      }
-      {
-        assertion = keisiCfg.enable;
-        message = "keisi.shipKeys needs services.keisi.enable: the ship user only feeds keisi-deploy.";
-      }
-      {
-        assertion = keisiCfg.apps != [ ];
-        message = "keisi.shipKeys is set but services.keisi.apps is empty, so the ship key could deploy nothing.";
-      }
-      {
-        assertion = lib.all (app: builtins.match "[a-z][a-z0-9-]{0,31}" app != null) keisiCfg.apps;
-        message = "services.keisi.apps: with keisi.shipKeys set, each app name must be lower-case letters, digits and '-', start with a letter, and be at most 32 characters.";
-      }
-      {
-        assertion = lib.all (k: builtins.match keyRe k != null) shipKeys;
-        message = "keisi.shipKeys: each entry must be one plain ed25519 or ecdsa public key line (`ssh-ed25519 AAAA... comment`), with no options. RSA keys are not accepted.";
-      }
-    ];
+    shipHub = {
+      keys = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "ssh-ed25519 AAAAC3Nza... keisi-hub" ];
+        description = ''
+          SSH public keys of keisi-hub, as the `shiphub` user. Each one can
+          only run keisi-receive-hub: ask which commit is live
+          (`live <app>`), or deploy a binary for one of services.keisi.apps
+          together with a valid, unexpired WebAuthn assertion by one of
+          approvalKeys over a statement naming this box, the app and the
+          binary's SHA-256, with a nonce this box issued (`nonce <app>`),
+          used once. Plain keys only (no options), and none of
+          keisi.shipKeys or keisi.adminKeys. Empty (the default) turns the
+          `shiphub` user off and changes nothing on the box.
 
-    users.users.ship = {
-      isSystemUser = true;
-      group = "ship";
-      description = "keisi-ship deploys (forced command)";
-      home = "/var/empty";
-      createHome = false;
-      # A real shell, pinned: sshd runs the forced command through it.
-      shell = pkgs.bashInteractive;
-      openssh.authorizedKeys.keys =
-        map (k: ''restrict,command="${receiveBin}" ${k}'') shipKeys;
+          The box names itself in approvals by networking.hostName, so it
+          must be unique among the boxes that share approval keys: an
+          approval for one box is then refused by every other.
+        '';
+      };
+      approvalKeys = mkOption {
+        type = types.listOf (types.submodule {
+          options = {
+            name = mkOption {
+              type = types.str;
+              example = "yubikey-a";
+              description = "A name for the key, [a-z0-9-]{1,32}; logged with each deploy it approves.";
+            };
+            credentialId = mkOption {
+              type = types.str;
+              description = "The WebAuthn credential id, base64url without padding.";
+            };
+            publicKey = mkOption {
+              type = types.str;
+              description = "The P-256 public key, the 65-byte uncompressed point (0x04 || X || Y), base64url without padding.";
+            };
+          };
+        });
+        default = [ ];
+        description = ''
+          The enrolled approval keys (security keys): the only keys whose
+          assertions keisi-hub-deploy accepts. Nothing at run time can add
+          one. See keisi-infra docs/keisi-hub.md for enrolling.
+        '';
+      };
+      rpId = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "keisi-hub.taila70b3f.ts.net";
+        description = "The WebAuthn relying party id the approval keys are registered for.";
+      };
+      origin = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "https://keisi-hub.taila70b3f.ts.net";
+        description = "The exact origin clientDataJSON must name (https, no path, no trailing slash).";
+      };
+      requireUserVerification = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          Require the UV flag (the key's PIN or a biometric), not only user
+          presence (a touch). On by default, so a found key plus the hub is
+          not enough to approve a deploy.
+        '';
+      };
     };
-    users.groups.ship = { };
-
-    # Uploads land here (root only), not in /tmp, which may be RAM. Leftovers
-    # from a crash are cleared after a day. The live records get a directory
-    # of their own, readable by ship (for `live`), written by root only, and
-    # never aged out (keisi-ship-state.nix names it too).
-    systemd.tmpfiles.rules = [
-      "d /var/lib/keisi-ship 0700 root root 1d"
-      # The per-app locks are never aged out: unlinking one while a deploy
-      # holds it would let a second deploy lock a new file and run alongside.
-      "x /var/lib/keisi-ship/*.lock"
-      "d /var/lib/keisi-ship-live 0755 root root -"
-    ];
-
-    # Whatever key ship logs in with, and whatever it asks for, it gets
-    # keisi-receive and nothing else.
-    services.openssh.extraConfig = lib.mkAfter ''
-      Match User ship
-        AuthenticationMethods publickey
-        AuthorizedKeysFile /etc/ssh/authorized_keys.d/%u
-        ForceCommand ${receiveBin}
-        DisableForwarding yes
-        PermitTTY no
-        AllowTcpForwarding no
-        AllowStreamLocalForwarding no
-        AllowAgentForwarding no
-        X11Forwarding no
-        PermitTunnel no
-        PermitUserRC no
-      Match all
-    '';
-
-    # ship may run exactly keisi-ship-deploy as root (with any arguments; it
-    # checks them itself), and nothing else.
-    security.sudo.extraRules = [{
-      users = [ "ship" ];
-      runAs = "root";
-      commands = [{ command = "${keisi-ship-deploy}/bin/keisi-ship-deploy"; options = [ "NOPASSWD" ]; }];
-    }];
   };
+
+  config = lib.mkMerge [
+    # Shared by the ship and shiphub users.
+    (mkIf (shipOn || hubOn) {
+      assertions = [
+        {
+          assertion = config.security.sudo.enable;
+          message = "keisi.shipKeys and keisi.shipHub.keys need security.sudo.enable: ship and shiphub reach their deploy through one sudoers rule each.";
+        }
+        {
+          assertion = keisiCfg.enable;
+          message = "keisi.shipKeys and keisi.shipHub.keys need services.keisi.enable: the ship and shiphub users only feed keisi-deploy.";
+        }
+        {
+          assertion = keisiCfg.apps != [ ];
+          message = "keisi.shipKeys or keisi.shipHub.keys is set but services.keisi.apps is empty, so the key could deploy nothing.";
+        }
+        {
+          assertion = lib.all (app: builtins.match "[a-z][a-z0-9-]{0,31}" app != null) keisiCfg.apps;
+          message = "services.keisi.apps: with keisi.shipKeys or keisi.shipHub.keys set, each app name must be lower-case letters, digits and '-', start with a letter, and be at most 32 characters.";
+        }
+      ];
+
+      # Uploads land here (root only), not in /tmp, which may be RAM. Leftovers
+      # from a crash are cleared after a day. The live records get a directory
+      # of their own, readable by ship (for `live`), written by root only, and
+      # never aged out (keisi-ship-state.nix names it too).
+      systemd.tmpfiles.rules = [
+        "d /var/lib/keisi-ship 0700 root root 1d"
+        # The per-app locks are never aged out: unlinking one while a deploy
+        # holds it would let a second deploy lock a new file and run alongside.
+        "x /var/lib/keisi-ship/*.lock"
+        "d /var/lib/keisi-ship-live 0755 root root -"
+      ];
+    })
+
+    (mkIf shipOn {
+      assertions = [
+        {
+          assertion = lib.all (k: builtins.match keyRe k != null) shipKeys;
+          message = "keisi.shipKeys: each entry must be one plain ed25519 or ecdsa public key line (`ssh-ed25519 AAAA... comment`), with no options. RSA keys are not accepted.";
+        }
+      ];
+
+      users.users.ship = {
+        isSystemUser = true;
+        group = "ship";
+        description = "keisi-ship deploys (forced command)";
+        home = "/var/empty";
+        createHome = false;
+        # A real shell, pinned: sshd runs the forced command through it.
+        shell = pkgs.bashInteractive;
+        openssh.authorizedKeys.keys =
+          map (k: ''restrict,command="${receiveBin}" ${k}'') shipKeys;
+      };
+      users.groups.ship = { };
+
+      # Whatever key ship logs in with, and whatever it asks for, it gets
+      # keisi-receive and nothing else.
+      services.openssh.extraConfig = lib.mkAfter ''
+        Match User ship
+          AuthenticationMethods publickey
+          AuthorizedKeysFile /etc/ssh/authorized_keys.d/%u
+          ForceCommand ${receiveBin}
+          DisableForwarding yes
+          PermitTTY no
+          AllowTcpForwarding no
+          AllowStreamLocalForwarding no
+          AllowAgentForwarding no
+          X11Forwarding no
+          PermitTunnel no
+          PermitUserRC no
+        Match all
+      '';
+
+      # ship may run exactly keisi-ship-deploy as root (with any arguments; it
+      # checks them itself), and nothing else.
+      security.sudo.extraRules = [{
+        users = [ "ship" ];
+        runAs = "root";
+        commands = [{ command = "${keisi-ship-deploy}/bin/keisi-ship-deploy"; options = [ "NOPASSWD" ]; }];
+      }];
+    })
+
+    (mkIf hubOn {
+      assertions = [
+        {
+          assertion = lib.all (k: builtins.match keyRe k != null) hub.keys;
+          message = "keisi.shipHub.keys: each entry must be one plain ed25519 or ecdsa public key line (`ssh-ed25519 AAAA... keisi-hub`), with no options. RSA keys are not accepted.";
+        }
+        {
+          assertion = lib.all (k: builtins.match keyRe k == null || !(builtins.elem (keyBlob k) (wordsOf shipKeys))) hub.keys;
+          message = "keisi.shipHub.keys: a key is also in keisi.shipKeys. The hub key must not be a ship key: as ship it could deploy without an approval.";
+        }
+        {
+          assertion = lib.all (k: builtins.match keyRe k == null || !(builtins.elem (keyBlob k) (wordsOf config.keisi.adminKeys))) hub.keys;
+          message = "keisi.shipHub.keys: a key is also in keisi.adminKeys. The hub key must not be an admin key: as deploy it has root.";
+        }
+        {
+          assertion = hub.approvalKeys != [ ];
+          message = "keisi.shipHub.keys is set but keisi.shipHub.approvalKeys is empty: no deploy could ever be approved.";
+        }
+        {
+          assertion = lib.all (k: builtins.match "[a-z0-9-]{1,32}" k.name != null) hub.approvalKeys;
+          message = "keisi.shipHub.approvalKeys: each name must be 1 to 32 of a-z, 0-9 and '-'.";
+        }
+        {
+          assertion = lib.all
+            (k: builtins.match "[A-Za-z0-9_-]{1,1024}" k.credentialId != null
+              && lib.mod (lib.stringLength k.credentialId) 4 != 1)
+            hub.approvalKeys;
+          message = "keisi.shipHub.approvalKeys: each credentialId must be base64url without padding ([A-Za-z0-9_-], at most 1024 characters).";
+        }
+        {
+          assertion = lib.all (k: builtins.match pubKeyRe k.publicKey != null) hub.approvalKeys;
+          message = "keisi.shipHub.approvalKeys: each publicKey must be a P-256 key as the 65-byte uncompressed point (0x04 || X || Y), base64url without padding: 87 characters starting with \"B\".";
+        }
+        {
+          assertion = unique (map (k: k.name) hub.approvalKeys)
+            && unique (map (k: k.credentialId) hub.approvalKeys)
+            && unique (map (k: k.publicKey) hub.approvalKeys);
+          message = "keisi.shipHub.approvalKeys: names, credential ids and public keys must each be unique.";
+        }
+        {
+          assertion = hub.rpId != null && builtins.match hostRe hub.rpId != null;
+          message = "keisi.shipHub.rpId must be set to the hub's host name (lower case), e.g. \"keisi-hub.taila70b3f.ts.net\".";
+        }
+        {
+          assertion = hub.origin != null && hub.rpId != null
+            && builtins.match "https://${hostRe}(:[0-9]{1,5})?" hub.origin != null
+            && (let host = builtins.head (lib.splitString ":" (lib.removePrefix "https://" hub.origin));
+                in host == hub.rpId || lib.hasSuffix ".${hub.rpId}" host);
+          message = "keisi.shipHub.origin must be set to the hub's https origin (no path, no trailing slash), on rpId or a subdomain of it, e.g. \"https://keisi-hub.taila70b3f.ts.net\".";
+        }
+        {
+          assertion = builtins.match "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?" config.networking.hostName != null;
+          message = "keisi.shipHub: networking.hostName names the box in every approval, and must be a lower-case host name label.";
+        }
+      ];
+
+      users.users.shiphub = {
+        isSystemUser = true;
+        group = "shiphub";
+        description = "keisi-hub deploys (forced command)";
+        home = "/var/empty";
+        createHome = false;
+        # A real shell, pinned: sshd runs the forced command through it.
+        shell = pkgs.bashInteractive;
+        openssh.authorizedKeys.keys =
+          map (k: ''restrict,command="${receiveHubBin}" ${k}'') hub.keys;
+      };
+      users.groups.shiphub = { };
+
+      # keisi-approve-verify runs as this user (setpriv, from
+      # keisi-hub-deploy): it parses the request's bytes, so not as root, and
+      # not as a user any other process runs as. No login, no home.
+      users.users.shiphub-verify = {
+        isSystemUser = true;
+        group = "shiphub-verify";
+        description = "keisi-approve-verify (unprivileged)";
+      };
+      users.groups.shiphub-verify = { };
+
+      # Nonces: issued by shiphub into its own directory, consumed by root
+      # into a root-only one, where a used nonce stays recorded for a day
+      # (any approval naming it expired long before).
+      systemd.tmpfiles.rules = [
+        "d /var/lib/keisi-ship-hub 0755 root root -"
+        "d /var/lib/keisi-ship-hub/nonces 0700 shiphub shiphub -"
+        "d /var/lib/keisi-ship-hub/used 0700 root root 1d"
+        "x /var/lib/keisi-ship-hub/used/.lock"
+      ];
+
+      # Whatever key shiphub logs in with, and whatever it asks for, it gets
+      # keisi-receive-hub and nothing else. sshd takes, for each keyword,
+      # the first value that applies; this block matches shiphub only
+      # ("ship" above is an exact name, not a prefix) and, like ship's,
+      # ends with `Match all`, so their order does not matter.
+      services.openssh.extraConfig = lib.mkAfter ''
+        Match User shiphub
+          AuthenticationMethods publickey
+          AuthorizedKeysFile /etc/ssh/authorized_keys.d/%u
+          ForceCommand ${receiveHubBin}
+          DisableForwarding yes
+          PermitTTY no
+          AllowTcpForwarding no
+          AllowStreamLocalForwarding no
+          AllowAgentForwarding no
+          X11Forwarding no
+          PermitTunnel no
+          PermitUserRC no
+        Match all
+      '';
+
+      # shiphub may run exactly keisi-hub-deploy as root (with any
+      # arguments; it checks them itself), and nothing else: not
+      # keisi-ship-deploy, which keisi-hub-deploy runs only after the
+      # approval verifies.
+      security.sudo.extraRules = [{
+        users = [ "shiphub" ];
+        runAs = "root";
+        commands = [{ command = "${keisi-hub-deploy}/bin/keisi-hub-deploy"; options = [ "NOPASSWD" ]; }];
+      }];
+    })
+  ];
 }

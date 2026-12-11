@@ -1,0 +1,25 @@
+{{define "title"}}{{if eq .Kind "file"}}File{{else}}Sensitive file{{end}} {{.N}} of {{.Count}}{{end}}
+{{define "head"}}{{end}}
+{{define "body"}}
+<header class="bar"><h1>{{if eq .Kind "file"}}File{{else}}Sensitive file{{end}} {{.N}} of {{.Count}}</h1><span class="mute">{{.Sub}}</span></header>
+<p class="mono">{{.Name}}</p>
+<p><a href="{{.ReviewRef}}">Back to the review</a> · {{.Review.App}} {{.Review.Tag}} to {{.Review.Target}}</p>
+{{with .Entry}}<section class="card"><dl class="facts">
+<dt>Change</dt><dd>{{.Status}}</dd>
+<dt>Before</dt><dd>{{.OldMode}} {{.OldType}} {{.OldSHA}} ({{.OldSize}} bytes)</dd>
+<dt>After</dt><dd>{{.NewMode}} {{.NewType}} {{.NewSHA}} ({{.NewSize}} bytes)</dd>
+</dl>
+{{if .TooLarge}}<p class="notice bad">Too large to show here: read it on GitHub.</p>{{end}}
+{{if not .Shown}}<p class="notice bad">Its change is not shown here (over the limit of sensitive files shown).</p>{{end}}
+{{if .PatchCut}}<p class="notice bad">The line budget ran out inside this file: the rest is not shown.</p>{{end}}
+</section>{{end}}
+<div class="code">{{range .Lines}}<div class="l {{.Class}}"><span class="n">{{.N}}</span><span class="t">{{.Text}}</span></div>{{end}}</div>
+<p class="mute">End of {{if eq .Kind "file"}}file{{else}}sensitive file{{end}} {{.N}} of {{.Count}} · {{len .Lines}} lines</p>
+{{if .Marked}}
+<p><span class="pill ok">reviewed</span></p>
+{{if .NextHref}}<a class="btn big" href="{{.NextHref}}">Next {{if eq .Kind "file"}}file{{else}}sensitive file{{end}}</a>{{else}}<a class="btn big" href="{{.ReviewRef}}">Back to the review</a>{{end}}
+<form method="post" action="/review/{{.ID}}/{{.Kind}}/{{.N}}/unreviewed"><input type="hidden" name="csrf" value="{{.CSRF}}"><button type="submit" class="secondary">Unmark</button></form>
+{{else}}
+<form method="post" action="/review/{{.ID}}/{{.Kind}}/{{.N}}/reviewed"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="digest" value="{{.Digest}}"><button type="submit" class="big">Mark reviewed, next</button></form>
+{{end}}
+{{end}}

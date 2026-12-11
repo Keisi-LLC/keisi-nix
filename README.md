@@ -21,10 +21,16 @@ can pin it. Lives here only as the authoring home.
 | Output | What it is |
 |---|---|
 | `nixosModules.base` | box baseline: ssh hardening, firewall, `deploy` sudoer, gc, sops age identity; `keisi.tailnetOnly` (`modules/tailnet.nix`) and `keisi.healthcheck` (`modules/healthcheck.nix`) |
-| `nixosModules.apps` | `services.keisi` — the templated `app@` unit + Caddy routing + `keisi-deploy`, opt-in PostgreSQL with backups (`services.keisi.postgres`, `modules/postgres.nix`, `modules/postgres-backup.nix`), keisi-ship's `ship` user (`modules/ship.nix`), `restrictedClients`, Mailpit (`modules/mailpit.nix`), `keisi.stagingCopy` for a staging box (`modules/staging-copy.nix`), an app's second listener (`services.keisi.listeners`), and RustFS object storage for a dev server (`services.keisi.rustfs`, `modules/rustfs.nix`) |
+| `nixosModules.apps` | `services.keisi` — the templated `app@` unit + Caddy routing + `keisi-deploy`, opt-in PostgreSQL with backups (`services.keisi.postgres`, `modules/postgres.nix`, `modules/postgres-backup.nix`), keisi-ship's `ship` user and keisi-hub's `shiphub` user (`modules/ship.nix`), `restrictedClients`, Mailpit (`modules/mailpit.nix`), `keisi.stagingCopy` for a staging box (`modules/staging-copy.nix`), an app's second listener (`services.keisi.listeners`), and RustFS object storage for a dev server (`services.keisi.rustfs`, `modules/rustfs.nix`) |
 | `lib.mkHost { system; hostName; modules; }` | a `nixosSystem` = base + apps + sops |
 | `packages.<sys>.keisi-deploy` | the on-box deploy tool |
 | `checks.<sys>.keisi-ship` | NixOS VM test of the `ship` user (`nix flake check`; needs KVM) |
+| `checks.<sys>.keisi-ship-hub` | NixOS VM test of the `shiphub` user: nonces, approved deploys, replays, every refusal, and the `ship` user beside it (needs KVM) |
+| `checks.<sys>.keisi-ship-hub-guard` | `keisi.shipHub` refuses bad configurations (evaluation, and `check-keys` on a point off the curve) |
+| `nixosModules.hub` | `services.keisi-hub` (`modules/hub.nix`) — keisi-hub itself, on its own host: the phone web app that reviews a build and approves its deploy with a security key; behind Caddy with a Tailscale certificate |
+| `packages.<sys>.keisi-hub` | the hub (`go/hub`, `go/cmd/keisi-hub`); its build runs the unit tests of every package it is made from |
+| `checks.<sys>.keisi-hub` | NixOS VM test of keisi-hub end to end: sign-in, review, marks, approval and a real `shiphub` deploy over ssh, with a fake GitHub over TLS (needs KVM) |
+| `packages.<sys>.keisi-approve-verify` | checks a keisi-hub approval on a box (`go/approve`); `keisi-approve-testsign` is its test-only signer |
 | `checks.<sys>.staging-access` | NixOS VM test of a tailnet-only staging box: firewall, `restrictedClients` and the prodcopy flags, Mailpit's password and relay |
 | `checks.<sys>.keisi-stage` | NixOS VM test of `keisi.stagingCopy` (needs KVM) |
 | `checks.<sys>.keisi-stage-guard` | `keisi.stagingCopy` refuses to evaluate on a production box (evaluation only) |
@@ -32,6 +38,10 @@ can pin it. Lives here only as the authoring home.
 | `checks.<sys>.postgres` | NixOS VM test of `services.keisi.postgres` beside a SQLite app, `keisi-deploy`'s pre-swap `pg_dump`, and the backups against a MinIO node: first-boot stanza, full backup and dump, encrypted WAL archiving, and the check passing when healthy and failing on a down bucket or a stale backup (needs KVM) |
 | `checks.<sys>.per-app-users` | NixOS VM test of `services.keisi.perAppUsers` and `dataWriters`: a box switched on and back off with data and a running Litestream, each app kept from the other's files, processes, environment and socket, keisi-deploy's backup, rollback and refusals as the app's user (needs KVM) |
 | `checks.<sys>.keisi-stage-per-app-users`, `….postgres-per-app-users` | the `keisi-stage` and `postgres` tests with `perAppUsers` on; `rustfs` runs with it on, the others with it off (needs KVM) |
+| `services.keisi.egress` (in `nixosModules.apps`) | per-app outbound allowlists, enforced by the kernel: each app's own loopback address, `keisi-egress` as its only way out, log and enforce modes (`modules/egress.nix`; see "Outbound network") |
+| `packages.<sys>.keisi-egress` | the apps' outbound proxy (`go/egress`, `go/cmd/keisi-egress`); its build runs `go/egress`'s unit tests |
+| `checks.<sys>.egress` | NixOS VM test of `services.keisi.egress`: enforce mode (only the allowlist, through the proxy; nothing direct, no DNS, no other app's address; a `/run` of its own; the forward), log mode (everything through, logged by the proxy and the kernel, also after a restart), no binding, the probe, keisi-egress down, a switch, an app without it unchanged, and an nftables host (needs KVM) |
+| `checks.<sys>.egress-guard` | `services.keisi.egress` refuses bad configurations, and a box without it is unchanged (evaluation only) |
 | `templates.app` | `nix flake init -t …#app` — a Go app repo's deploy layer (no per-repo Nix) |
 | `templates.infra` | `…#infra` — the box fleet (shared keisi.co + a prod host example) |
 
@@ -97,12 +107,246 @@ network). keisi-deploy does its database backup as the app's user
 `/var/lib/apps` cannot steer it. `services.keisi.apps`
 lists the apps a box serves (default: the names in `domains`; wildcard-only
 apps must be added). Nothing changes until `keisi.shipKeys` is set; `deploy`
-and `keisi.adminKeys` stay as they are, for `nixos-rebuild --target-host`.
+and `keisi.adminKeys` stay as they ### keisi-hub's `shiphub` user
+
+keisi-hub is the operator's web service (on its own VM, on the tailnet) for
+reviewing and shipping from a phone. Its ssh key reaches `shiphub`, a
+second non-wheel user, and that user alone cannot deploy anything. A deploy
+needs an approval: a WebAuthn assertion, made with an enrolled security key
+(a touch, and by default its PIN), over a statement that names this box,
+the app, the binary and a nonce the box issued. The box checks the approval
+itself, before it reads the binary.
+
+```
+ssh shiphub@box 'live <app>'                   as shiphub, no sudo, stdin not read: the same line as for ship
+ssh shiphub@box 'nonce <app>'                  as shiphub, no sudo, stdin not read: "keisi-nonce <app> <nonce>"
+ssh shiphub@box 'approved <app> <sha256> <commit> <tag> <expect> <notafter> <nonce> <credid> <authdata> <clientdata> <sig>' < <app>.bin
+  sshd ─ forced command ─► keisi-receive-hub     as shiphub: checks the request's syntax, <app> in services.keisi.apps
+       ─ sudo (one rule) ─► keisi-hub-deploy     as root, stdin untouched: checks the fields again, then
+                                                 keisi-approve-verify (as shiphub-verify, stdin /dev/null):
+                                                 builds the statement, checks the time, verifies the assertion;
+                                                 then consumes the nonce
+       ─ exec ───────────► keisi-ship-deploy     the ship user's deploy: lock, <expect>, SHA-256, deploy, record
+```
+
+The request is one line of ASCII, single spaces, at most 4096 bytes.
+`<expect>` is the live commit the deploy replaces; it must be a commit
+(`none` and `unknown` are refused: a first release, or a box whose state is
+unknown, is shipped from the terminal). `<notafter>` is unix seconds, ten
+digits, no leading zero. `<nonce>` is 32 lowercase hex, from `nonce <app>`.
+The last four fields are base64url without padding: the credential id, the
+authenticator data, the clientDataJSON as the browser produced it, and the
+DER ECDSA signature (at most 1024, 1024, 2048 and 256 characters). The
+signed statement is
+
+```
+keisi-approve-v1 <networking.hostName> <app> <sha256> <commit> <tag> <expect> <notafter> <nonce>
+```
+
+and the WebAuthn challenge is its SHA-256. The box builds the statement
+from its own host name and the request's fields. So `networking.hostName`
+must be unique among the boxes that share approval keys: an approval names
+one box and every other box refuses it.
+
+**Nonces.** `nonce <app>` takes 16 bytes from the kernel's random source and
+records them as an empty file `<app>.<nonce>` in
+`/var/lib/keisi-ship-hub/nonces` (0700 shiphub). Before it issues one, it
+removes nonce files older than 900 seconds; if 64 unexpired ones exist, it
+issues none (75), so a stolen hub key cannot fill the disk. After the
+approval verifies, keisi-hub-deploy (root) renames the nonce file into
+`/var/lib/keisi-ship-hub/used` (0700 root), where the name must not exist
+yet, and checks what it moved: a regular empty file owned by shiphub, made
+at most 900 seconds ago. The rename is the consumption, under a lock. Of
+two identical requests, only one gets the file. A used nonce stays recorded
+under `used/` for a day, long after any approval naming it has expired, so
+it is refused even if the file is made again. A nonce is used up whether
+or not the deploy then succeeds: a failed deploy needs a new approval.
+
+**Checks.** The box accepts the approval only if `now <= notafter <= now +
+900`; the credential id is an enrolled key's; clientDataJSON is one JSON
+object with `type` `webauthn.get`, that challenge, exactly `origin`, and
+`crossOrigin` absent or false (no duplicate members, nothing after the
+object); the authenticator data starts with SHA-256(`rpId`), has UP set,
+UV set (unless `requireUserVerification = false`), BE and BS clear (a
+hardware key, not a synced passkey), AT clear, and is exactly 37 bytes
+unless ED is set; the ES256 signature over `authenticatorData ||
+SHA-256(clientDataJSON)` verifies with that key's public key; and then the
+nonce is consumed as above. Extension data (ED) is accepted and not read:
+the signature covers it and the hub asks for no extensions. Then
+keisi-ship-deploy runs as for `ship`. keisi-approve-verify parses the
+request's bytes, so it runs as `shiphub-verify`, a user nothing else runs
+as, with no groups, no capabilities and no new privileges.
+
+Exit statuses: 0 live and recorded; 2 malformed (nothing read); 77 the
+approval is not valid, not current, or its nonce is unknown, expired or
+used (nothing read); 78 the approval could not be checked, which is the
+box's configuration (nothing read); 75 from `nonce`: too many unexpired
+nonces; otherwise keisi-ship-deploy's own: 76 the state is not `<expect>`,
+97 the upload does not match `<sha256>`, 75 busy. Approvals (with the key's
+name and the nonce) and refusals are in `journalctl -t keisi-hub`; the
+deploy itself in `journalctl -t keisi-ship`.
+
+The time and the nonce are checked before the upload. keisi-ship-deploy
+then allows up to 900 seconds for the binary to arrive, holding the app's
+lock. So a deploy can complete up to 15 minutes after its approval was
+accepted.
+
+**What this guarantees, and what it does not.** No deploy goes through
+`shiphub` without a fresh touch of an enrolled key. Each touch is good for
+one statement, once, within 15 minutes of the box issuing its nonce, and
+only on top of the live commit it names. A stolen hub key alone can ask
+`live` and `nonce`, and nothing more. A stolen hub key plus a captured,
+unused approval gives exactly the deploy that was approved, within its 15
+minutes, and nothing else.
+
+It does not guarantee that every deploy is one the operator meant. The hub
+chooses the challenge and what the operator sees when touching the key. A
+compromised hub VM can show an honest-looking review or login screen and
+get the touch for its own binary. So the hub VM is trusted for what the
+operator is shown, exactly as the operator's Mac is for keisi-ship. The key
+and its PIN stop someone who has the hub but not the key; they do not stop
+a hub that lies to the operator.
+
+After a suspected hub compromise: remove its key from `keisi.shipHub.keys`
+and rebuild every box (the hub can then do nothing on them), check what is
+live and what was deployed (`journalctl -t keisi-hub`, `-t keisi-ship`),
+rebuild the hub VM, and enrol a new hub ssh key. Rotate the approval keys
+too if their PINs could have been seen on the hub. A stronger design, not
+built: the box also requires a signature over the binary made by CI (a key
+the hub never holds), so that the hub cannot get anything deployed that CI
+did not build.
+
+The hub key gets no shell, pty, forwarding, scp or sftp (`restrict` plus a
+`Match User shiphub` ForceCommand). shiphub's only sudo rule is
+keisi-hub-deploy; it cannot run keisi-ship-deploy, and `ship` cannot run
+keisi-hub-deploy. A hub key must not also be a ship key or an admin key
+(assertions check both).
+
+The enrolled keys are in the configuration only; nothing at run time adds
+one. The box builds them into a root-owned file in the store, one per line:
+
+```
+<name> <credid-b64url> <pubkey-b64url>
+```
+
+`<name>` is `[a-z0-9-]{1,32}`; `<pubkey>` is the 65-byte uncompressed P-256
+point (0x04 || X || Y). The build fails if a key is not on the curve, or if
+a name, credential id or public key appears twice. To enrol a key, see
+keisi-infra `docs/keisi-hub.md`.
 
 ```nix
-keisi.shipKeys = [ "ssh-ed25519 AAAA... keisi-ship" ];
-services.keisi.apps = [ "sharedgrove" "events" ];
+keisi.shipHub = {
+  keys = [ "ssh-ed25519 AAAA... keisi-hub" ];
+  approvalKeys = [
+    { name = "yubikey-a"; credentialId = "<b64url>"; publicKey = "<b64url>"; }
+  ];
+  rpId = "keisi-hub.taila70b3f.ts.net";
+  origin = "https://keisi-hub.taila70b3f.ts.net";
+  # requireUserVerification = true;  (the default: the key's PIN as well as a touch)
+};
 ```
+
+`shipHub` works with or without `keisi.shipKeys`; the upload directory,
+the locks and the live records are shared and exist when either is set.
+With `keys = [ ]` (the default) nothing changes on the box. A box with only
+the hub cannot make a first release: someone has to ship it from the
+terminal (or write its record as root) before the hub can deploy on it.
+
+### keisi-hub itself (`services.keisi-hub`)
+
+The hub runs on its own small host on the tailnet (import
+`nixosModules.hub` there, not `base`/`apps`). From a phone, at
+`https://<hostName>`:
+
+1. **Sign in** with a hardware security key and its PIN (WebAuthn, the
+   same enrolled keys as the servers; synced passkeys are refused). The login challenge is SHA-256 of
+   `keisi-hub-login-v1 <random>`; an approval's is SHA-256 of a
+   `keisi-approve-v1 ...` statement, so neither assertion can stand for the
+   other. Sessions last 30 days (`__Host-` cookie; every POST made with a
+   session carries its CSRF token and is Origin checked). The three public
+   POSTs (`/login/begin`, `/login/finish`, `/enroll/parse`) have no session
+   and so no CSRF token: they have the Origin check and a rate limit per
+   client address (`/login/finish` is not charged: it needs a challenge
+   from `/login/begin`, which is).
+2. **Dashboard**: for each app and server, what the server's record says is
+   live (`live <app>` over ssh) and the newest tag with a finished build
+   (GitHub). A push notification (Web Push; on an iPhone, add the page to
+   the Home Screen first) when a new build is ready. `links` adds plain
+   links to other tailnet tools (AppShelf, for iPhone and Mac builds); the
+   hub never contacts them.
+3. **Review**: keisi-ship's review (`go/review`): the release commit, the
+   commits, sensitive files in full, then every file, each with a
+   *Reviewed* mark bound to that file's content digest. Repo text is shown
+   only on pages that run no script (a CSP with no `script-src`). A diff
+   of more than 200000 lines, one with lines before its first file, or one
+   whose files are not the files GitHub's comparison lists is refused: use
+   keisi-ship for it.
+4. **Approve**: with every item marked, the hub checks again that the tag
+   has not moved and the server still runs the reviewed base, downloads the
+   build and hashes it, and only then asks the server for a nonce
+   (`nonce <app>`), so a refusal before that uses none up. It shows the
+   exact statement the key will sign, nonce included. The tap on *Approve*
+   asks the key (and its PIN); the hub sends the request line (as one
+   argument after `--`) and the binary to `shiphub`, whose keisi-hub-deploy
+   checks the signature and consumes the nonce itself. The job page shows
+   the server's output and the outcome in keisi-ship's words; it says
+   "live" only when the server's record, asked afterwards, names the
+   commit. Changing a mark after prepare cancels the prepared approval. The
+   server accepts each nonce once, whether or not the deploy works: after
+   any attempt, prepare again (a new nonce, a new touch).
+
+The hub adds no guarantee of its own beyond the one above: it is trusted
+for what the operator is shown, and a compromised hub VM can show an
+honest-looking review and get the touch for its own binary. Its own
+checks (login and approval assertions domain-separated and single-use,
+repo text kept off pages that run scripts, marks bound to content) make an
+honest hub hard to misuse; they do not protect against a compromised one.
+
+What it does not do, by design:
+
+- `/login/begin` gives the enrolled keys' credential ids to any tailnet
+  device that asks (a key without resident credentials needs them to
+  sign).
+- Caddy listens on every address; the firewall rule on
+  `firewallInterface` (`tailscale0` by default) is what keeps 443 to the
+  tailnet, so `firewallInterface = null` exposes the hub on whatever the
+  host's own firewall leaves open.
+
+```nix
+imports = [ keisi-nix.nixosModules.hub ];
+services.tailscale.enable = true;
+services.keisi-hub = {
+  enable = true;
+  hostName = "keisi-hub.taila70b3f.ts.net";        # also the WebAuthn rpId
+  apps.waitlist = { repo = "Keisi-LLC/waitlist"; targets = [ "lcbuild" ]; };
+  targets.lcbuild = { host = "lcbuild"; hostKey = "ssh-ed25519 AAAA..."; };
+  approvalKeys = [ { name = "yubikey-a"; credentialId = "..."; publicKey = "B..."; } ];
+  githubTokenFiles."Keisi-LLC" = config.sops.secrets."keisi-hub/github".path;  # read-only token
+  sshKeyFile = config.sops.secrets."keisi-hub/ssh".path;
+};
+```
+
+**First install.** A security key can only be enrolled on a page served at
+the hub's own origin, so the hub comes first, with no keys:
+
+1. Install the hub with `approvalKeys = [ ]` (evaluation warns). It serves
+   only `/enroll`; `/login` says no key is enrolled, nobody can sign in, and
+   nothing is polled (no ssh to the servers, no GitHub calls).
+2. Set a PIN on each key, open `https://<hostName>/enroll`, and enrol it.
+3. Add the printed entries to `services.keisi-hub.approvalKeys` and to each
+   server's `keisi.shipHub.approvalKeys`, and rebuild both.
+
+Each server needs `keisi.shipHub` with the hub's public ssh key, the same
+`approvalKeys`, `rpId = hostName`, `origin = "https://<hostName>"` and the
+same `requireUserVerification` (true by default on both). To enroll a key,
+set a PIN on it, then open `https://<hostName>/enroll` (no sign-in
+needed): it prints the `approvalKeys` entry to add to the configuration,
+and refuses a synced passkey (BE or BS set), which the servers would refuse
+at approval time; nothing at run time can add a key. State is in `/var/lib/keisi-hub` (0700): sessions (as
+hashes), reviews and marks, jobs and their output, `history.jsonl`, push
+subscriptions. The binary is deleted when its job ends. If the hub stops
+during a deploy, the job is recorded as *outcome unknown: check the
+server*. Logs: `journalctl -u keisi-hub`.
 
 ### Production copies on the staging box (`keisi.stagingCopy`)
 
@@ -426,6 +670,246 @@ gives each account a key of its own that way.
   `restrictedClientsMayReach = false`: what they can open there is decided
   by keys and presigned links, which only the apps hand out.
 - RustFS's web console is off. No backups: a dev server's files are dev data.
+
+## Outbound network (`services.keisi.egress`)
+
+Agents write most of the apps' code, and a malicious change is hard to spot in
+review. With an egress allowlist, even a malicious build of an app can talk
+only to the hosts that app legitimately needs, so it cannot carry the box's
+data anywhere else. The kernel enforces it, not the app.
+
+```nix
+services.keisi.egress.apps.citadel = {
+  address = "127.0.10.1";                        # its own, never reused
+  mode = "log";                                  # a week of this, then "enforce"
+  allow = [
+    "keisi-citadel.s3.us-west-004.backblazeb2.com" # host (port 443) …
+    "api.resend.com"
+    "nominatim.openstreetmap.org"
+    # "smtp.example.com:465"                     # … or host:port
+  ];
+  forwards."1025" = "127.0.0.1:1025";            # Mailpit's SMTP (staging box)
+  # runPaths = [ "/run/secrets/citadel-key" ];   # enforce: more of /run, read-only
+};
+```
+
+Apps not listed are not changed in any way (no drop-in, no variables, no
+filter). Every listed app must be in `services.keisi.apps`; entries are checked
+when the box is built (an address in `127.0.10.1`–`254` that no other app has,
+lowercase names, a port 1–65535, no wildcards, no URLs).
+
+**How it works** (`modules/egress.nix`, `go/egress`):
+
+```
+app@citadel ──CONNECT──► 127.0.10.1:3128 ──► keisi-egress ──► keisi-citadel.s3…:443
+  only 127.0.10.1 is        the allowlist, public addresses only,
+  reachable (enforce)       the TLS server name must be the host asked for
+            ──TCP──────► 127.0.10.1:1025 ──► 127.0.0.1:1025 (a forward)
+```
+
+- **An address per app.** Each listed app has its own loopback address,
+  `address`, in `127.0.10.1`–`254`. It is required, not derived, so that
+  adding an app never moves another one's. Not `127.0.0.1`: that would open
+  every loopback service on the box. The app is told it in
+  `KEISI_EGRESS_ADDR`, and gets `HTTPS_PROXY`/`https_proxy` =
+  `http://<address>:3128` and an empty `NO_PROXY`; Go's `net/http` and the
+  AWS SDK use these on their own.
+- **enforce: the network.** `app@<app>` gets `IPAddressDeny=any` and
+  `IPAddressAllow=<address>/32`: BPF on the unit's cgroup, which no process of
+  the app can lift. It reaches its own address and nothing else over IP, so
+  no DNS either; the proxy resolves names, and only names on the list. A
+  direct connection is dropped: the app sees its connect time out.
+- **enforce: a `/run` of its own.** Unix sockets are not IP, and a local
+  daemon that makes requests for its clients is the network by another road
+  (nscd and resolved look names up, D-Bus, tailscaled's API). So the app gets
+  an empty, read-only `/run` (`TemporaryFileSystem`) with only these bound
+  back in: `/run/apps/<app>` (its sockets, at the same path, so Caddy and the
+  health gate reach them), `/run/systemd/journal`, `/run/postgresql` if it
+  has a database (`services.keisi.postgres.databases`; PostgreSQL then keeps
+  its runtime directory across restarts, `RuntimeDirectoryPreserve`, so the
+  bind mount keeps showing the live socket), and the app's `runPaths`,
+  read-only. A daemon that restarts does not come back into it. `/nix/var`
+  is hidden the same way: nix-daemon would fetch any URL for it. The app
+  also gets a PID namespace and `/proc` of its own (`PrivatePIDs`):
+  otherwise `/proc/<pid>/root` of any process with the same uid (another
+  app, with the shared `apps` user) would lead back into the full `/run`.
+  The app is PID 1 there, so it must handle SIGTERM (Go:
+  `signal.NotifyContext`); one that does not exits with status 2 on stop
+  instead of by the signal (keisi-deploy resets a failed state before each
+  restart, so deploys are not affected). If PostgreSQL's `/run/postgresql`
+  is missing, the bind fails and the app does not start (it fails closed;
+  it is ordered after PostgreSQL). Env files
+  (`EnvironmentFile`) are read by systemd before the sandbox and need
+  nothing. An app that reads something else under `/run` at run time (a sops
+  secret by path, say) needs it in `runPaths`; log mode does not show this,
+  so check before switching to enforce.
+- **No binding.** Every listed app gets `SocketBindDeny` (cgroup bind
+  hooks): in enforce mode `any`, no `bind()` of any IP address or port; in
+  log mode TCP only, so that UDP clients that bind explicitly (HTTP/3, say)
+  work as before. Apps listen on unix sockets, which are not affected. So no
+  listed app can take another app's proxy address or forward.
+- **The probe.** Before an app in enforce mode starts, `keisi-egress probe`
+  runs as the app, in its sandbox: a datagram to `127.0.0.1` and a `bind()` of
+  its own proxy port must both fail with `EPERM` (the IP and bind filters are
+  in force; `EADDRINUSE` would mean no bind filter), and a connection to its
+  own proxy port must succeed (so the refusals are the filters, not a broken
+  sandbox). Anything else, and the app does not start. In log mode the probe
+  only warns (it checks the TCP bind denial and the connection).
+- **keisi-egress** (one service, `DynamicUser`, no capabilities). systemd
+  holds every app's proxy port and forwards for good (`keisi-egress.socket`,
+  socket activation): they stay bound while keisi-egress restarts or is
+  stopped, and a connection starts it again. It tells the apps apart by the
+  address a connection arrived on. It proxies `CONNECT` only, to `host:port`
+  pairs on that app's list. It refuses an IP address unless that address is
+  listed. It resolves the name itself (as a rooted name, `host.`, so no
+  search domain applies), refuses loopback, private, link-local,
+  CGNAT/tailnet, documentation and reserved addresses unless the app's
+  `privateNetworks` include them (default: none), and connects to the
+  address it checked. The first bytes through the tunnel must be a TLS
+  ClientHello whose server name (SNI) is the host asked for, and not an
+  encrypted one (ECH). Nothing is decrypted. Plain-HTTP proxying is refused.
+  Per app: at most `maxConnsPerApp` (128) connections, 10 s for the request
+  and the ClientHello, 10 s to connect, `idleTimeoutSeconds` (300) idle.
+- **log.** The same proxy, variables and bind filter, no IP filter, the usual
+  `/run`. The proxy lets everything through and logs what enforce would
+  refuse as `decision=would-refuse`. The kernel logs what goes around the
+  proxy: an nftables rule per app, matched by its cgroup, logs each new
+  connection it opens (rate-limited) except to its own address.
+- **The nftables tables.** Two tables of their own, outside
+  `networking.firewall`, so they work the same beside the default iptables
+  firewall (which these hosts use) or an nftables one. They never accept
+  anything for another table, so they open nothing.
+  - `inet keisi-egress-guard`: a new connection to `127.0.10.0/24` is refused
+    unless it is TCP to an app's proxy port or forward. Without it, an app
+    could reach every service listening on `0.0.0.0` (sshd, Caddy) at its
+    own address. It is static. With `networking.nftables` on, it is one of
+    `networking.nftables.tables`, loaded in the same transaction as the rest
+    of the ruleset (and its flush), so it is never absent across a reload.
+    Otherwise `keisi-egress-nft` loads it, and replaces it in one
+    transaction on each switch.
+  - `inet keisi-egress-log`: log mode's rules. nft turns a cgroup path into
+    the cgroup's id when it loads a rule, and a restarted app has a new
+    cgroup, so the table is rebuilt in one transaction, under a lock: at
+    each start of an egress app (as root, before its process), at boot, on
+    switch, and after `nftables.service` reloads or restarts (which, with
+    `flushRuleset`, deletes every table). Rebuilds take a lock that only
+    root can open (`/var/lib/keisi-egress-nft/lock`), so no app can stall
+    them, and go on without it after 10 s; `keisi-egress-nft` times out
+    after 60 s, so it never hangs a boot or a switch.
+
+  An app in enforce mode does not start unless the guard is in place.
+- **Logs.** keisi-egress writes one line per connection. Connections that
+  reached an upstream are always logged: allowed ones, and log mode's
+  `would-refuse` ones that went through (what a rollout is read from); each
+  needs a real upstream and TLS handshake. Allowed forward connections need
+  only a local service that accepts, so they are limited per app, generously
+  (a burst of 200, then 50 a second). Refusals, failures and lines about
+  connections that could not even be read are limited per app (a burst of
+  50, then 5 a second). What is dropped is counted, with up to five of its
+  targets (the first ones and the latest), and appears as `suppressed=<n>
+  suppressed_targets=…` on the next such line for that app, or on a
+  `decision=suppressed` line once the app has been quiet for 10 s. A
+  connection that sends nothing and closes (a port check) is not logged.
+  journald's own rate limit stays on (not `LogRateLimitIntervalSec=0`): it
+  is the box-wide backstop. Note that it applies to the whole of
+  keisi-egress's output, not per app (journald's default: 10,000 lines in
+  30 s per service). The per-app limits keep any one app's refusals and
+  forwards to at most 55 lines a second after their bursts, well under
+  that; but enough apps at their limits together, or an app making
+  allowed CONNECTs in bulk (which needs upstreams that answer), can still
+  push keisi-egress past it, and journald then drops lines of every app
+  alike (and says how many).
+- **Users.** The identity is the cgroup and the address, never the Unix
+  user, so this works with the shared `apps` user and with a user per app.
+
+**What an app must do.** Use HTTPS, through the proxy variables, to names on
+its list. If a client ignores the variables, set the proxy in it. For SMTP,
+use a forward: point the app's SMTP host at `$KEISI_EGRESS_ADDR` instead of
+`127.0.0.1`. SMTP with STARTTLS cannot go through `CONNECT`: the server
+speaks first, and the tunnel must start with a ClientHello. Implicit TLS
+(465) can. For S3, use virtual-hosted-style URLs (`UsePathStyle = false`)
+and list the bucket's own name; see the risks below. Anything else breaks in
+enforce mode: plain HTTP, the app's own DNS lookups (MX, SRV), NTP, UDP,
+listening on TCP, and reading under `/run` what is not bound in.
+
+**Rollout, per app.**
+
+1. Add the app with an `address`, `mode = "log"` and what you expect it to
+   need. Run it for a week of real use.
+2. Read what it did:
+   ```sh
+   journalctl -u keisi-egress -o cat --since -7d | grep 'app=citadel '      # every connection
+   journalctl -u keisi-egress -o cat --since -7d | grep 'app=citadel ' \
+     | grep decision=would-refuse | grep -o 'target=[^ ]*' | sort | uniq -c | sort -rn
+   journalctl -k --since -7d --grep 'keisi-egress direct app=citadel '      # around the proxy (DST=, DPT=)
+   ```
+   Each proxied connection is one line when it ends: `app`, `mode`, `kind`
+   (`connect` or `forward`), `target`, `decision` (`allowed`, `refused`,
+   `would-refuse`), `reason`, `remote` (the address dialled), `error`,
+   `bytes_up`, `bytes_down`, `duration_ms`, and `suppressed` when refusals
+   were dropped before it. A long-lived connection shows up when it closes.
+3. Add what is legitimate to `allow`. Fix anything that goes around the
+   proxy: it will stop working under enforce. List in `runPaths` what the
+   app reads under `/run`.
+4. Set `mode = "enforce"`, and keep reading the log for refusals.
+
+**Residual risks.** Enforce narrows where data can go. It does not stop it
+reaching anyone who can read from an allowed destination:
+
+- **Shared services.** An allowed name that serves many customers serves the
+  attacker too. `s3.us-west-004.backblazeb2.com` accepts requests for any
+  bucket, including one the attacker owns, with the attacker's key. List the
+  bucket-specific name (`<bucket>.s3.<region>.backblazeb2.com`) and use
+  virtual-hosted-style requests. The same goes for any API that accepts
+  someone else's credentials (`api.resend.com` with the attacker's API key).
+- **Fronting inside TLS.** The proxy sees the TLS server name, not the HTTP
+  `Host` header inside the encrypted session. On a multi-tenant CDN
+  (Cloudflare, CloudFront, Fastly), a request for an allowed name can carry
+  another customer's `Host` and may be routed there. Prefer names that are
+  not on such front ends. ECH is refused, but the `Host` header cannot be
+  checked.
+- **Email.** An app that may send mail (an email API, an SMTP relay, or
+  Mailpit's relay through a forward) can mail data to any recipient that
+  relay accepts. On the staging box Mailpit holds everything that is not on
+  its own allowlist. In production, the mail API is an open channel.
+- **Other apps.** With the shared `apps` user, an app can reach other apps'
+  files (`/var/lib/apps`), so it can hand data to an app in log mode, one
+  not listed, or one with a wider list. (An app in enforce mode no longer
+  sees the others' sockets under `/run/apps` or their processes.) The full
+  benefit needs every app on the box in enforce mode, and per-app users
+  (`services.keisi.perAppUsers`, keisi-nix #14).
+- **What is still reachable without IP.** PostgreSQL's socket, for an app
+  with a database (and PostgreSQL can be made to connect out, by a superuser
+  only; the app's role is not one), `runPaths`, and abstract-namespace unix
+  sockets, which are not files and which a mount namespace does not hide
+  (only a network namespace would). A local service listening on an
+  abstract socket that fetches URLs for its clients would be a way out. On
+  the VM test's box (base + apps + PostgreSQL + Caddy) the only abstract
+  socket is systemd-udevd's own datagram socket, for its workers, and the
+  test checks there is no abstract stream listener; on a real box, check
+  with `ss -xlpH | grep ' @'`.
+- **An app not listed can take an unused address.** `SocketBindDeny` is on
+  listed apps only (unlisted apps are not changed at all), and systemd binds
+  only the addresses in use. So an unlisted app could bind an address in
+  `127.0.10.0/24` that no listed app has yet, and serve whatever app is
+  later given that address, until the switch that adds it (the socket unit
+  then fails to start, and keisi-egress with it, rather than share). It
+  cannot take an address in use: systemd holds those, also while
+  keisi-egress is down. The same goes for the moment of a switch that
+  changes `keisi-egress.socket` (an app or forward added or removed): the
+  socket unit is stopped and started, and in that moment only an unlisted
+  app could bind. Listing every app on the box (log mode is enough) closes
+  this.
+- **Log mode is not a boundary.** It resolves any name (DNS carries data
+  out) and passes everything. It only shows what enforce would do.
+- **Short gaps.** On an iptables host the guard is replaced in one nft
+  transaction, so it is never absent; on an nftables host it is part of the
+  ruleset, likewise. A `systemctl restart nftables` (not a reload) removes
+  every table, the guard and the firewall alike, until it is loaded again;
+  the log table comes back right after, through `keisi-egress-nft`. The
+  cgroup filters are not affected by any of this.
+- If keisi-egress is down, apps in enforce mode reach nothing: they fail
+  closed. The first connection starts it again.
 
 ## PostgreSQL (opt-in, per app)
 
