@@ -1,4 +1,4 @@
-{ pkgs, self, sops-nix }:
+{ pkgs, self, sops-nix, perAppUsers ? false }:
 
 # NixOS VM test of services.keisi.rustfs and services.keisi.listeners on a
 # keisi-home-shaped box:
@@ -17,21 +17,28 @@
 #              removed and user disabled; RustFS down makes the env step
 #              fail after its minute instead of hanging app starts; after a
 #              reboot the env files are made before the apps start; each
-#              env file, and the environment of the app that loads it, out
-#              of the other apps' reach (services.keisi.perAppUsers, on here:
-#              every app its own user)
+#              env file out of every app's reach, and (with
+#              services.keisi.perAppUsers, every app its own user) the
+#              environment of the app that loads it out of the others'
 #   listeners  https://demo-admin.<domain> reaches the app's second socket,
 #              APP_ADMIN_ADDR names it in app@demo, Forge is refused it
 #              (IPv4, IPv6, an uppercase Host), and an app without either
 #              option keeps the plain template
 #
 #   nix build .#checks.x86_64-linux.rustfs -L
+#   nix build .#checks.x86_64-linux.rustfs-per-app-users -L
+#
+# The second is the same test with services.keisi.perAppUsers, as on
+# keisi-home: every app its own user. Without it the apps share `apps`, and
+# the test shows that each can read the others' keys from their process.
 #
 # As in staging-access: no real tailnet (the box's second NIC is named
 # tailscale0), Caddy's internal CA, and socat stubs for the apps.
 
 let
   domain = "keisi.test";
+  # The user the demo stub runs as, as app@demo would.
+  demoUser = if perAppUsers then "app-demo" else "apps";
 
   # One HTTP/1.0 answer.
   answer = what: pkgs.writeShellScript "answer" ''
@@ -44,8 +51,8 @@ let
     description = "stub demo (app.sock and demo-admin.sock)";
     wantedBy = [ "multi-user.target" ];
     serviceConfig = {
-      User = "app-demo";
-      Group = "app-demo";
+      User = demoUser;
+      Group = demoUser;
       RuntimeDirectory = "apps/demo";
       RuntimeDirectoryMode = "0750";
       UMask = "0007";
@@ -76,7 +83,7 @@ let
   };
 in
 pkgs.testers.runNixOSTest {
-  name = "rustfs";
+  name = if perAppUsers then "rustfs-per-app-users" else "rustfs";
 
   nodes = {
     box = { lib, pkgs, ... }: {
@@ -94,7 +101,7 @@ pkgs.testers.runNixOSTest {
 
       services.keisi = {
         enable = true;
-        perAppUsers = true; # as on keisi-home, the box RustFS is for
+        inherit perAppUsers;
         env = "prod";
         wildcardDomain = domain;
         wildcardTls = "issuer internal";
@@ -134,6 +141,10 @@ pkgs.testers.runNixOSTest {
     import shlex, time, urllib.parse
 
     D = "${domain}"
+    PER_APP = ${if perAppUsers then "True" else "False"}
+    # The user each app runs as, and the distinct users the apps run as.
+    USER = {a: (f"app-{a}" if PER_APP else "apps") for a in ["demo", "other", "plain"]}
+    APP_USERS = sorted(set(USER.values()))
     BOX = "192.168.2.1"
     BOX6 = "[2001:db8:2::1]"
 
@@ -193,13 +204,13 @@ pkgs.testers.runNixOSTest {
         for f in ["root-access-key", "root-secret-key"]:
             assert box.succeed(f"stat -c '%U %a' /var/lib/keisi-rustfs/{f}").strip() == "keisi-rustfs 600"
         assert len(root[0]) == 20 and len(root[1]) == 40, (len(root[0]), len(root[1]))
-        for u in ["app-demo", "app-other"]:
+        for u in APP_USERS:
             box.fail(f"sudo -u {u} cat /var/lib/keisi-rustfs/root-secret-key")
         assert box.succeed("stat -c '%U %a' /var/lib/keisi-rustfs-apps").strip() == "root 700"
         for app in ["demo", "other"]:
             assert box.succeed(f"stat -c '%U %a' /var/lib/keisi-rustfs-apps/{app}.secret").strip() == "root 600"
         assert len(demo_key[1]) == 40 and demo_key[1] != other_key[1] and root[1] not in (demo_key[1], other_key[1])
-        box.fail("sudo -u app-demo cat /var/lib/keisi-rustfs-apps/demo.secret")
+        box.fail(f"sudo -u {USER['demo']} cat /var/lib/keisi-rustfs-apps/demo.secret")
 
     with subtest("each app's env file has its own user's key, never the root pair"):
         assert box.succeed("stat -c '%U %a' /run/keisi-rustfs/demo.env").strip() == "root 400"
@@ -231,17 +242,22 @@ pkgs.testers.runNixOSTest {
         # The env files are root's 0400, in a root 0700 directory; systemd
         # reads them, as root, when the app starts.
         assert box.succeed("stat -c '%U %a' /run/keisi-rustfs").strip() == "root 700"
-        for u in ["app-demo", "app-other", "app-plain"]:
+        for u in APP_USERS:
             box.fail(f"sudo -u {u} cat /run/keisi-rustfs/demo.env")
             box.fail(f"sudo -u {u} cat /run/keisi-rustfs/other.env")
             box.fail(f"sudo -u {u} ls /run/keisi-rustfs")
-        # app@other holds its secret key in its environment, which only it
-        # (and root) can read: not app-demo, whatever app-demo runs.
+        # app@other holds its secret key in its environment, which only its
+        # user (and root) can read. With perAppUsers that is app-other alone,
+        # not app-demo, whatever app-demo runs; without it, every app is
+        # `apps` and reads it (what perAppUsers closes).
         pid = box.succeed("systemctl show -p MainPID --value app@other").strip()
         box.succeed(f"grep -qa R2_SECRET_ACCESS_KEY={other_key[1]} /proc/{pid}/environ")
-        box.succeed(f"setpriv --reuid=app-other --regid=app-other --clear-groups grep -qa R2_SECRET_ACCESS_KEY /proc/{pid}/environ")
-        box.fail(f"setpriv --reuid=app-demo --regid=app-demo --clear-groups cat /proc/{pid}/environ")
-        assert box.succeed("stat -c %U /proc/" + pid).strip() == "app-other"
+        assert box.succeed("stat -c %U /proc/" + pid).strip() == USER["other"]
+        box.succeed(f"setpriv --reuid={USER['other']} --regid={USER['other']} --clear-groups grep -qa R2_SECRET_ACCESS_KEY /proc/{pid}/environ")
+        if PER_APP:
+            box.fail(f"setpriv --reuid=app-demo --regid=app-demo --clear-groups cat /proc/{pid}/environ")
+        else:
+            box.succeed(f"setpriv --reuid=apps --regid=apps --clear-groups grep -qa R2_SECRET_ACCESS_KEY={other_key[1]} /proc/{pid}/environ")
 
     with subtest("S3 through Caddy: each app's user reaches its bucket and nothing else"):
         expect(200, s3(laptop, "PUT", "/demo/hello.txt", demo_key, data="hello from the laptop"), "demo PUT")

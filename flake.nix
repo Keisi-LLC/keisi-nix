@@ -59,10 +59,10 @@
       # Litestream as a data writer).
       #
       # With services.keisi.perAppUsers off (the default), as keisi-ship,
-      # keisi-ship-hub, keisi-hub, egress, staging-access, keisi-stage and
-      # postgres run; with it on, as egress-per-app-users,
+      # keisi-ship-hub, keisi-hub, egress, staging-access, keisi-stage,
+      # postgres and rustfs run; with it on, as egress-per-app-users,
       # keisi-ship-hub-per-app-users, keisi-stage-per-app-users,
-      # postgres-per-app-users and rustfs run.
+      # postgres-per-app-users and rustfs-per-app-users run.
       checks = forAllSystems (pkgs: {
         keisi-ship = import ./tests/keisi-ship.nix { inherit pkgs self sops-nix; };
         keisi-ship-hub = import ./tests/keisi-ship-hub.nix { inherit pkgs self sops-nix; };
@@ -81,6 +81,7 @@
         postgres = import ./tests/postgres.nix { inherit pkgs self sops-nix; };
         postgres-per-app-users = import ./tests/postgres.nix { inherit pkgs self sops-nix; perAppUsers = true; };
         rustfs = import ./tests/rustfs.nix { inherit pkgs self sops-nix; };
+        rustfs-per-app-users = import ./tests/rustfs.nix { inherit pkgs self sops-nix; perAppUsers = true; };
         per-app-users = import ./tests/per-app-users.nix { inherit pkgs self sops-nix; };
       });
 
