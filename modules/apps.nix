@@ -50,11 +50,23 @@ let
   # files in /etc/apps root's and 0400, whatever made them (a hand-made
   # file from `sudo tee` is 0644). A symlink (sops-nix's `path =`) is left
   # alone: its target has the secret's own mode. Only root can write
-  # /etc/apps, so what find saw is what chown and chmod get.
+  # /etc/apps, so what find saw is what chown and chmod get, unless root
+  # removed it meanwhile: a file that is gone is nothing to lock, and does
+  # not fail the start; any other failure does.
   lockEnvFiles = pkgs.writeShellScript "keisi-lock-env-files" ''
-    ${pkgs.findutils}/bin/find /etc/apps -mindepth 1 -maxdepth 1 -name '*.env' -type f \
-      \( ! -user root -o ! -group root -o -perm /0377 \) \
-      -exec ${pkgs.coreutils}/bin/chown root:root {} + -exec ${pkgs.coreutils}/bin/chmod 0400 {} +
+    rc=0
+    while IFS= read -r -d "" f; do
+      if ! err=$({ ${pkgs.coreutils}/bin/chown root:root -- "$f" && ${pkgs.coreutils}/bin/chmod 0400 -- "$f"; } 2>&1); then
+        if [ ! -e "$f" ] && [ ! -L "$f" ]; then continue; fi
+        echo "keisi-lock-env-files: $f: $err" >&2
+        rc=1
+      fi
+    done < <(${pkgs.findutils}/bin/find /etc/apps -ignore_readdir_race -mindepth 1 -maxdepth 1 -name '*.env' -type f \
+      \( ! -user root -o ! -group root -o -perm /0377 \) -print0)
+    # find's own status (a file that vanished under it is no error, by
+    # -ignore_readdir_race).
+    wait "$!" || { echo "keisi-lock-env-files: find /etc/apps failed" >&2; rc=1; }
+    exit "$rc"
   '';
   mailHost = host mp.uiHost;
   restricted = rc.addresses != [ ];
@@ -249,8 +261,12 @@ in
           finds its own directory but cannot list the others;
         - the env files, /etc/apps/*.env, are made root's and 0400 at boot,
           at each switch and at each app start, however they were written
-          (systemd reads them as root). A file an app must read itself goes
-          in /etc/apps under any other name, root:app-<name>, 0640;
+          (systemd reads them as root). Until then a file written with a
+          looser mode (`sudo tee` makes 0644) is readable by every user on
+          the box: /etc/apps is 0711 and the names are known. Write them
+          0400 (`install -m 0400`) or through sops-nix. A file an app must
+          read itself goes in /etc/apps under any other name,
+          root:app-<name>, 0640;
         - keisi-deploy (backups, pg_dump), keisi-stage (load, reset, the
           sandboxed scrub and seed) and the PostgreSQL peer map use the
           app's own user;
@@ -561,6 +577,8 @@ in
       # enforced at boot, at each switch and at each app start
       # (lockEnvFiles): systemd reads them as root before it drops to the
       # app's user, and an app that guessed another's name reads nothing.
+      # Between those times a file written by hand with a looser mode is
+      # readable by anyone who guesses its name (the option says so).
       systemd.tmpfiles.rules = [
         "d /opt/apps     0755 root root -"
         "d /var/lib/apps 0711 root root -"

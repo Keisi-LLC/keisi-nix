@@ -493,8 +493,11 @@ services.keisi.dataWriters.purse = [ "litestream" ];   # only if something else 
   are the app's (0750); `/var/lib/apps` and `/etc/apps` are root's, 0711
   (an app reaches its own directory but cannot list the others). The env
   files, `/etc/apps/*.env`, are made root's and 0400 at boot, at each switch
-  and at each app start, however they were written (`sudo tee` makes
-  0644); systemd reads them as root. A file an app reads itself (an
+  and at each app start, however they were written; systemd reads them as
+  root. Until then a file written with a looser mode (`sudo tee` makes
+  0644) is readable by every user on the box (`/etc/apps` is 0711 and the
+  names are known), so write them 0400 (`install -m 0400`) or through
+  sops-nix. A file an app reads itself (an
   allowlist) goes in `/etc/apps` under any other name, `root:app-<app>`,
   0640. An app's database role is refused on every other database.
   keisi-deploy's backups and `pg_dump`,
