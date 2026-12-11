@@ -107,7 +107,9 @@ network). keisi-deploy does its database backup as the app's user
 `/var/lib/apps` cannot steer it. `services.keisi.apps`
 lists the apps a box serves (default: the names in `domains`; wildcard-only
 apps must be added). Nothing changes until `keisi.shipKeys` is set; `deploy`
-and `keisi.adminKeys` stay as they ### keisi-hub's `shiphub` user
+and `keisi.adminKeys` stay as they are, for `nixos-rebuild --target-host`.
+
+### keisi-hub's `shiphub` user
 
 keisi-hub is the operator's web service (on its own VM, on the tailnet) for
 reviewing and shipping from a phone. Its ssh key reaches `shiphub`, a
