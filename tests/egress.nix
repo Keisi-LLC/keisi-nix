@@ -7,17 +7,26 @@
 #     alpha    allowed.test via its proxy works; denied.test, an IP literal,
 #              a mismatched or missing SNI and plain HTTP are refused and
 #              logged; nothing direct (the upstream over IPv4 and IPv6,
-#              127.0.0.1, DNS, the box's own wildcard listeners at its
-#              address); its Mailpit-style forward works; a restart keeps
-#              all of this
+#              127.0.0.1, DNS, UDP to its own address, the box's own
+#              listeners at its address); a /run of its own (its sockets,
+#              the journal, PostgreSQL's socket, also after PostgreSQL and
+#              nscd restart; no nscd, D-Bus, nix-daemon); its Mailpit-style
+#              forward works; a restart keeps all of this
 #     beta     cannot use alpha's proxy address; a name that resolves to a
 #              private address is refused by default (no privateNetworks)
 #     gamma    everything goes through, what enforce would refuse is
 #              logged as would-refuse, and direct connections are logged by
 #              the kernel, also after a restart (a new cgroup)
 #     plain    unchanged: no drop-in, no proxy variables, direct access
-#   nftbox     networking.nftables with flushRuleset: the table survives a
-#              reload and a restart of nftables.service
+#     also     the probe; no egress app can bind an IP address, also while
+#              keisi-egress is down (its socket stays), and a connection
+#              brings keisi-egress back; an enforce app does not start
+#              without the guard; a switch (specialisation `switched`:
+#              gamma to enforce, a new app delta) restarts the apps cleanly
+#              and the guard is never absent meanwhile
+#   nftbox     networking.nftables with flushRuleset: the guard is part of
+#              the ruleset (never absent across a reload), the log table
+#              comes back after a reload and a restart of nftables.service
 #   upstream   the "internet": TLS on 443 for allowed.test, denied.test and
 #              other.test (one certificate from a test CA), plain TCP 8080
 #              on IPv4 and IPv6, a UDP "DNS server" on 53
@@ -60,7 +69,7 @@ let
     esac
   '';
   fakeApp = pkgs.writeShellScript "fake-app" ''
-    export PATH=${lib.makeBinPath (with pkgs; [ bash coreutils socat curl openssl gnugrep ])}
+    export PATH=${lib.makeBinPath (with pkgs; [ bash coreutils socat curl openssl gnugrep util-linux ])}
     # -t: after the caller's end-of-input, wait for the command's output
     # (socat's default is half a second).
     exec socat -t 120 UNIX-LISTEN:"$APP_ADDR",fork EXEC:${handler}
@@ -93,6 +102,16 @@ let
     systemd.tmpfiles.rules = map (a: "L+ /opt/apps/${a}/current - - - - ${fakeApp}") appNames;
     environment.systemPackages = [ pkgs.socat pkgs.curl pkgs.nftables ];
   };
+
+  # Watches, every 20 ms until stopped, that the guard is loaded, and notes
+  # every moment it is not in /tmp/guard-missing.
+  guardWatch = pkgs.writeShellScript "guard-watch" ''
+    while :; do
+      ${pkgs.nftables}/bin/nft list table inet keisi-egress-guard >/dev/null 2>&1 \
+        || echo "missing at $(date +%s.%N)" >>/tmp/guard-missing
+      sleep 0.02
+    done
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "egress";
@@ -105,16 +124,19 @@ pkgs.testers.runNixOSTest {
           appNames = [ "alpha" "beta" "gamma" "plain" ];
           egress.apps = {
             alpha = {
+              address = "127.0.10.1";
               mode = "enforce";
               allow = [ "allowed.test" ];
               privateNetworks = [ "192.168.1.0/24" ];
               forwards."1025" = "127.0.0.1:1025";
             };
             beta = {
+              address = "127.0.10.2";
               mode = "enforce";
               allow = [ "other.test" ]; # resolves to the (private) test network
             };
             gamma = {
+              address = "127.0.10.3";
               mode = "log";
               allow = [ "allowed.test" ];
               privateNetworks = [ "192.168.1.0/24" ];
@@ -122,8 +144,25 @@ pkgs.testers.runNixOSTest {
           };
         })
       ];
+      # alpha has a database: its sandbox keeps /run/postgresql.
+      services.keisi.postgres.databases = [ "alpha" ];
       # Mailpit's SMTP, as far as an app can tell.
       systemd.services.smtp-stub = socatService "TCP-LISTEN:1025,bind=127.0.0.1,reuseaddr,fork SYSTEM:'echo 220 stub-smtp'";
+
+      # A switch: gamma goes to enforce, and a new app, delta, comes in.
+      specialisation.switched.configuration = {
+        services.keisi.apps = lib.mkForce [ "alpha" "beta" "gamma" "plain" "delta" ];
+        systemd.tmpfiles.rules = [ "L+ /opt/apps/delta/current - - - - ${fakeApp}" ];
+        services.keisi.egress.apps = {
+          gamma.mode = lib.mkForce "enforce";
+          delta = {
+            address = "127.0.10.4";
+            mode = "enforce";
+            allow = [ "allowed.test" ];
+            privateNetworks = [ "192.168.1.0/24" ];
+          };
+        };
+      };
     };
 
     # 192.168.1.2
@@ -132,8 +171,13 @@ pkgs.testers.runNixOSTest {
         (appBox {
           appNames = [ "solo" "loggy" ];
           egress.apps = {
-            solo = { mode = "enforce"; allow = [ "allowed.test" ]; privateNetworks = [ "192.168.1.0/24" ]; };
-            loggy = { mode = "log"; };
+            loggy = { address = "127.0.10.1"; mode = "log"; };
+            solo = {
+              address = "127.0.10.2";
+              mode = "enforce";
+              allow = [ "allowed.test" ];
+              privateNetworks = [ "192.168.1.0/24" ];
+            };
           };
         })
       ];
@@ -188,14 +232,20 @@ pkgs.testers.runNixOSTest {
     def no_journal(node, unit_or_k, *want):
         node.fail(lines(unit_or_k, *want) + " | grep -q .")
 
+    def show(app, p, node=None):
+        return (node or box).succeed(f"systemctl show app@{app} -p {p} --value").strip()
+
     CURL = "curl -sS --max-time 15 --connect-timeout 5"
+    # Listens, if it may, for 2 s: what bind() says, as a non-zero exit.
+    def bind(addr, port):
+        return f"timeout 2 socat -T1 TCP4-LISTEN:{port},bind={addr},reuseaddr /dev/null"
 
     start_all()
     upstream.wait_for_unit("tls.service")
     upstream.wait_for_open_port(443)
     upstream.wait_for_open_port(8080)
     for n in [box, nftbox]:
-        n.wait_for_unit("keisi-egress.service")
+        n.wait_for_unit("keisi-egress.socket")
         n.wait_for_unit("keisi-egress-nft.service")
         n.wait_for_unit("keisi-apps-boot.service")
     for a in ["alpha", "beta", "gamma", "plain"]:
@@ -203,35 +253,48 @@ pkgs.testers.runNixOSTest {
     box.wait_for_unit("smtp-stub.service")
     box.wait_for_open_port(1025, "127.0.0.1")
 
-    with subtest("units: enforce apps have the filter, log and plain apps do not"):
-        show = lambda app, p: box.succeed(f"systemctl show app@{app} -p {p} --value").strip()
+    with subtest("units: enforce apps have the filters, log apps the bind filter, plain nothing"):
         assert show("alpha", "IPAddressAllow") == "127.0.10.1/32", show("alpha", "IPAddressAllow")
         assert show("beta", "IPAddressAllow") == "127.0.10.2/32", show("beta", "IPAddressAllow")
         assert "0.0.0.0/0" in show("alpha", "IPAddressDeny") and "::/0" in show("alpha", "IPAddressDeny"), show("alpha", "IPAddressDeny")
         assert show("gamma", "IPAddressDeny") == "", show("gamma", "IPAddressDeny")
+        for a in ["alpha", "beta", "gamma"]:
+            assert show(a, "SocketBindDeny") == "any", (a, show(a, "SocketBindDeny"))
         assert "HTTPS_PROXY=http://127.0.10.1:3128" in show("alpha", "Environment")
         assert "https_proxy=http://127.0.10.3:3128" in show("gamma", "Environment")
         # plain: the template alone
         assert show("plain", "IPAddressDeny") == ""
+        assert show("plain", "SocketBindDeny") == ""
         env = show("plain", "Environment")
         assert "HTTPS_PROXY" not in env and "https_proxy" not in env and "KEISI_EGRESS" not in env, env
         box.fail("systemctl cat app@plain | grep -q overrides.conf")
         ok("plain", "! printenv HTTPS_PROXY && ! printenv https_proxy")
         assert ok("alpha", "printenv HTTPS_PROXY KEISI_EGRESS_ADDR").split() == ["http://127.0.10.1:3128", "127.0.10.1"]
-        # keisi-egress: a dynamic user, listening on the apps' addresses only
+        # keisi-egress: a dynamic user; systemd holds its addresses, and only those
         assert box.succeed("systemctl show keisi-egress -p DynamicUser --value").strip() == "yes"
-        listening = box.succeed("ss -Htlnp | grep keisi-egress")
+        listen = box.succeed("systemctl show keisi-egress.socket -p Listen --value")
         for addr in ["127.0.10.1:3128", "127.0.10.1:1025", "127.0.10.2:3128", "127.0.10.3:3128"]:
-            assert addr in listening, (addr, listening)
+            assert f"{addr} (Stream)" in listen, (addr, listen)
+        assert len(listen.split("(Stream)")) == 5, listen
+        box.wait_for_unit("keisi-egress.service")
+        listening = box.succeed("ss -Htlnp | grep keisi-egress")
         assert len(listening.strip().splitlines()) == 4, listening
 
-    with subtest("the probe refuses to start an app without the kernel IP filter"):
-        pre = box.succeed("systemctl show app@alpha -p ExecStartPre --value")
-        m = re.search(r"(/nix/store/[^ ;]*keisi-egress-probe)", pre)
+    with subtest("the probe: EPERM from both filters, and the app's own proxy port reachable"):
+        pre = show("alpha", "ExecStartPre")
+        m = re.search(r"(/nix/store/[^ ;]*/bin/keisi-egress) probe", pre)
         assert m, pre
-        probe = m.group(1)
-        box.fail(f"systemd-run --wait -q -p User=apps {probe} test")
-        box.succeed(f"systemd-run --wait -q -p User=apps -p IPAddressDeny=any {probe} test")
+        probe = f"{m.group(1)} probe enforce t 127.0.10.1 3128"
+        run_as = "systemd-run --wait --collect -q -p User=apps"
+        both = "-p IPAddressDeny=any -p IPAddressAllow=127.0.10.1/32 -p SocketBindDeny=any"
+        box.succeed(f"{run_as} {both} {probe}")
+        box.fail(f"{run_as} {probe}")  # no filter at all
+        box.fail(f"{run_as} -p IPAddressDeny=any -p IPAddressAllow=127.0.10.1/32 {probe}")  # no bind filter
+        box.fail(f"{run_as} -p SocketBindDeny=any {probe}")  # no IP filter
+        box.fail(f"{run_as} -p IPAddressDeny=any -p SocketBindDeny=any {probe}")  # not even its own address
+        # and why, in the journal
+        box.execute(f"{run_as} -p SyslogIdentifier=probe-test {probe}")
+        box.wait_until_succeeds("journalctl -t probe-test -o cat | grep -F 'can send to 127.0.0.1: the kernel is not applying IPAddressDeny; refusing to start'", timeout=30)
 
     with subtest("(a) enforce: an allowed host through the proxy"):
         assert ok("alpha", f"{CURL} https://allowed.test/").strip() == "upstream ok"
@@ -269,12 +332,17 @@ pkgs.testers.runNixOSTest {
         assert "refused" in out.lower(), out
         fails("plain", "socat -T3 - TCP4:127.0.10.1:22,connect-timeout=3 </dev/null")
         fails("alpha", "socat -T3 - TCP4:127.0.10.1:443,connect-timeout=3 </dev/null")  # Caddy
+        # UDP to its own address: the guard refuses it
+        out = fails("alpha", "echo q > /dev/udp/127.0.10.1/3128")
+        assert "not permitted" in out, out
+        out = fails("alpha", "echo q > /dev/udp/127.0.10.1/53")
+        assert "not permitted" in out, out
         # what plain can do, alpha cannot: the upstream on both families
         assert "upstream ok" in ok("plain", f"{CURL} http://{UP}:8080/")
         assert "upstream ok" in ok("plain", f"{CURL} 'http://[2001:db8:1::3]:8080/'")
         assert "upstream ok" in ok("plain", f"{CURL} https://allowed.test/")
 
-    with subtest("(d) enforce: no DNS of its own"):
+    with subtest("(d) enforce: no DNS of its own, no daemon to ask"):
         out = fails("alpha", f"echo q > /dev/udp/{UP}/53")
         assert "not permitted" in out, out
         fails("alpha", "echo q > /dev/udp/127.0.0.53/53")
@@ -282,10 +350,32 @@ pkgs.testers.runNixOSTest {
         # the same "DNS server" answers plain
         assert "pong" in ok("plain", f"echo q | socat -T3 - UDP4:{UP}:53")
 
-        # nor through a local daemon that would look names up for it
-        ok("plain", "test -S /run/nscd/socket && test -S /run/dbus/system_bus_socket")
-        fails("alpha", "test -e /run/nscd/socket || test -e /run/dbus/system_bus_socket")
-        ok("gamma", "test -S /run/nscd/socket")  # log mode changes nothing
+        # a /run of its own: its sockets, the journal and PostgreSQL only
+        ok("plain", "test -S /run/nscd/socket && test -S /run/dbus/system_bus_socket && test -S /nix/var/nix/daemon-socket/socket")
+        assert sorted(ok("alpha", "ls -A /run").split()) == ["apps", "postgresql", "systemd"], ok("alpha", "ls -A /run")
+        assert ok("alpha", "ls -A /run/apps").split() == ["alpha"]  # not the other apps' sockets
+        run_systemd = ok("alpha", "ls -A /run/systemd").split()
+        assert "journal" in run_systemd and "resolve" not in run_systemd, run_systemd
+        assert ok("beta", "ls -A /run").split() == ["apps", "systemd"]  # no database
+        fails("alpha", "test -e /run/nscd/socket || test -e /run/dbus/system_bus_socket || test -e /run/systemd/resolve")
+        fails("alpha", "test -e /nix/var/nix/daemon-socket/socket")
+        assert ok("alpha", "ls -A /nix/var").strip() == ""
+        ok("alpha", "test -S /run/postgresql/.s.PGSQL.5432")
+        ok("alpha", "logger -t alpha-logger hello-from-alpha")  # the journal's socket
+        box.wait_until_succeeds("journalctl -t alpha-logger -o cat | grep -q hello-from-alpha", timeout=30)
+        ok("gamma", "test -S /run/nscd/socket")  # log mode changes nothing here
+
+    with subtest("(d) daemons restarting do not come back into the sandbox"):
+        box.succeed("systemctl restart nscd")
+        box.succeed("systemctl restart postgresql")
+        box.wait_for_unit("postgresql.service")
+        box.succeed("test -S /run/nscd/socket")
+        fails("alpha", "test -e /run/nscd/socket")
+        fails("alpha", "test -e /nix/var/nix/daemon-socket/socket")
+        # PostgreSQL's directory is kept (RuntimeDirectoryPreserve): its new socket is there
+        box.wait_until_succeeds("test -S /run/postgresql/.s.PGSQL.5432", timeout=30)
+        ok("alpha", "test -S /run/postgresql/.s.PGSQL.5432")
+        assert box.succeed("systemctl show postgresql -p RuntimeDirectoryPreserve --value").strip() == "yes"
 
     with subtest("(e) enforce: the Mailpit-style forward"):
         assert "220 stub-smtp" in ok("alpha", "echo QUIT | socat -T5 - TCP4:127.0.10.1:1025,connect-timeout=3")
@@ -322,38 +412,124 @@ pkgs.testers.runNixOSTest {
         box.wait_for_unit("app@gamma.service")
         assert "upstream ok" in ok("gamma", f"{CURL} --noproxy '*' https://allowed.test/")
         journal(box, "k", "keisi-egress direct app=gamma", f"DST={UP}", "DPT=443")
-        assert "log-gamma" in box.succeed("nft list table inet keisi-egress")
+        assert "log-gamma" in box.succeed("nft list table inet keisi-egress-log")
+        assert "log-gamma" not in box.succeed("nft list table inet keisi-egress-guard")
 
     with subtest("(h) an app without egress config is unaffected"):
         assert "upstream ok" in ok("plain", f"{CURL} http://{UP}:8080/")
         no_journal(box, "keisi-egress", "app=plain")
+        ok("plain", f"{bind('127.0.10.9', 4000)}; test $? = 124")  # it may bind (and listens until the timeout)
 
-    with subtest("enforce survives restarts of the app, the proxy and the table"):
+    with subtest("no egress app can bind an IP address, also while keisi-egress is down"):
+        box.succeed("systemctl stop keisi-egress.service")
+        box.succeed("systemctl is-active keisi-egress.socket")
+        for app in ["alpha", "gamma"]:  # enforce and log
+            for addr, port in [("127.0.10.1", 3128), ("127.0.10.1", 1025), ("127.0.10.200", 4000), ("0.0.0.0", 4001), ("127.0.0.1", 4002)]:
+                out = fails(app, bind(addr, port))
+                assert "Operation not permitted" in out, (app, addr, port, out)
+        # anyone else: the address is taken (by systemd), not free
+        out = box.fail(f"{bind('127.0.10.1', 3128)} 2>&1")
+        assert "Address already in use" in out, out
+        box.fail("systemctl is-active keisi-egress.service")
+        # a connection brings keisi-egress back
+        assert ok("alpha", f"{CURL} https://allowed.test/").strip() == "upstream ok"
+        box.succeed("systemctl is-active keisi-egress.service")
+        # unix sockets are not affected: the app listens on its own (the
+        # fake app is socat on app.sock) and can make another
+        ok("alpha", "timeout 2 socat UNIX-LISTEN:/run/apps/alpha/extra.sock /dev/null; test $? = 124")
+
+    with subtest("enforce survives restarts of the app, the proxy and the tables"):
         box.succeed("systemctl restart app@alpha")
         box.wait_for_unit("app@alpha.service")
         box.succeed("systemctl restart keisi-egress")
         box.succeed("systemctl reload keisi-egress-nft")
-        box.succeed("systemctl restart firewall")  # the iptables firewall leaves the table alone
-        box.succeed("nft list table inet keisi-egress | grep -q log-gamma")
+        box.succeed("systemctl restart firewall")  # the iptables firewall leaves the tables alone
+        box.succeed("nft list table inet keisi-egress-log | grep -q log-gamma")
+        box.succeed("nft list table inet keisi-egress-guard >/dev/null")
         assert ok("alpha", f"{CURL} https://allowed.test/").strip() == "upstream ok"
         fails("alpha", f"socat -T3 /dev/null TCP4:{UP}:8080,connect-timeout=3")
         fails("plain", "socat -T3 - TCP4:127.0.10.1:22,connect-timeout=3 </dev/null")
 
-    with subtest("an enforce app's start puts the table back"):
-        box.succeed("nft delete table inet keisi-egress")
-        box.succeed("systemctl restart app@alpha")  # its ExecStartPre loads the table again
-        box.succeed("nft list table inet keisi-egress | grep -q 'log-gamma'")
+    with subtest("an enforce app's start puts the tables back"):
+        box.succeed("nft delete table inet keisi-egress-guard")
+        box.succeed("nft delete table inet keisi-egress-log")
+        box.succeed("systemctl restart app@alpha")  # its ExecStartPre loads them again
+        box.succeed("nft list table inet keisi-egress-guard >/dev/null")
+        box.succeed("nft list table inet keisi-egress-log | grep -q 'log-gamma'")
         fails("plain", "socat -T3 - TCP4:127.0.10.1:22,connect-timeout=3 </dev/null")
 
-    with subtest("nftables host: the table outlives nftables reloads and restarts"):
+    with subtest("an enforce app does not start when the guard cannot be loaded"):
+        sync = re.search(r"\+?(/nix/store/[^ ;]*keisi-egress-nft)", show("alpha", "ExecStartPre"))
+        assert sync, show("alpha", "ExecStartPre")
+        nft_bin = box.succeed(f"grep -o '/nix/store/[^:]*-nftables-[^:/]*/bin' {sync.group(1)} | head -1").strip() + "/nft"
+        box.succeed("printf '#!/bin/sh\\nexit 1\\n' > /tmp/no-nft && chmod +x /tmp/no-nft")
+        box.succeed(f"mount --bind /tmp/no-nft {nft_bin}")
+        box.fail("systemctl restart app@alpha")
+        journal(box, "app@alpha", "keisi-egress-nft: loading the guard failed")
+        box.fail("systemctl is-active app@alpha")
+        box.succeed(f"umount {nft_bin}")
+        box.succeed("systemctl reset-failed app@alpha; systemctl restart app@alpha")
+        box.wait_for_unit("app@alpha.service")
+        assert ok("alpha", f"{CURL} https://allowed.test/").strip() == "upstream ok"
+
+    with subtest("a switch: gamma to enforce, a new app delta; the guard is never absent"):
+        before = {a: show(a, "InvocationID") for a in ["alpha", "beta", "gamma", "plain"]}
+        box.succeed("rm -f /tmp/guard-missing")
+        box.succeed("systemd-run --unit guard-watch ${guardWatch}")
+        time.sleep(1)
+        box.succeed("systemctl reset-failed")
+        box.succeed("/run/current-system/specialisation/switched/bin/switch-to-configuration test >&2")
+        time.sleep(1)
+        box.succeed("systemctl stop guard-watch")
+        box.fail("test -e /tmp/guard-missing")
+        box.succeed("systemd-tmpfiles --create --prefix=/opt/apps")
+        box.succeed("systemctl start app@delta")
+        for a in ["alpha", "beta", "gamma", "delta", "plain"]:
+            box.wait_for_unit(f"app@{a}.service")
+        after = {a: show(a, "InvocationID") for a in ["alpha", "beta", "gamma", "plain"]}
+        assert after["gamma"] != before["gamma"], "gamma was not restarted"
+        assert after["plain"] == before["plain"], "plain was restarted"
+        print(box.succeed("systemctl list-units --failed --no-legend"))
+        box.fail("systemctl list-units --failed --no-legend | grep -q .")
+        # gamma is in enforce now
+        assert show("gamma", "IPAddressAllow") == "127.0.10.3/32", show("gamma", "IPAddressAllow")
+        assert ok("gamma", f"{CURL} https://allowed.test/").strip() == "upstream ok"
+        fails("gamma", f"socat -T3 /dev/null TCP4:{UP}:8080,connect-timeout=3")
+        assert "log-gamma" not in box.succeed("nft list table inet keisi-egress-log")
+        # delta works through its own address
+        assert ok("delta", "printenv KEISI_EGRESS_ADDR").strip() == "127.0.10.4"
+        assert ok("delta", f"{CURL} https://allowed.test/").strip() == "upstream ok"
+        journal(box, "keisi-egress", "app=delta", "target=allowed.test:443", "decision=allowed")
+        fails("delta", f"{CURL} -x http://127.0.10.1:3128 https://allowed.test/")
+        # the others still work as before
+        assert ok("alpha", f"{CURL} https://allowed.test/").strip() == "upstream ok"
+        fails("plain", "socat -T3 - TCP4:127.0.10.4:22,connect-timeout=3 </dev/null")
+
+    with subtest("nftables host: the guard is in the ruleset; the log table comes back"):
         nftbox.wait_for_unit("app@solo.service")
         nftbox.wait_for_unit("app@loggy.service")
+        nftbox.succeed("nft list table inet keisi-egress-guard >/dev/null")
+        # keisi-egress-nft does not own the guard there: stopping it leaves it
+        nftbox.succeed("systemctl stop keisi-egress-nft")
+        nftbox.succeed("nft list table inet keisi-egress-guard >/dev/null")
+        nftbox.fail("nft list table inet keisi-egress-log")
+        nftbox.succeed("systemctl start keisi-egress-nft")
+        # a reload is one transaction (flush and all): the guard never goes
+        nftbox.succeed("rm -f /tmp/guard-missing; systemd-run --unit guard-watch ${guardWatch}")
+        time.sleep(1)
+        for _ in range(3):
+            nftbox.succeed("systemctl reload nftables")
+        time.sleep(1)
+        nftbox.succeed("systemctl stop guard-watch")
+        nftbox.fail("test -e /tmp/guard-missing")
         for action in ["reload", "restart"]:
             nftbox.succeed(f"systemctl {action} nftables")
-            nftbox.wait_until_succeeds("nft list table inet keisi-egress | grep -q log-loggy", timeout=30)
+            nftbox.wait_until_succeeds("nft list table inet keisi-egress-log | grep -q log-loggy", timeout=30)
+            nftbox.succeed("nft list table inet keisi-egress-guard >/dev/null")
             nftbox.succeed("nft list table inet nixos-fw >/dev/null")  # the firewall itself is there too
             assert ok("solo", f"{CURL} https://allowed.test/", nftbox).strip() == "upstream ok"
             fails("solo", f"socat -T3 /dev/null TCP4:{UP}:8080,connect-timeout=3", nftbox)
+            fails("solo", "socat -T3 - TCP4:127.0.10.2:22,connect-timeout=3 </dev/null", nftbox)
             assert "upstream ok" in ok("loggy", f"{CURL} --noproxy '*' http://{UP}:8080/", nftbox)
         journal(nftbox, "k", "keisi-egress direct app=loggy", f"DST={UP}", "DPT=8080")
   '';
