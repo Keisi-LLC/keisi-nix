@@ -38,7 +38,7 @@ can pin it. Lives here only as the authoring home.
 | `checks.<sys>.postgres` | NixOS VM test of `services.keisi.postgres` beside a SQLite app, `keisi-deploy`'s pre-swap `pg_dump`, and the backups against a MinIO node: first-boot stanza, full backup and dump, encrypted WAL archiving, and the check passing when healthy and failing on a down bucket or a stale backup (needs KVM) |
 | `services.keisi.egress` (in `nixosModules.apps`) | per-app outbound allowlists, enforced by the kernel: each app's own loopback address, `keisi-egress` as its only way out, log and enforce modes (`modules/egress.nix`; see "Outbound network") |
 | `packages.<sys>.keisi-egress` | the apps' outbound proxy (`go/egress`, `go/cmd/keisi-egress`); its build runs `go/egress`'s unit tests |
-| `checks.<sys>.egress` | NixOS VM test of `services.keisi.egress`: enforce mode (only the allowlist, through the proxy; nothing direct, no DNS, no other app's address; the forward), log mode (everything through, logged by the proxy and the kernel, also after a restart), an app without it unchanged, and an nftables host (needs KVM) |
+| `checks.<sys>.egress` | NixOS VM test of `services.keisi.egress`: enforce mode (only the allowlist, through the proxy; nothing direct, no DNS, no other app's address; a `/run` of its own; the forward), log mode (everything through, logged by the proxy and the kernel, also after a restart), no binding, the probe, keisi-egress down, a switch, an app without it unchanged, and an nftables host (needs KVM) |
 | `checks.<sys>.egress-guard` | `services.keisi.egress` refuses bad configurations, and a box without it is unchanged (evaluation only) |
 | `templates.app` | `nix flake init -t …#app` — a Go app repo's deploy layer (no per-repo Nix) |
 | `templates.infra` | `…#infra` — the box fleet (shared keisi.co + a prod host example) |
@@ -594,6 +594,7 @@ data anywhere else. The kernel enforces it, not the app.
 
 ```nix
 services.keisi.egress.apps.citadel = {
+  address = "127.0.10.1";                        # its own, never reused
   mode = "log";                                  # a week of this, then "enforce"
   allow = [
     "keisi-citadel.s3.us-west-004.backblazeb2.com" # host (port 443) …
@@ -602,72 +603,115 @@ services.keisi.egress.apps.citadel = {
     # "smtp.example.com:465"                     # … or host:port
   ];
   forwards."1025" = "127.0.0.1:1025";            # Mailpit's SMTP (staging box)
+  # runPaths = [ "/run/secrets/citadel-key" ];   # enforce: more of /run, read-only
 };
 ```
 
 Apps not listed are not changed in any way (no drop-in, no variables, no
 filter). Every listed app must be in `services.keisi.apps`; entries are checked
-when the box is built (lowercase names, a port 1–65535, no wildcards, no URLs).
+when the box is built (an address in `127.0.10.1`–`254` that no other app has,
+lowercase names, a port 1–65535, no wildcards, no URLs).
 
 **How it works** (`modules/egress.nix`, `go/egress`):
 
 ```
-app@citadel ──CONNECT──► 127.0.10.2:3128 ──► keisi-egress ──► keisi-citadel.s3…:443
-  only 127.0.10.2 is        the allowlist, public addresses only,
+app@citadel ──CONNECT──► 127.0.10.1:3128 ──► keisi-egress ──► keisi-citadel.s3…:443
+  only 127.0.10.1 is        the allowlist, public addresses only,
   reachable (enforce)       the TLS server name must be the host asked for
-            ──TCP──────► 127.0.10.2:1025 ──► 127.0.0.1:1025 (a forward)
+            ──TCP──────► 127.0.10.1:1025 ──► 127.0.0.1:1025 (a forward)
 ```
 
-- **An address per app.** Each listed app gets its own loopback address,
-  `127.0.10.<n>`: `<n>` is its position (from 1) in the sorted names of
-  `services.keisi.egress.apps`, unless `address` pins it (pin it if an app's
-  address must not move when another app is added; it changes only at a
-  rebuild, and the app and proxy restart with it). Not `127.0.0.1`: that
-  would open every loopback service on the box. The app is told it in
+- **An address per app.** Each listed app has its own loopback address,
+  `address`, in `127.0.10.1`–`254`. It is required, not derived, so that
+  adding an app never moves another one's. Not `127.0.0.1`: that would open
+  every loopback service on the box. The app is told it in
   `KEISI_EGRESS_ADDR`, and gets `HTTPS_PROXY`/`https_proxy` =
   `http://<address>:3128` and an empty `NO_PROXY`; Go's `net/http` and the
   AWS SDK use these on their own.
-- **enforce.** `app@<app>` gets `IPAddressDeny=any` and
+- **enforce: the network.** `app@<app>` gets `IPAddressDeny=any` and
   `IPAddressAllow=<address>/32`: BPF on the unit's cgroup, which no process of
   the app can lift. It reaches its own address and nothing else over IP, so
   no DNS either; the proxy resolves names, and only names on the list. A
-  direct connection is dropped: the app sees its connect time out. Unix
-  sockets are not IP (its `app.sock`, PostgreSQL's `/run/postgresql`), but
-  the local daemons that would look a name up for it (nscd, resolved, D-Bus,
-  tailscaled) are hidden from it. Before the app starts, a probe run as the
-  app must fail to send to `127.0.0.1`; if the kernel did not apply the
-  filter, the app does not start.
-- **keisi-egress** (one service, `DynamicUser`, no capabilities) listens on
-  every app's address and tells the apps apart by the address a connection
-  arrived on. It proxies `CONNECT` only, to `host:port` pairs on that app's
-  list. It refuses an IP address unless that address is listed. It resolves
-  the name itself, refuses loopback, private, link-local, CGNAT/tailnet,
-  documentation and reserved addresses unless the app's `privateNetworks`
-  include them (default: none), and connects to the address it checked. The
-  first bytes through the tunnel must be a TLS ClientHello whose server name
-  (SNI) is the host asked for, and not an encrypted one (ECH). Nothing is
-  decrypted. Plain-HTTP proxying is refused. Per app: at most
-  `maxConnsPerApp` (128) connections, 10 s for the request and the
-  ClientHello, 10 s to connect, `idleTimeoutSeconds` (300) idle.
-- **log.** The same proxy and variables, no filter. The proxy lets everything
-  through and logs what enforce would refuse as `decision=would-refuse`.
-  The kernel logs what goes around the proxy: an nftables rule per app,
-  matched by its cgroup, logs each new connection it opens (rate-limited)
-  except to its own address.
-- **The nftables table** (`inet keisi-egress`, unit `keisi-egress-nft`). It
-  is a table of its own, outside `networking.firewall` and
-  `networking.nftables`. These hosts use the default iptables firewall, and
-  a separate table works the same beside it or beside an nftables firewall.
-  It never accepts anything for another table, so it opens nothing. Besides
-  the log rules, it holds the guard: a new connection to `127.0.10.0/24` is
-  refused unless it goes to an app's proxy or forward. Without the guard, an
-  app could reach every service listening on `0.0.0.0` (sshd, Caddy) at its
-  own address. nft turns a cgroup path into the cgroup's id when it loads a
-  rule, and a restarted app has a new cgroup. So the whole table is rebuilt
-  in one transaction, under a lock: at each start of an egress app (as root,
-  before its process), at boot, on switch, and after `nftables.service`
-  reloads or restarts (which, with `flushRuleset`, deletes every table).
-  An app in enforce mode does not start if the table cannot be loaded.
+  direct connection is dropped: the app sees its connect time out.
+- **enforce: a `/run` of its own.** Unix sockets are not IP, and a local
+  daemon that makes requests for its clients is the network by another road
+  (nscd and resolved look names up, D-Bus, tailscaled's API). So the app gets
+  an empty, read-only `/run` (`TemporaryFileSystem`) with only these bound
+  back in: `/run/apps/<app>` (its sockets, at the same path, so Caddy and the
+  health gate reach them), `/run/systemd/journal`, `/run/postgresql` if it
+  has a database (`services.keisi.postgres.databases`; PostgreSQL then keeps
+  its runtime directory across restarts, `RuntimeDirectoryPreserve`, so the
+  bind mount keeps showing the live socket), and the app's `runPaths`,
+  read-only. A daemon that restarts does not come back into it. `/nix/var`
+  is hidden the same way: nix-daemon would fetch any URL for it. Env files
+  (`EnvironmentFile`) are read by systemd before the sandbox and need
+  nothing. An app that reads something else under `/run` at run time (a sops
+  secret by path, say) needs it in `runPaths`; log mode does not show this,
+  so check before switching to enforce.
+- **No binding.** Every listed app, in log and in enforce mode, gets
+  `SocketBindDeny=any`: it cannot `bind()` any IP address or port (cgroup
+  bind hooks). Apps listen on unix sockets, which are not affected. So no
+  listed app can take another app's proxy address.
+- **The probe.** Before an app in enforce mode starts, `keisi-egress probe`
+  runs as the app, in its sandbox: a datagram to `127.0.0.1` and a `bind()` of
+  its own proxy port must both fail with `EPERM` (the IP and bind filters are
+  in force; `EADDRINUSE` would mean no bind filter), and a connection to its
+  own proxy port must succeed (so the refusals are the filters, not a broken
+  sandbox). Anything else, and the app does not start. In log mode the probe
+  only warns.
+- **keisi-egress** (one service, `DynamicUser`, no capabilities). systemd
+  holds every app's proxy port and forwards for good (`keisi-egress.socket`,
+  socket activation): they stay bound while keisi-egress restarts or is
+  stopped, and a connection starts it again. It tells the apps apart by the
+  address a connection arrived on. It proxies `CONNECT` only, to `host:port`
+  pairs on that app's list. It refuses an IP address unless that address is
+  listed. It resolves the name itself (as a rooted name, `host.`, so no
+  search domain applies), refuses loopback, private, link-local,
+  CGNAT/tailnet, documentation and reserved addresses unless the app's
+  `privateNetworks` include them (default: none), and connects to the
+  address it checked. The first bytes through the tunnel must be a TLS
+  ClientHello whose server name (SNI) is the host asked for, and not an
+  encrypted one (ECH). Nothing is decrypted. Plain-HTTP proxying is refused.
+  Per app: at most `maxConnsPerApp` (128) connections, 10 s for the request
+  and the ClientHello, 10 s to connect, `idleTimeoutSeconds` (300) idle.
+- **log.** The same proxy, variables and bind filter, no IP filter, the usual
+  `/run`. The proxy lets everything through and logs what enforce would
+  refuse as `decision=would-refuse`. The kernel logs what goes around the
+  proxy: an nftables rule per app, matched by its cgroup, logs each new
+  connection it opens (rate-limited) except to its own address.
+- **The nftables tables.** Two tables of their own, outside
+  `networking.firewall`, so they work the same beside the default iptables
+  firewall (which these hosts use) or an nftables one. They never accept
+  anything for another table, so they open nothing.
+  - `inet keisi-egress-guard`: a new connection to `127.0.10.0/24` is refused
+    unless it is TCP to an app's proxy port or forward. Without it, an app
+    could reach every service listening on `0.0.0.0` (sshd, Caddy) at its
+    own address. It is static. With `networking.nftables` on, it is one of
+    `networking.nftables.tables`, loaded in the same transaction as the rest
+    of the ruleset (and its flush), so it is never absent across a reload.
+    Otherwise `keisi-egress-nft` loads it, and replaces it in one
+    transaction on each switch.
+  - `inet keisi-egress-log`: log mode's rules. nft turns a cgroup path into
+    the cgroup's id when it loads a rule, and a restarted app has a new
+    cgroup, so the table is rebuilt in one transaction, under a lock: at
+    each start of an egress app (as root, before its process), at boot, on
+    switch, and after `nftables.service` reloads or restarts (which, with
+    `flushRuleset`, deletes every table).
+
+  An app in enforce mode does not start unless the guard is in place.
+- **Logs.** keisi-egress writes one line per connection. Connections that
+  reached an upstream are always logged: allowed ones, and log mode's
+  `would-refuse` ones that went through (what a rollout is read from).
+  Refusals, failures and lines about connections that could not even be
+  read are limited per app (a burst of 50, then 5 a second); what is
+  dropped is counted, and the count appears as `suppressed=<n>` on the next
+  such line for that app, or on a `decision=suppressed` line once the app
+  has been quiet for 10 s. A connection that sends nothing and
+  closes (a port check) is not logged. journald's own rate limit stays on
+  (not `LogRateLimitIntervalSec=0`): it is the box-wide backstop, and
+  allowed lines, which are not limited, can be made cheaply in bulk. The
+  per-app limit keeps refusals well below it, so one app's noise does not
+  make journald drop another app's lines.
 - **Users.** The identity is the cgroup and the address, never the Unix
   user, so this works with the shared `apps` user and with a user per app.
 
@@ -678,12 +722,13 @@ use a forward: point the app's SMTP host at `$KEISI_EGRESS_ADDR` instead of
 speaks first, and the tunnel must start with a ClientHello. Implicit TLS
 (465) can. For S3, use virtual-hosted-style URLs (`UsePathStyle = false`)
 and list the bucket's own name; see the risks below. Anything else breaks in
-enforce mode: plain HTTP, the app's own DNS lookups (MX, SRV), NTP, UDP.
+enforce mode: plain HTTP, the app's own DNS lookups (MX, SRV), NTP, UDP,
+listening on TCP, and reading under `/run` what is not bound in.
 
 **Rollout, per app.**
 
-1. Add the app with `mode = "log"` and what you expect it to need. Run it
-   for a week of real use.
+1. Add the app with an `address`, `mode = "log"` and what you expect it to
+   need. Run it for a week of real use.
 2. Read what it did:
    ```sh
    journalctl -u keisi-egress -o cat --since -7d | grep 'app=citadel '      # every connection
@@ -694,10 +739,11 @@ enforce mode: plain HTTP, the app's own DNS lookups (MX, SRV), NTP, UDP.
    Each proxied connection is one line when it ends: `app`, `mode`, `kind`
    (`connect` or `forward`), `target`, `decision` (`allowed`, `refused`,
    `would-refuse`), `reason`, `remote` (the address dialled), `error`,
-   `bytes_up`, `bytes_down`, `duration_ms`. A long-lived connection shows up
-   when it closes.
+   `bytes_up`, `bytes_down`, `duration_ms`, and `suppressed` when refusals
+   were dropped before it. A long-lived connection shows up when it closes.
 3. Add what is legitimate to `allow`. Fix anything that goes around the
-   proxy: it will stop working under enforce.
+   proxy: it will stop working under enforce. List in `runPaths` what the
+   app reads under `/run`.
 4. Set `mode = "enforce"`, and keep reading the log for refusals.
 
 **Residual risks.** Enforce narrows where data can go. It does not stop it
@@ -720,21 +766,38 @@ reaching anyone who can read from an allowed destination:
   relay accepts. On the staging box Mailpit holds everything that is not on
   its own allowlist. In production, the mail API is an open channel.
 - **Other apps.** With the shared `apps` user, an app can reach other apps'
-  sockets, files and environments, so it can hand data to an app in log
-  mode, one not listed, or one with a wider list. The full benefit needs
-  every app on the box in enforce mode, and per-app users.
-- **Local services.** Unix sockets are not filtered: PostgreSQL, the apps'
-  sockets, and abstract-namespace sockets. Only the name-resolving daemons
-  above are hidden. A local service that fetches URLs for its clients would
-  be a way out.
+  files and environments, so it can hand data to an app in log mode, one
+  not listed, or one with a wider list. (An app in enforce mode no longer
+  sees the others' sockets under `/run/apps`.) The full benefit needs every
+  app on the box in enforce mode, and per-app users.
+- **What is still reachable without IP.** PostgreSQL's socket, for an app
+  with a database (and PostgreSQL can be made to connect out, by a superuser
+  only; the app's role is not one), `runPaths`, and abstract-namespace unix
+  sockets, which are not files and which a mount namespace does not hide
+  (only a network namespace would). A local service listening on an
+  abstract socket that fetches URLs for its clients would be a way out.
+- **An app not listed can take an unused address.** `SocketBindDeny` is on
+  listed apps only (unlisted apps are not changed at all), and systemd binds
+  only the addresses in use. So an unlisted app could bind an address in
+  `127.0.10.0/24` that no listed app has yet, and serve whatever app is
+  later given that address, until the switch that adds it (the socket unit
+  then fails to start, and keisi-egress with it, rather than share). It
+  cannot take an address in use: systemd holds those, also while
+  keisi-egress is down. The same goes for the moment of a switch that
+  changes `keisi-egress.socket` (an app or forward added or removed): the
+  socket unit is stopped and started, and in that moment only an unlisted
+  app could bind. Listing every app on the box (log mode is enough) closes
+  this.
 - **Log mode is not a boundary.** It resolves any name (DNS carries data
   out) and passes everything. It only shows what enforce would do.
-- **Short gaps.** When `nftables.service` reloads with `flushRuleset`, the
-  table is gone until `keisi-egress-nft` reloads right after. That is a gap
-  of milliseconds without the guard and the log rules. The cgroup filter is
-  not affected.
+- **Short gaps.** On an iptables host the guard is replaced in one nft
+  transaction, so it is never absent; on an nftables host it is part of the
+  ruleset, likewise. A `systemctl restart nftables` (not a reload) removes
+  every table, the guard and the firewall alike, until it is loaded again;
+  the log table comes back right after, through `keisi-egress-nft`. The
+  cgroup filters are not affected by any of this.
 - If keisi-egress is down, apps in enforce mode reach nothing: they fail
-  closed.
+  closed. The first connection starts it again.
 
 ## PostgreSQL (opt-in, per app)
 
