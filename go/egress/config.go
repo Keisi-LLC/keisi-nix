@@ -68,8 +68,8 @@ type App struct {
 	private  []netip.Prefix
 	forwards []forward
 
-	sem     chan struct{} // MaxConnsPerApp slots
-	overCap logLimiter
+	sem      chan struct{} // MaxConnsPerApp slots
+	refusals limiter       // lines other than "allowed"
 }
 
 type forward struct {

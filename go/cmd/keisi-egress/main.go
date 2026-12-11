@@ -4,9 +4,10 @@
 //	keisi-egress <config.json>
 //
 // It reads the configuration (strictly: an unknown field or a bad value
-// stops it), binds every app's proxy port and forwards (all or nothing),
-// tells systemd it is ready, and serves until SIGTERM or SIGINT. One line
-// per connection goes to stdout (the journal):
+// stops it), takes every app's proxy port and forwards from systemd
+// (keisi-egress.socket; or binds them itself when started by hand), all or
+// nothing, tells systemd it is ready, and serves until SIGTERM or SIGINT.
+// One line per connection goes to stdout (the journal):
 //
 //	level=INFO msg=egress app=citadel mode=enforce kind=connect target=api.resend.com:443 decision=allowed remote=… bytes_up=… bytes_down=… duration_ms=…
 package main
@@ -47,8 +48,20 @@ func main() {
 		},
 	}))
 	s := egress.New(cfg, apps, egress.Options{Log: log})
-	if err := s.Listen(); err != nil {
-		die("listen: %v", err)
+	lns, err := egress.SystemdListeners()
+	switch {
+	case err != nil:
+		die("%v", err)
+	case lns != nil:
+		// The usual case: systemd holds the addresses for good, also
+		// while this process restarts.
+		if err := s.Adopt(lns); err != nil {
+			die("socket activation: %v", err)
+		}
+	default:
+		if err := s.Listen(); err != nil {
+			die("listen: %v", err)
+		}
 	}
 	for _, a := range apps {
 		log.Info("serving", "app", a.Name, "mode", a.Mode(), "address", a.Addr.String())

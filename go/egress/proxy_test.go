@@ -72,7 +72,12 @@ func (s *syncBuffer) waitLog(t *testing.T, want ...string) string {
 type fakeResolver map[string][]netip.Addr
 
 func (f fakeResolver) LookupNetIP(_ context.Context, _, host string) ([]netip.Addr, error) {
-	if a, ok := f[host]; ok {
+	// The proxy looks names up rooted, so search domains never apply.
+	name, rooted := strings.CutSuffix(host, ".")
+	if !rooted {
+		return nil, fmt.Errorf("lookup of %q without the trailing dot", host)
+	}
+	if a, ok := f[name]; ok {
 		return a, nil
 	}
 	return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
@@ -546,5 +551,133 @@ func TestListenAllOrNothing(t *testing.T) {
 		if _, err := ln.Accept(); !errors.Is(err, net.ErrClosed) {
 			t.Errorf("listener %s left open", ln.Addr())
 		}
+	}
+}
+
+// A connection that closes without sending anything leaves no line (the
+// unit's start probe does this); one that sends garbage does.
+func TestSilentClose(t *testing.T) {
+	f := newFixture(t, testApps, testNames)
+	c, err := net.Dial("tcp", f.srv.Addr("alpha", 0).String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	c, err = net.Dial("tcp", f.srv.Addr("alpha", 0).String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Write([]byte("x\r\n\r\n"))
+	io.ReadAll(c)
+	c.Close()
+	f.logs.waitLog(t, "app=alpha", "unreadable request")
+	if n := strings.Count(f.logs.String(), "app=alpha"); n != 1 {
+		t.Errorf("%d lines for alpha, want 1:\n%s", n, f.logs.String())
+	}
+}
+
+// Refusals are limited per app; allowed connections are not; what was
+// held back is counted.
+func TestRefusalLimit(t *testing.T) {
+	f := newFixture(t, testApps, testNames)
+	const n = limitBurst + 30
+	for i := 0; i < n; i++ {
+		_, _, status := f.connect(t, "alpha", "denied.test:443")
+		if !strings.HasPrefix(status, "403") {
+			t.Fatal(status)
+		}
+	}
+	// Every refusal is answered; only the burst is logged.
+	time.Sleep(200 * time.Millisecond)
+	got := strings.Count(f.logs.String(), "target=denied.test:443")
+	if got < limitBurst || got > limitBurst+3 {
+		t.Errorf("%d refusal lines for %d refusals, want about %d", got, n, limitBurst)
+	}
+	// beta has its own budget.
+	f.connect(t, "beta", "denied.test:443")
+	f.logs.waitLog(t, "app=beta", "target=denied.test:443", "decision=refused")
+	// Allowed connections are still logged, every one.
+	for i := 0; i < 3; i++ {
+		if _, err := f.get("alpha", "allowed.test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for strings.Count(f.logs.String(), "target=allowed.test:443 decision=allowed") < 3 {
+		if time.Now().After(deadline) {
+			t.Fatalf("allowed lines missing:\n%s", f.logs.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Once tokens are back, the next refusal line carries the count.
+	time.Sleep(time.Second)
+	f.connect(t, "alpha", "other.test:443")
+	f.logs.waitLog(t, "app=alpha", "target=other.test:443", "suppressed=")
+}
+
+func TestLimiterSummary(t *testing.T) {
+	var l limiter
+	now := time.Unix(1000, 0)
+	for i := 0; i < limitBurst; i++ {
+		if _, ok := l.allow(now); !ok {
+			t.Fatalf("line %d held back inside the burst", i)
+		}
+	}
+	for i := 0; i < 7; i++ {
+		if _, ok := l.allow(now); ok {
+			t.Fatal("past the burst, a line went through")
+		}
+	}
+	if n := l.quietFor(now.Add(5*time.Second), 10*time.Second); n != 0 {
+		t.Errorf("summary after 5 s: %d, want none yet", n)
+	}
+	if n := l.quietFor(now.Add(11*time.Second), 10*time.Second); n != 7 {
+		t.Errorf("summary after 11 s: %d, want 7", n)
+	}
+	if n := l.quietFor(now.Add(30*time.Second), 10*time.Second); n != 0 {
+		t.Errorf("a second summary: %d", n)
+	}
+	// 2 s later, 10 tokens are back.
+	if n, ok := l.allow(now.Add(13 * time.Second)); !ok || n != 0 {
+		t.Errorf("after refilling: %d %v", n, ok)
+	}
+}
+
+// Socket activation: the listeners systemd passes must be exactly the
+// configured ones.
+func TestAdopt(t *testing.T) {
+	listen := func() net.Listener {
+		ln, err := net.Listen("tcp4", loopback+":0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		return ln
+	}
+	proxy, fwd, extra := listen(), listen(), listen()
+	port := func(ln net.Listener) int { return ln.Addr().(*net.TCPAddr).Port }
+	cfgJSON := fmt.Sprintf(`{"proxyPort": %d, "maxConnsPerApp": 4, "handshakeTimeoutSeconds": 2,
+		"dialTimeoutSeconds": 2, "idleTimeoutSeconds": 60,
+		"apps": [{"name": "a", "address": "127.0.0.1", "mode": "enforce", "allow": [],
+		 "privateNetworks": [], "forwards": [{"port": %d, "target": "127.0.0.1:1"}]}]}`, port(proxy), port(fwd))
+	cfg, apps, err := ParseConfig([]byte(cfgJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := New(cfg, apps, Options{}).Adopt([]net.Listener{proxy}); err == nil || !strings.Contains(err.Error(), "no listener passed") {
+		t.Errorf("a missing forward: %v", err)
+	}
+	if err := New(cfg, apps, Options{}).Adopt([]net.Listener{proxy, fwd, extra}); err == nil || !strings.Contains(err.Error(), "does not have") {
+		t.Errorf("an extra listener: %v", err)
+	}
+	if err := New(cfg, apps, Options{}).Adopt([]net.Listener{proxy, proxy, fwd}); err == nil {
+		t.Error("the same listener twice: accepted")
+	}
+	s := New(cfg, apps, Options{})
+	if err := s.Adopt([]net.Listener{fwd, proxy}); err != nil {
+		t.Fatal(err)
+	}
+	if s.Addr("a", 0).String() != proxy.Addr().String() || s.Addr("a", port(fwd)).String() != fwd.Addr().String() {
+		t.Errorf("adopted %v and %v", s.Addr("a", 0), s.Addr("a", port(fwd)))
 	}
 }

@@ -107,6 +107,47 @@ func (s *Server) Listen() error {
 	return nil
 }
 
+// Adopt takes listeners that systemd bound (socket activation,
+// SystemdListeners) instead of binding them itself. Each must be one of the
+// server's addresses, once, and every one of them must be there: as with
+// Listen, all or nothing.
+//
+// With socket activation the addresses stay bound by systemd while the
+// proxy restarts, so nothing else can take one in the meantime.
+func (s *Server) Adopt(lns []net.Listener) error {
+	want := map[netip.AddrPort]*listener{}
+	for _, a := range s.apps {
+		want[netip.AddrPortFrom(a.Addr, uint16(s.cfg.ProxyPort))] = &listener{app: a}
+		for i := range a.forwards {
+			f := &a.forwards[i]
+			want[netip.AddrPortFrom(a.Addr, f.port)] = &listener{app: a, forward: f}
+		}
+	}
+	var ls []*listener
+	for _, ln := range lns {
+		ap, err := netip.ParseAddrPort(ln.Addr().String())
+		if err != nil {
+			return fmt.Errorf("a passed listener on %s: not an address and port", ln.Addr())
+		}
+		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+		l, ok := want[ap]
+		if !ok || l.ln != nil {
+			return fmt.Errorf("a passed listener on %s that the configuration does not have (or has twice)", ap)
+		}
+		l.ln = ln
+		ls = append(ls, l)
+	}
+	for ap, l := range want {
+		if l.ln == nil {
+			return fmt.Errorf("app %s: no listener passed for %s", l.app.Name, ap)
+		}
+	}
+	s.mu.Lock()
+	s.listeners = ls
+	s.mu.Unlock()
+	return nil
+}
+
 // Addr is where app's proxy (port 0) or forward (its configured port)
 // actually listens, or nil.
 func (s *Server) Addr(app string, port int) net.Addr {
@@ -137,11 +178,32 @@ func (s *Server) Serve(ctx context.Context) {
 			s.accept(ctx, l)
 		}()
 	}
-	<-ctx.Done()
+	// Say how many lines were held back once an app has gone quiet, so a
+	// burst of refusals is never only visible as its first lines.
+	tick := time.NewTicker(10 * time.Second)
+	defer tick.Stop()
+	for done := false; !done; {
+		select {
+		case <-ctx.Done():
+			done = true
+		case now := <-tick.C:
+			s.flushSuppressed(now)
+		}
+	}
 	for _, l := range ls {
 		l.ln.Close()
 	}
 	wg.Wait()
+	s.flushSuppressed(time.Now().Add(time.Hour))
+}
+
+func (s *Server) flushSuppressed(now time.Time) {
+	for _, a := range s.apps {
+		if n := a.refusals.quietFor(now, 10*time.Second); n > 0 {
+			s.opt.Log.Warn("egress", "app", a.Name, "mode", a.Mode(), "decision", "suppressed",
+				"reason", "refusal lines held back by the per-app limit", "suppressed", n)
+		}
+	}
 }
 
 func (s *Server) accept(ctx context.Context, l *listener) {
@@ -166,9 +228,13 @@ func (s *Server) accept(ctx context.Context, l *listener) {
 		default:
 			// The app has MaxConnsPerApp connections open already.
 			c.Close()
-			if n, ok := a.overCap.allow(time.Now()); ok {
-				s.opt.Log.Warn("egress", "app", a.Name, "mode", a.Mode(), "decision", "refused",
-					"reason", "too many connections", "limit", s.cfg.MaxConnsPerApp, "suppressed", n)
+			if n, ok := a.refusals.allow(time.Now()); ok {
+				attrs := []any{"app", a.Name, "mode", a.Mode(), "decision", "refused",
+					"reason", "too many connections", "limit", s.cfg.MaxConnsPerApp}
+				if n > 0 {
+					attrs = append(attrs, "suppressed", n)
+				}
+				s.opt.Log.Warn("egress", attrs...)
 			}
 			continue
 		}
@@ -195,6 +261,9 @@ type event struct {
 	err      string
 	up, down int64
 	start    time.Time
+	// silent: a connection that closed before sending a byte (the start
+	// probe's, a port scan's). Nothing was asked or moved; no line.
+	silent bool
 }
 
 // refuse records why a connection is refused (enforce) or would have
@@ -210,6 +279,21 @@ func (e *event) refuse(reason string) bool {
 }
 
 func (s *Server) logEvent(e *event) {
+	if e.silent {
+		return
+	}
+	// Allowed connections are always logged. Everything else (refused,
+	// would-refuse, unreadable, failed) is what an app can produce as
+	// fast as it can connect, so it goes through the app's limiter; what
+	// is held back is counted on the next line, or in a summary.
+	var suppressed int
+	if e.decision != "allowed" || e.err != "" {
+		n, ok := e.app.refusals.allow(time.Now())
+		if !ok {
+			return
+		}
+		suppressed = n
+	}
 	attrs := []slog.Attr{
 		slog.String("app", e.app.Name),
 		slog.String("mode", e.app.Mode()),
@@ -230,6 +314,9 @@ func (s *Server) logEvent(e *event) {
 		slog.Int64("bytes_up", e.up),
 		slog.Int64("bytes_down", e.down),
 		slog.Int64("duration_ms", time.Since(e.start).Milliseconds()))
+	if suppressed > 0 {
+		attrs = append(attrs, slog.Int("suppressed", suppressed))
+	}
 	s.opt.Log.LogAttrs(context.Background(), slog.LevelInfo, "egress", attrs...)
 }
 
@@ -249,6 +336,10 @@ func (s *Server) handleConnect(ctx context.Context, a *App, c net.Conn) {
 	lr := &io.LimitedReader{R: c, N: maxRequestHeader}
 	br := bufio.NewReader(lr)
 	req, err := http.ReadRequest(br)
+	if err == io.EOF && lr.N == maxRequestHeader {
+		e.silent = true // closed without sending anything
+		return
+	}
 	if err != nil {
 		e.decision = "refused"
 		e.reasons = append(e.reasons, "unreadable request")
@@ -295,7 +386,9 @@ func (s *Server) handleConnect(ctx context.Context, a *App, c net.Conn) {
 	addrs := []netip.Addr{t.IP}
 	if !t.IP.IsValid() {
 		lctx, cancel := context.WithTimeout(ctx, s.handshake)
-		addrs, err = s.opt.Resolver.LookupNetIP(lctx, "ip", t.Host)
+		// Rooted (a trailing dot), so the resolver's search domains are
+		// never tried: the name looked up is exactly the one allowed.
+		addrs, err = s.opt.Resolver.LookupNetIP(lctx, "ip", t.Host+".")
 		cancel()
 		if err != nil || len(addrs) == 0 {
 			e.err = fmt.Sprintf("lookup: %v", err)
@@ -493,27 +586,4 @@ func (a *activity) Read(p []byte) (int, error) {
 		a.last.Store(time.Now().UnixNano())
 	}
 	return n, err
-}
-
-// logLimiter lets one "too many connections" line through per 10 seconds
-// and counts the ones it held back, so an app hammering the proxy cannot
-// flood the journal (and push the proxy's other lines out of journald's
-// rate limit).
-type logLimiter struct {
-	mu         sync.Mutex
-	next       time.Time
-	suppressed int
-}
-
-func (l *logLimiter) allow(now time.Time) (int, bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if now.Before(l.next) {
-		l.suppressed++
-		return 0, false
-	}
-	n := l.suppressed
-	l.suppressed = 0
-	l.next = now.Add(10 * time.Second)
-	return n, true
 }
