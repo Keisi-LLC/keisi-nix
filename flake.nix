@@ -59,11 +59,14 @@
       # Litestream as a data writer).
       #
       # With services.keisi.perAppUsers off (the default), as keisi-ship,
-      # staging-access, keisi-stage and postgres run; with it on, as
-      # keisi-stage-per-app-users, postgres-per-app-users and rustfs run.
+      # keisi-ship-hub, keisi-hub, egress, staging-access, keisi-stage and
+      # postgres run; with it on, as egress-per-app-users,
+      # keisi-ship-hub-per-app-users, keisi-stage-per-app-users,
+      # postgres-per-app-users and rustfs run.
       checks = forAllSystems (pkgs: {
         keisi-ship = import ./tests/keisi-ship.nix { inherit pkgs self sops-nix; };
         keisi-ship-hub = import ./tests/keisi-ship-hub.nix { inherit pkgs self sops-nix; };
+        keisi-ship-hub-per-app-users = import ./tests/keisi-ship-hub-per-app-users.nix { inherit pkgs self sops-nix; };
         keisi-ship-hub-guard = import ./tests/keisi-ship-hub-guard.nix { inherit pkgs self sops-nix nixpkgs; };
         keisi-hub = import ./tests/keisi-hub.nix { inherit pkgs self sops-nix; };
         # services.keisi.egress: enforce and log mode on an iptables and an
