@@ -580,7 +580,7 @@ func TestSilentClose(t *testing.T) {
 // held back is counted.
 func TestRefusalLimit(t *testing.T) {
 	f := newFixture(t, testApps, testNames)
-	const n = limitBurst + 30
+	const n = refusalBurst + 30
 	for i := 0; i < n; i++ {
 		_, _, status := f.connect(t, "alpha", "denied.test:443")
 		if !strings.HasPrefix(status, "403") {
@@ -590,8 +590,8 @@ func TestRefusalLimit(t *testing.T) {
 	// Every refusal is answered; only the burst is logged.
 	time.Sleep(200 * time.Millisecond)
 	got := strings.Count(f.logs.String(), "target=denied.test:443")
-	if got < limitBurst || got > limitBurst+3 {
-		t.Errorf("%d refusal lines for %d refusals, want about %d", got, n, limitBurst)
+	if got < refusalBurst || got > refusalBurst+3 {
+		t.Errorf("%d refusal lines for %d refusals, want about %d", got, n, refusalBurst)
 	}
 	// beta has its own budget.
 	f.connect(t, "beta", "denied.test:443")
@@ -612,14 +612,58 @@ func TestRefusalLimit(t *testing.T) {
 	// Once tokens are back, the next refusal line carries the count.
 	time.Sleep(time.Second)
 	f.connect(t, "alpha", "other.test:443")
-	f.logs.waitLog(t, "app=alpha", "target=other.test:443", "suppressed=")
+	f.logs.waitLog(t, "app=alpha", "target=other.test:443", "suppressed=", "suppressed_targets=denied.test:443")
+}
+
+// An app looping connect/close on its forward cannot log at loopback
+// speed: allowed forward lines have a (generous) limit of their own.
+func TestForwardLimit(t *testing.T) {
+	echo := echoServer(t)
+	cfg := fmt.Sprintf(`{
+		"proxyPort": 3128, "maxConnsPerApp": 4096, "handshakeTimeoutSeconds": 2,
+		"dialTimeoutSeconds": 2, "idleTimeoutSeconds": 5,
+		"apps": [{"name": "mailer", "address": "127.0.10.9", "mode": "enforce", "allow": [],
+		 "privateNetworks": [], "forwards": [{"port": 1025, "target": %q}]}]}`, echo)
+	f := newFixture(t, cfg, nil)
+	fwd := f.srv.Addr("mailer", 1025).String()
+	const n = forwardBurst + 300
+	start := time.Now()
+	for i := 0; i < n; i++ {
+		c, err := net.Dial("tcp", fwd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Close()
+	}
+	elapsed := time.Since(start)
+	time.Sleep(500 * time.Millisecond)
+	got := strings.Count(f.logs.String(), "kind=forward")
+	max := forwardBurst + int((elapsed+500*time.Millisecond).Seconds()*forwardRate) + 5
+	if got < forwardBurst || got > max || got >= n {
+		t.Errorf("%d forward lines for %d connections in %v, want %d to %d", got, n, elapsed, forwardBurst, max)
+	}
+	// A refusal is not held back by the forwards' flood: separate budgets.
+	c, _, status := f.connect(t, "mailer", "denied.test:443")
+	c.Close()
+	if !strings.HasPrefix(status, "403") {
+		t.Fatal(status)
+	}
+	f.logs.waitLog(t, "app=mailer", "target=denied.test:443", "decision=refused")
+	// Once tokens are back, the next forward line carries the count.
+	time.Sleep(200 * time.Millisecond)
+	c, err := net.Dial("tcp", fwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	f.logs.waitLog(t, "app=mailer", "kind=forward", "suppressed=", "suppressed_targets="+echo)
 }
 
 // Log mode's would-refuse lines for connections that went through are
 // what a rollout is read from: never limited.
 func TestWouldRefuseNotLimited(t *testing.T) {
 	f := newFixture(t, testApps, testNames)
-	const n = limitBurst + 10
+	const n = refusalBurst + 10
 	for i := 0; i < n; i++ {
 		if _, err := f.get("gamma", "denied.test"); err != nil {
 			t.Fatal(err)
@@ -638,31 +682,54 @@ func TestWouldRefuseNotLimited(t *testing.T) {
 }
 
 func TestLimiterSummary(t *testing.T) {
-	var l limiter
+	l := newLimiter(refusalBurst, refusalRate)
 	now := time.Unix(1000, 0)
-	for i := 0; i < limitBurst; i++ {
-		if _, ok := l.allow(now); !ok {
+	for i := 0; i < refusalBurst; i++ {
+		if _, ok := l.allow(now, "x"); !ok {
 			t.Fatalf("line %d held back inside the burst", i)
 		}
 	}
-	for i := 0; i < 7; i++ {
-		if _, ok := l.allow(now); ok {
+	// 9 lines held back, 8 distinct targets: the first four and the last
+	// are kept, each once.
+	for _, target := range []string{"t0", "t1", "t0", "t2", "t3", "t4", "t5", "t6", "t7"} {
+		if _, ok := l.allow(now, target); ok {
 			t.Fatal("past the burst, a line went through")
 		}
 	}
-	if n := l.quietFor(now.Add(5*time.Second), 10*time.Second); n != 0 {
-		t.Errorf("summary after 5 s: %d, want none yet", n)
+	if h := l.quietFor(now.Add(5*time.Second), 10*time.Second); h.N != 0 {
+		t.Errorf("summary after 5 s: %+v, want none yet", h)
 	}
-	if n := l.quietFor(now.Add(11*time.Second), 10*time.Second); n != 7 {
-		t.Errorf("summary after 11 s: %d, want 7", n)
+	h := l.quietFor(now.Add(11*time.Second), 10*time.Second)
+	if h.N != 9 || strings.Join(h.Targets, ",") != "t0,t1,t2,t3,t7" {
+		t.Errorf("summary after 11 s: %+v, want 9 lines, t0,t1,t2,t3,t7", h)
 	}
-	if n := l.quietFor(now.Add(30*time.Second), 10*time.Second); n != 0 {
-		t.Errorf("a second summary: %d", n)
+	if h := l.quietFor(now.Add(30*time.Second), 10*time.Second); h.N != 0 {
+		t.Errorf("a second summary: %+v", h)
 	}
 	// 2 s later, 10 tokens are back.
-	if n, ok := l.allow(now.Add(13 * time.Second)); !ok || n != 0 {
-		t.Errorf("after refilling: %d %v", n, ok)
+	if h, ok := l.allow(now.Add(13*time.Second), "x"); !ok || h.N != 0 {
+		t.Errorf("after refilling: %+v %v", h, ok)
 	}
+	// Held back, then let through: the line carries what was held.
+	l2 := newLimiter(1, 1)
+	l2.allow(now, "a")
+	l2.allow(now, "denied.example:443")
+	if h, ok := l2.allow(now.Add(2*time.Second), "b"); !ok || h.N != 1 || len(h.Targets) != 1 || h.Targets[0] != "denied.example:443" {
+		t.Errorf("next line: %+v %v", h, ok)
+	}
+}
+
+// The summary line names what was held back.
+func TestSummaryLine(t *testing.T) {
+	f := newFixture(t, testApps, testNames)
+	for i := 0; i < refusalBurst+20; i++ {
+		c, _, _ := f.connect(t, "beta", "denied.test:443")
+		c.Close()
+	}
+	time.Sleep(200 * time.Millisecond)
+	f.srv.flushSuppressed(time.Now().Add(time.Minute))
+	f.logs.waitLog(t, "app=beta", "decision=suppressed", "reason=\"refused and failed lines held back by the per-app limit\"",
+		"suppressed=", "suppressed_targets=denied.test:443")
 }
 
 // Socket activation: the listeners systemd passes must be exactly the

@@ -199,11 +199,29 @@ func (s *Server) Serve(ctx context.Context) {
 
 func (s *Server) flushSuppressed(now time.Time) {
 	for _, a := range s.apps {
-		if n := a.refusals.quietFor(now, 10*time.Second); n > 0 {
-			s.opt.Log.Warn("egress", "app", a.Name, "mode", a.Mode(), "decision", "suppressed",
-				"reason", "refusal lines held back by the per-app limit", "suppressed", n)
+		for _, b := range []struct {
+			l    *limiter
+			what string
+		}{{&a.refusals, "refused and failed"}, {&a.fwdLines, "allowed forward"}} {
+			if h := b.l.quietFor(now, 10*time.Second); h.N > 0 {
+				attrs := append([]any{"app", a.Name, "mode", a.Mode(), "decision", "suppressed",
+					"reason", b.what + " lines held back by the per-app limit"}, heldAttrs(h)...)
+				s.opt.Log.Warn("egress", attrs...)
+			}
 		}
 	}
+}
+
+// heldAttrs are the log attributes for what a limiter held back.
+func heldAttrs(h Held) []any {
+	if h.N == 0 {
+		return nil
+	}
+	attrs := []any{"suppressed", h.N}
+	if len(h.Targets) > 0 {
+		attrs = append(attrs, "suppressed_targets", strings.Join(h.Targets, ","))
+	}
+	return attrs
 }
 
 func (s *Server) accept(ctx context.Context, l *listener) {
@@ -228,12 +246,9 @@ func (s *Server) accept(ctx context.Context, l *listener) {
 		default:
 			// The app has MaxConnsPerApp connections open already.
 			c.Close()
-			if n, ok := a.refusals.allow(time.Now()); ok {
-				attrs := []any{"app", a.Name, "mode", a.Mode(), "decision", "refused",
-					"reason", "too many connections", "limit", s.cfg.MaxConnsPerApp}
-				if n > 0 {
-					attrs = append(attrs, "suppressed", n)
-				}
+			if h, ok := a.refusals.allow(time.Now(), ""); ok {
+				attrs := append([]any{"app", a.Name, "mode", a.Mode(), "decision", "refused",
+					"reason", "too many connections", "limit", s.cfg.MaxConnsPerApp}, heldAttrs(h)...)
 				s.opt.Log.Warn("egress", attrs...)
 			}
 			continue
@@ -282,20 +297,28 @@ func (s *Server) logEvent(e *event) {
 	if e.silent {
 		return
 	}
-	// Connections that reached an upstream are always logged: allowed
-	// ones, and log mode's would-refuse ones that went through (the lines
-	// a rollout is read from). Everything else (refused, unreadable,
-	// failed) is what an app can produce as fast as it can connect, so it
-	// goes through the app's limiter; what is held back is counted on the
-	// next line, or in a summary.
-	tunneled := e.err == "" && (e.decision == "allowed" || (e.decision == "would-refuse" && e.remote != ""))
-	var suppressed int
-	if !tunneled {
-		n, ok := e.app.refusals.allow(time.Now())
-		if !ok {
+	// CONNECTs that reached an upstream are always logged: allowed ones,
+	// and log mode's would-refuse ones that went through (the lines a
+	// rollout is read from). Allowed forwards go through the app's
+	// generous forward limiter, everything else (refused, unreadable,
+	// failed) through its refusal limiter: an app can make those as fast
+	// as it can connect. What is held back is counted, with some of its
+	// targets, on the next line, or in a summary (limit.go).
+	ok := e.err == "" && (e.decision == "allowed" || (e.decision == "would-refuse" && e.remote != ""))
+	var lim *limiter
+	switch {
+	case ok && e.kind == "forward":
+		lim = &e.app.fwdLines
+	case !ok:
+		lim = &e.app.refusals
+	}
+	var held Held
+	if lim != nil {
+		h, pass := lim.allow(time.Now(), e.target)
+		if !pass {
 			return
 		}
-		suppressed = n
+		held = h
 	}
 	attrs := []slog.Attr{
 		slog.String("app", e.app.Name),
@@ -317,8 +340,11 @@ func (s *Server) logEvent(e *event) {
 		slog.Int64("bytes_up", e.up),
 		slog.Int64("bytes_down", e.down),
 		slog.Int64("duration_ms", time.Since(e.start).Milliseconds()))
-	if suppressed > 0 {
-		attrs = append(attrs, slog.Int("suppressed", suppressed))
+	if held.N > 0 {
+		attrs = append(attrs, slog.Int("suppressed", held.N))
+		if len(held.Targets) > 0 {
+			attrs = append(attrs, slog.String("suppressed_targets", strings.Join(held.Targets, ",")))
+		}
 	}
 	s.opt.Log.LogAttrs(context.Background(), slog.LevelInfo, "egress", attrs...)
 }

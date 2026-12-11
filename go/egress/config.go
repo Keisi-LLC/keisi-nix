@@ -69,7 +69,8 @@ type App struct {
 	forwards []forward
 
 	sem      chan struct{} // MaxConnsPerApp slots
-	refusals limiter       // lines other than "allowed"
+	refusals limiter       // refused and failed lines (limit.go)
+	fwdLines limiter       // allowed forward lines (limit.go)
 }
 
 type forward struct {
@@ -169,7 +170,9 @@ func (c *Config) Check() ([]*App, error) {
 			return nil, fmt.Errorf("app %s listed twice", ac.Name)
 		}
 		names[ac.Name] = true
-		a := &App{Name: ac.Name, allow: map[string]bool{}}
+		a := &App{Name: ac.Name, allow: map[string]bool{},
+			refusals: newLimiter(refusalBurst, refusalRate),
+			fwdLines: newLimiter(forwardBurst, forwardRate)}
 		addr, err := netip.ParseAddr(ac.Address)
 		if err != nil || !addr.Is4() || addr.IsUnspecified() {
 			return nil, fmt.Errorf("app %s: address %q is not an IPv4 address", ac.Name, ac.Address)
