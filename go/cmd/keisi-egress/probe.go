@@ -20,8 +20,10 @@ import (
 // never runs believing it is confined when it is not:
 //
 //   - the app's own proxy port can be connected to (keisi-egress.socket
-//     holds it), and, in enforce, a datagram to its own address can be
-//     sent: the filter lets the app's own address through;
+//     holds it): the filter lets the app's own address through, so a
+//     refusal below is not a sandbox that refuses everything. (Not a
+//     datagram: the nftables guard refuses UDP to 127.0.10.0/24, with
+//     EPERM too.)
 //   - in enforce, a datagram to 127.0.0.1 is refused with EPERM: the
 //     cgroup's IP filter (IPAddressDeny=any) is in force. Any other result,
 //     success included, fails;
@@ -51,9 +53,6 @@ func probe(args []string) error {
 	}
 	c.Close()
 	if enforce {
-		if err := sendUDP(netip.AddrPortFrom(addr, 9).String()); err != nil {
-			return fmt.Errorf("app@%s cannot send to its own address %s: %v", app, addr, err)
-		}
 		err := sendUDP("127.0.0.1:9")
 		switch {
 		case err == nil:
