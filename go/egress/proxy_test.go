@@ -225,7 +225,8 @@ var testNames = fakeResolver{
 	"denied.test":  {netip.MustParseAddr("127.0.0.1")},
 	// beta may not reach loopback; other.test also has a "public" address
 	// it may reach (the test dialer sends every :443 to the upstream).
-	"other.test": {netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("1.1.1.1")},
+	// (as Go's resolver returns /etc/hosts entries: IPv4-mapped)
+	"other.test": {netip.MustParseAddr("::ffff:127.0.0.1"), netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("::ffff:1.1.1.1")},
 }
 
 func TestEnforce(t *testing.T) {
@@ -280,6 +281,10 @@ func TestPrivateAddresses(t *testing.T) {
 		t.Fatalf("beta allowed.test: err %v, want Forbidden", err)
 	}
 	f.logs.waitLog(t, "app=beta", "target=allowed.test:443", "decision=refused", "resolves only to non-public addresses: 127.0.0.1 (loopback)")
+	if _, err := f.get("beta", "other.test"); err != nil {
+		t.Fatalf("beta other.test: %v", err)
+	}
+	f.logs.waitLog(t, "app=beta", "target=other.test:443", "decision=allowed", "remote=127.0.0.1:") // the test dialer's upstream
 
 	// other.test has public and private addresses: only the public one
 	// is dialled.
@@ -292,7 +297,7 @@ func TestPrivateAddresses(t *testing.T) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(f.dials) != 1 || f.dials[0] != "1.1.1.1:443" {
+	if len(f.dials) != 1 || f.dials[0] != "1.1.1.1:443" { // unmapped, and not 127.0.0.1 or 192.0.2.1
 		t.Errorf("dialled %v, want only 1.1.1.1:443", f.dials)
 	}
 }

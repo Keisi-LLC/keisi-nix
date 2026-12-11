@@ -308,7 +308,12 @@ func (s *Server) handleConnect(ctx context.Context, a *App, c net.Conn) {
 	// could answer differently).
 	var ok []netip.Addr
 	var bad []string
-	for _, ip := range addrs {
+	for i, ip := range addrs {
+		// Go's resolver gives IPv4 addresses from /etc/hosts as
+		// IPv4-mapped IPv6 (::ffff:a.b.c.d): judge, dial and log them as
+		// the IPv4 addresses they are.
+		ip = ip.Unmap()
+		addrs[i] = ip
 		if fine, why := a.MayDial(ip); fine {
 			ok = append(ok, ip)
 		} else {
