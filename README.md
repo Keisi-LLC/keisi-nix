@@ -511,7 +511,8 @@ services.keisi.dataWriters.purse = [ "litestream" ];   # only if something else 
   reaches each `/run/apps/<app>` socket (the second listener's too), and
   `/var/lib/apps` is made inaccessible to it, so the group gives it no
   app's data. It can still read the files in `/run/apps/<app>`, which hold
-  only the sockets.
+  only the sockets, and any file in `/etc/apps` given to an app's group
+  (`root:app-<app>`, 0640): every app's, since it is in every group.
 - **The switch.** Turning it on (or off) starts every deployed app, also
   one that was stopped on purpose. On
   its first start as a new user, systemd changes the owner of everything
@@ -537,15 +538,24 @@ services.keisi.dataWriters.purse = [ "litestream" ];   # only if something else 
   what the app owns there and the group can already read is made
   group-writable, as the app, so a Litestream directory left from `apps`
   needs no manual step; what has no group permission at all (a 0600
-  `pg_dump`, a 0700 directory) stays private. Run such a unit with
+  `pg_dump`, a 0700 directory) stays private. So does the database
+  keisi-stage-load or -reset puts in place: it is 0600, and the writer
+  cannot open it until the app's user makes it group-readable (`chmod
+  g+r`; the next start shares it). A writer must fail loudly when it cannot
+  open the database, never carry on quietly (keisi-infra's do). Run such a unit with
   `UMask=0007`, and restart it once after it is first added to the group.
+  The group gives the writer more than the data: `/run/apps/<app>` and the
+  app's sockets in it (0770), so it can talk to the app directly, behind
+  Caddy and its gates (`restrictedClients`, Mailpit's password), to an
+  app that trusts the forwarding headers it is sent
+  (`APP_TRUSTED_PROXY=true`); and any `root:app-<app>` 0640 file in
+  `/etc/apps`.
   **One writer per app** (`litestream-<app>`; a user listed for two apps is
   refused): a writer follows what the app plants in its directory (its
   database replaced by a symlink into another app's), so a user in two
   apps' groups joins them. A writer should not follow symlinks where it can
   avoid it, and writes its output (replicas, snapshots) outside the app's
   directory.
-
 - **With egress** (`services.keisi.egress`). Nothing changes there: its
   identity is the cgroup and the address. An app in enforce mode gets its
   own `/run` with `/run/apps/<app>` bound in, still `app-<app>`'s, so

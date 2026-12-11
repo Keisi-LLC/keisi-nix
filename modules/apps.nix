@@ -318,7 +318,19 @@ in
         directory) is left private. That covers the database the app
         created on its first start (0640), and a Litestream directory
         carried over from when Litestream ran as `apps` (0750, 0640): no
-        manual step.
+        manual step. It does not cover a database keisi-stage-load or
+        keisi-stage-reset put in place: that one is 0600 (made under umask
+        077), so it stays private and the writer cannot open it until the
+        app's user makes it group-readable (`chmod g+r`; the next start then
+        shares it). A writer must therefore fail loudly when it cannot open
+        the database, never carry on quietly (keisi-infra's do).
+
+        Joining app-<app> gives the writer all that group has, not only
+        the data directory: /run/apps/<app> and the app's sockets in it
+        (0770), so it can talk to the app directly, behind Caddy and its
+        gates (restrictedClients, Mailpit's password), to an app that
+        trusts the forwarding headers it is sent (APP_TRUSTED_PROXY=true);
+        and any file in /etc/apps made root:app-<app>, 0640.
 
         A user's unit must be restarted to pick up a group it was just given
         (a switch that also changes the unit does so). Run such units with
@@ -664,7 +676,11 @@ in
     # group-writable (directories the group can enter: also setgid); what
     # has no group permission stays private. Before: what was carried over
     # (from a Litestream that ran as `apps`, chowned to app-<app> but
-    # 0750/0640) and a database keisi-stage or a restore put in place.
+    # 0750/0640), and a database put in place by hand that is already
+    # group-readable. Not a database keisi-stage-load or -reset put in place:
+    # it is 0600 (mktemp, under umask 077), so it stays private from the
+    # writers until the app's user makes it group-readable; the writer's
+    # own tooling must refuse loudly meanwhile (see the option).
     # After: the database the app made on its first start (SQLite makes it
     # 0644, less the UMask: 0640). A file another user owns is left alone;
     # that user's UMask decides. The `-`: a failure is logged, never fails
