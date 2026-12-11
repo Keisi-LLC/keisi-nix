@@ -62,7 +62,8 @@
       # keisi-ship-hub, keisi-hub, egress, staging-access, keisi-stage,
       # postgres and rustfs run; with it on, as egress-per-app-users,
       # keisi-ship-hub-per-app-users, keisi-stage-per-app-users,
-      # postgres-per-app-users and rustfs-per-app-users run.
+      # postgres-per-app-users and rustfs-per-app-users run, and
+      # per-app-users-guard checks the option's refusals (evaluation only).
       checks = forAllSystems (pkgs: {
         keisi-ship = import ./tests/keisi-ship.nix { inherit pkgs self sops-nix; };
         keisi-ship-hub = import ./tests/keisi-ship-hub.nix { inherit pkgs self sops-nix; };
@@ -83,6 +84,9 @@
         rustfs = import ./tests/rustfs.nix { inherit pkgs self sops-nix; };
         rustfs-per-app-users = import ./tests/rustfs.nix { inherit pkgs self sops-nix; perAppUsers = true; };
         per-app-users = import ./tests/per-app-users.nix { inherit pkgs self sops-nix; };
+        # services.keisi.perAppUsers and dataWriters: their refusals, the box
+        # without the option, the env-file lock step (evaluation; no VM).
+        per-app-users-guard = import ./tests/per-app-users-guard.nix { inherit pkgs self sops-nix nixpkgs; };
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixpkgs-fmt);
