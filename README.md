@@ -643,22 +643,32 @@ app@citadel ──CONNECT──► 127.0.10.1:3128 ──► keisi-egress ──
   its runtime directory across restarts, `RuntimeDirectoryPreserve`, so the
   bind mount keeps showing the live socket), and the app's `runPaths`,
   read-only. A daemon that restarts does not come back into it. `/nix/var`
-  is hidden the same way: nix-daemon would fetch any URL for it. Env files
+  is hidden the same way: nix-daemon would fetch any URL for it. The app
+  also gets a PID namespace and `/proc` of its own (`PrivatePIDs`):
+  otherwise `/proc/<pid>/root` of any process with the same uid (another
+  app, with the shared `apps` user) would lead back into the full `/run`.
+  The app is PID 1 there, so it must handle SIGTERM (Go:
+  `signal.NotifyContext`); one that does not exits with status 2 on stop
+  instead of by the signal (keisi-deploy resets a failed state before each
+  restart, so deploys are not affected). If PostgreSQL's `/run/postgresql`
+  is missing, the bind fails and the app does not start (it fails closed;
+  it is ordered after PostgreSQL). Env files
   (`EnvironmentFile`) are read by systemd before the sandbox and need
   nothing. An app that reads something else under `/run` at run time (a sops
   secret by path, say) needs it in `runPaths`; log mode does not show this,
   so check before switching to enforce.
-- **No binding.** Every listed app, in log and in enforce mode, gets
-  `SocketBindDeny=any`: it cannot `bind()` any IP address or port (cgroup
-  bind hooks). Apps listen on unix sockets, which are not affected. So no
-  listed app can take another app's proxy address.
+- **No binding.** Every listed app gets `SocketBindDeny` (cgroup bind
+  hooks): in enforce mode `any`, no `bind()` of any IP address or port; in
+  log mode TCP only, so that UDP clients that bind explicitly (HTTP/3, say)
+  work as before. Apps listen on unix sockets, which are not affected. So no
+  listed app can take another app's proxy address or forward.
 - **The probe.** Before an app in enforce mode starts, `keisi-egress probe`
   runs as the app, in its sandbox: a datagram to `127.0.0.1` and a `bind()` of
   its own proxy port must both fail with `EPERM` (the IP and bind filters are
   in force; `EADDRINUSE` would mean no bind filter), and a connection to its
   own proxy port must succeed (so the refusals are the filters, not a broken
   sandbox). Anything else, and the app does not start. In log mode the probe
-  only warns.
+  only warns (it checks the TCP bind denial and the connection).
 - **keisi-egress** (one service, `DynamicUser`, no capabilities). systemd
   holds every app's proxy port and forwards for good (`keisi-egress.socket`,
   socket activation): they stay bound while keisi-egress restarts or is
@@ -696,22 +706,33 @@ app@citadel ──CONNECT──► 127.0.10.1:3128 ──► keisi-egress ──
     cgroup, so the table is rebuilt in one transaction, under a lock: at
     each start of an egress app (as root, before its process), at boot, on
     switch, and after `nftables.service` reloads or restarts (which, with
-    `flushRuleset`, deletes every table).
+    `flushRuleset`, deletes every table). Rebuilds take a lock that only
+    root can open (`/var/lib/keisi-egress-nft/lock`), so no app can stall
+    them, and go on without it after 10 s; `keisi-egress-nft` times out
+    after 60 s, so it never hangs a boot or a switch.
 
   An app in enforce mode does not start unless the guard is in place.
 - **Logs.** keisi-egress writes one line per connection. Connections that
   reached an upstream are always logged: allowed ones, and log mode's
-  `would-refuse` ones that went through (what a rollout is read from).
-  Refusals, failures and lines about connections that could not even be
-  read are limited per app (a burst of 50, then 5 a second); what is
-  dropped is counted, and the count appears as `suppressed=<n>` on the next
-  such line for that app, or on a `decision=suppressed` line once the app
-  has been quiet for 10 s. A connection that sends nothing and
-  closes (a port check) is not logged. journald's own rate limit stays on
-  (not `LogRateLimitIntervalSec=0`): it is the box-wide backstop, and
-  allowed lines, which are not limited, can be made cheaply in bulk. The
-  per-app limit keeps refusals well below it, so one app's noise does not
-  make journald drop another app's lines.
+  `would-refuse` ones that went through (what a rollout is read from); each
+  needs a real upstream and TLS handshake. Allowed forward connections need
+  only a local service that accepts, so they are limited per app, generously
+  (a burst of 200, then 50 a second). Refusals, failures and lines about
+  connections that could not even be read are limited per app (a burst of
+  50, then 5 a second). What is dropped is counted, with up to five of its
+  targets (the first ones and the latest), and appears as `suppressed=<n>
+  suppressed_targets=…` on the next such line for that app, or on a
+  `decision=suppressed` line once the app has been quiet for 10 s. A
+  connection that sends nothing and closes (a port check) is not logged.
+  journald's own rate limit stays on (not `LogRateLimitIntervalSec=0`): it
+  is the box-wide backstop. Note that it applies to the whole of
+  keisi-egress's output, not per app (journald's default: 10,000 lines in
+  30 s per service). The per-app limits keep any one app's refusals and
+  forwards to at most 55 lines a second after their bursts, well under
+  that; but enough apps at their limits together, or an app making
+  allowed CONNECTs in bulk (which needs upstreams that answer), can still
+  push keisi-egress past it, and journald then drops lines of every app
+  alike (and says how many).
 - **Users.** The identity is the cgroup and the address, never the Unix
   user, so this works with the shared `apps` user and with a user per app.
 
@@ -766,16 +787,21 @@ reaching anyone who can read from an allowed destination:
   relay accepts. On the staging box Mailpit holds everything that is not on
   its own allowlist. In production, the mail API is an open channel.
 - **Other apps.** With the shared `apps` user, an app can reach other apps'
-  files and environments, so it can hand data to an app in log mode, one
+  files (`/var/lib/apps`), so it can hand data to an app in log mode, one
   not listed, or one with a wider list. (An app in enforce mode no longer
-  sees the others' sockets under `/run/apps`.) The full benefit needs every
-  app on the box in enforce mode, and per-app users.
+  sees the others' sockets under `/run/apps` or their processes.) The full
+  benefit needs every app on the box in enforce mode, and per-app users
+  (`services.keisi.perAppUsers`, keisi-nix #14).
 - **What is still reachable without IP.** PostgreSQL's socket, for an app
   with a database (and PostgreSQL can be made to connect out, by a superuser
   only; the app's role is not one), `runPaths`, and abstract-namespace unix
   sockets, which are not files and which a mount namespace does not hide
   (only a network namespace would). A local service listening on an
-  abstract socket that fetches URLs for its clients would be a way out.
+  abstract socket that fetches URLs for its clients would be a way out. On
+  the VM test's box (base + apps + PostgreSQL + Caddy) the only abstract
+  socket is systemd-udevd's own datagram socket, for its workers, and the
+  test checks there is no abstract stream listener; on a real box, check
+  with `ss -xlpH | grep ' @'`.
 - **An app not listed can take an unused address.** `SocketBindDeny` is on
   listed apps only (unlisted apps are not changed at all), and systemd binds
   only the addresses in use. So an unlisted app could bind an address in
