@@ -1,9 +1,14 @@
-{ pkgs, self, sops-nix }:
+{ pkgs, self, sops-nix, perAppUsers ? false }:
 
 # NixOS VM test of keisi.stagingCopy (modules/staging-copy.nix):
 # keisi-stage-load, keisi-stage-reset and the expiry timer.
 #
 #   nix build .#checks.x86_64-linux.keisi-stage -L
+#   nix build .#checks.x86_64-linux.keisi-stage-per-app-users -L
+#
+# The second is the same test with services.keisi.perAppUsers: the app runs
+# as app-demo, and so do keisi-stage's own steps and the sandboxed scrub,
+# which then also sees no other user's processes.
 #
 # The app is a fake (Python) installed by the real keisi-deploy. It serves
 # /healthz and /state (which database it is on: its meta name and how many
@@ -62,13 +67,32 @@ let
         unit = "/run/systemd/system/app@demo.service"
         masked = os.path.islink(unit) and os.readlink(unit) == "/dev/null"
         hidden = ",".join(d for d in ["/var/lib/apps", "/run/apps", "/etc/apps"] if not os.access(d, os.R_OK))
-        con.execute("CREATE TABLE IF NOT EXISTS scrubbed(uid INTEGER, nets TEXT, staging TEXT, env TEXT, db TEXT, path TEXT, masked INTEGER, marker INTEGER, hidden TEXT)")
-        con.execute("INSERT INTO scrubbed VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (
+        # how many processes of other users it can see in /proc
+        others = 0
+        for p in os.listdir("/proc"):
+            try:
+                others += p.isdigit() and os.stat("/proc/" + p).st_uid != os.getuid()
+            except OSError:
+                pass
+        con.execute("CREATE TABLE IF NOT EXISTS scrubbed(uid INTEGER, nets TEXT, staging TEXT, env TEXT, db TEXT, path TEXT, masked INTEGER, marker INTEGER, hidden TEXT, others INTEGER)")
+        con.execute("INSERT INTO scrubbed VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (
             os.getuid(), ",".join(sorted(os.listdir("/sys/class/net"))),
             staging, os.environ.get("APP_ENV", ""), os.environ.get("APP_DB", ""), path,
-            int(masked), int(os.path.exists(MARKER)), hidden))
+            int(masked), int(os.path.exists(MARKER)), hidden, others))
         con.commit()
         con.close()
+        # "scrub-linger": leave a process behind, in a session of its own,
+        # that could change w/ after the scrub has said it is done.
+        if ctl("scrub-linger"):
+            r, w = os.pipe()
+            if os.fork() == 0:
+                os.setsid()
+                print("demo: lingering", file=sys.stderr, flush=True)
+                os.write(w, b"x")
+                time.sleep(300)
+                os._exit(0)
+            os.read(r, 1)
+        plant_symlink(path, "scrub-symlink")
         # (c) the acknowledgement, last on stdout; "scrub-ack" breaks it
         ack = ctl("scrub-ack")
         print("demo: scrubbed")
@@ -88,6 +112,19 @@ let
             print("staging-scrub: ok")
         # "none": no acknowledgement at all
 
+    def plant_symlink(path, name):
+        # "scrub-symlink" / "seed-symlink" <rel>: move the database to <rel>
+        # under its own directory and leave at its path a symlink to
+        # /proc/self/cwd/<rel>. In the sandbox (working directory: that
+        # directory) it is the database; to root (working directory /) it is
+        # /<rel>.
+        rel = ctl(name)
+        if rel:
+            d = os.path.dirname(path)
+            os.makedirs(os.path.join(d, os.path.dirname(rel)), exist_ok=True)
+            os.rename(path, os.path.join(d, rel))
+            os.symlink("/proc/self/cwd/" + rel, path)
+
     def seed(path):
         if os.path.exists(path):
             print("demo: staging-seed: %s exists" % path, file=sys.stderr)
@@ -98,6 +135,7 @@ let
         con.executescript(SCHEMA + "INSERT INTO meta VALUES ('seed'); INSERT INTO people VALUES ('Test Person');")
         con.commit()
         con.close()
+        plant_symlink(path, "seed-symlink")
 
     def serve():
         con = sqlite3.connect(os.environ["APP_DB"], check_same_thread=False)
@@ -167,7 +205,7 @@ let
     fakeSource);
 in
 pkgs.testers.runNixOSTest {
-  name = "keisi-stage";
+  name = if perAppUsers then "keisi-stage-per-app-users" else "keisi-stage";
 
   nodes.box = { lib, ... }: {
     imports = [
@@ -185,6 +223,7 @@ pkgs.testers.runNixOSTest {
     services.tailscale.enable = lib.mkForce false;
     services.keisi = {
       enable = true;
+      inherit perAppUsers;
       env = "prod";
       wildcardDomain = "staging.keisi.test";
       wildcardTls = "issuer internal";
@@ -219,7 +258,9 @@ pkgs.testers.runNixOSTest {
 
     MARKER = "/var/lib/keisi-staging/prodcopy-demo"
     DATA = "/var/lib/apps/demo"
-    APPS_UID = box.succeed("id -u apps").strip()
+    # The user the app, and keisi-stage's work on its data, run as.
+    APP_USER = "${if perAppUsers then "app-demo" else "apps"}"
+    APP_UID = box.succeed(f"id -u {APP_USER}").strip()
 
     def state():
         return json.loads(box.succeed("curl -sf --unix-socket /run/apps/demo/app.sock http://localhost/state"))
@@ -345,7 +386,7 @@ pkgs.testers.runNixOSTest {
     with subtest("happy path: over ssh as deploy, with sudo"):
         # leftovers of a load that was killed are cleared first
         box.succeed("install -d -m 0700 /var/lib/keisi-stage/load-demo.killed/w")
-        box.succeed(f"sudo -u apps touch {DATA}/.stage-incoming.killed")
+        box.succeed(f"sudo -u {APP_USER} touch {DATA}/.stage-incoming.killed")
         status, out = load("/root/p1.db", via_ssh=True)
         assert status == 0, (status, out)
         assert "upload verified" in out and "healthy on the production copy" in out, out
@@ -357,13 +398,16 @@ pkgs.testers.runNixOSTest {
         expires = datetime.strptime(m["expires"], "%Y-%m-%dT%H:%M:%SZ")
         assert (expires - loaded).total_seconds() == 3 * 86400, m
         assert box.succeed(f"stat -c '%U %a' {MARKER}").strip() == "root 644"
-        # scrubbed as apps, with no network but loopback, APP_STAGING=1,
+        # scrubbed as APP_USER, with no network but loopback, APP_STAGING=1,
         # the app's APP_ENV, APP_DB pointing at the copy, the app masked and
         # the marker already there, the copy still in the root-only
         # directory (bound in, not under /var/lib/apps), the other apps'
         # data, sockets and env files out of sight
         row = box.succeed(f"sqlite3 -separator ' ' {DATA}/demo.db 'SELECT uid, nets, staging, env, db, path, masked, marker, hidden FROM scrubbed'").strip()
-        assert row == f"{APPS_UID} lo 1 prod /tmp/keisi-stage/demo.db /tmp/keisi-stage/demo.db 1 1 /var/lib/apps,/run/apps,/etc/apps", row
+        assert row == f"{APP_UID} lo 1 prod /tmp/keisi-stage/demo.db /tmp/keisi-stage/demo.db 1 1 /var/lib/apps,/run/apps,/etc/apps", row
+        # perAppUsers: ProtectProc=invisible, so not one process of another user
+        others = int(box.succeed(f"sqlite3 {DATA}/demo.db 'SELECT others FROM scrubbed'").strip())
+        assert (others == 0) if APP_USER != "apps" else (others > 0), others
         # migrated first, with the setting from /etc/apps/demo.env (read by
         # systemd, not by the scrub, which cannot see /etc/apps)
         assert box.succeed(f"sqlite3 {DATA}/demo.db 'SELECT setting FROM migrated'").strip() == "from-env-file"
@@ -377,7 +421,7 @@ pkgs.testers.runNixOSTest {
         never_booted_unscrubbed()
         # the previous (seed) database is kept aside
         assert box.succeed(f"sqlite3 {DATA}/stage-previous/demo.db 'SELECT name FROM meta'").strip() == "seed"
-        assert box.succeed(f"stat -c %U {DATA}/demo.db").strip() == "apps"
+        assert box.succeed(f"stat -c %U {DATA}/demo.db").strip() == APP_USER
         # Caddy (services.keisi.restrictedClients) refuses Forge the copy
         code, body = via_caddy()
         assert code == 403 and "production copy" in body, (code, body)
@@ -518,10 +562,10 @@ pkgs.testers.runNixOSTest {
 
     with subtest("reset: everything derived from the copy goes, then the seed"):
         # what keisi-deploy or the app may have written beside the copy
-        box.succeed(f"sudo -u apps mkdir -p {DATA}/backups {DATA}/uploads")
-        box.succeed(f"sudo -u apps cp {DATA}/demo.db {DATA}/backups/demo-20261205.db")
-        box.succeed(f"sudo -u apps sh -c 'echo prodcopy-1 >{DATA}/uploads/photo'")
-        # from a directory apps cannot enter, as over ssh from deploy's home
+        box.succeed(f"sudo -u {APP_USER} mkdir -p {DATA}/backups {DATA}/uploads")
+        box.succeed(f"sudo -u {APP_USER} cp {DATA}/demo.db {DATA}/backups/demo-20261205.db")
+        box.succeed(f"sudo -u {APP_USER} sh -c 'echo prodcopy-1 >{DATA}/uploads/photo'")
+        # from a directory APP_USER cannot enter, as over ssh from deploy's home
         box.succeed("install -d -m 0700 /root/private && cd /root/private && keisi-stage-reset demo")
         assert state() == {"db": "seed", "people": 1, "tokens": 0, "outbox": 0}, state()
         box.succeed(f"test ! -e {MARKER}")
@@ -592,5 +636,51 @@ pkgs.testers.runNixOSTest {
         box.succeed("systemctl start keisi-stage-expire.service")
         box.succeed(f"test ! -e {MARKER}")
         assert state()["db"] == "seed", state()
+
+    with subtest("a data directory deleted by hand: a reset and a load make it again, the app's"):
+        # app@demo makes it at every start and a reset only empties it, so
+        # this is the by-hand case. With perAppUsers the app cannot make it
+        # (/var/lib/apps is root's, 0711): root does, and gives it to the app.
+        for step in ("reset", "load"):
+            box.succeed(f"systemctl stop app@demo.service && rm -rf {DATA}")
+            if step == "reset":
+                box.succeed("keisi-stage-reset demo")
+                assert state()["db"] == "seed", state()
+            else:
+                status, out = load("/root/p1.db")
+                assert status == 0, (status, out)
+                assert state()["db"] == "prodcopy-1", state()
+            assert box.succeed(f"stat -c '%U %G' {DATA} {DATA}/demo.db").split() == [APP_USER] * 4
+        box.succeed("keisi-stage-reset demo")
+        never_booted_unscrubbed()
+        no_leftovers()
+
+    with subtest("a scrub or seed that leaves a symlink: root reads nothing through it"):
+        # A root-only file, at the path the symlink means to root.
+        box.succeed("install -m 0400 /dev/null /etc/keisi-test/root-only && echo ROOT-ONLY-SECRET >/etc/keisi-test/root-only")
+        assert state()["db"] == "seed", state()
+        ctl("scrub-symlink", "etc/keisi-test/root-only")
+        ctl("scrub-linger", "1")
+        status, out = load("/root/p1.db")
+        ctl("scrub-symlink")
+        ctl("scrub-linger")
+        # Nothing of the scrub's outlived its unit (systemd-run --wait
+        # returns once the unit has stopped and its cgroup is empty).
+        box.fail("pgrep -f staging-scrub")
+        assert status == 1 and "no regular file" in out and "demo: lingering" in out, (status, out)
+        assert state()["db"] == "seed", state()
+        box.succeed(f"test ! -e {MARKER}")
+        nowhere_in_data("ROOT-ONLY-SECRET")
+        nowhere_in_data("prodcopy")
+        no_leftovers()
+        # The same from staging-seed: the reset changes nothing.
+        ctl("seed-symlink", "etc/keisi-test/root-only")
+        status, out = box.execute("keisi-stage-reset demo 2>&1")
+        ctl("seed-symlink")
+        assert status == 1 and "no sound database" in out and "nothing changed" in out, (status, out)
+        assert state()["db"] == "seed", state()
+        nowhere_in_data("ROOT-ONLY-SECRET")
+        no_leftovers()
+        box.succeed("grep -qx ROOT-ONLY-SECRET /etc/keisi-test/root-only")
   '';
 }

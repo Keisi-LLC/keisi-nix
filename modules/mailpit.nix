@@ -17,8 +17,9 @@
 #     bcrypt hash in uiAuth.hashFile), on every path of the UI's host name.
 # The UI is not on a TCP port at all, so nothing on the box can go around
 # Caddy: its socket is in /run/keisi-mailpit (root:keisi-mailpit-ui, 2770),
-# itself 0660, and only Mailpit and Caddy are in that group. The apps (all
-# the `apps` user, running code that agents write) cannot connect to it.
+# itself 0660, and only Mailpit and Caddy are in that group. The apps (the
+# `apps` user, or each its own with services.keisi.perAppUsers, running code
+# that agents write) cannot connect to it.
 # Nor can they reconfigure Caddy: with Mailpit on, Caddy's admin API is a
 # unix socket only Caddy and root can use, not localhost:2019 (apps.nix).
 # Mailpit's own UI auth (--ui-auth-file) is not used: it would ask Forge for

@@ -51,7 +51,7 @@
   sops.secrets."kirkpatrick-env" = {
     key = "env";
     path = "/etc/apps/kirkpatrick.env";
-    mode = "0400"; # systemd reads it before dropping to User=apps
+    mode = "0400"; # systemd reads it as root, before dropping to the app's user
     # Env vars are read once at startup: without this, an edited secret is
     # rewritten on disk and the app keeps running the old environment.
     restartUnits = [ "app@kirkpatrick.service" ];

@@ -54,21 +54,39 @@
       # restricted clients, Mailpit) and of keisi.stagingCopy, and
       # keisi.stagingCopy's refusal to evaluate on a production box (evaluation
       # only), and of services.keisi.postgres with keisi-deploy's pre-swap
-      # pg_dump.
+      # pg_dump, of RustFS, and of services.keisi.perAppUsers (per-app-users:
+      # the switch there and back, what each app can reach, deploys,
+      # Litestream as a data writer).
+      #
+      # With services.keisi.perAppUsers off (the default), as keisi-ship,
+      # keisi-ship-hub, keisi-hub, egress, staging-access, keisi-stage,
+      # postgres and rustfs run; with it on, as egress-per-app-users,
+      # keisi-ship-hub-per-app-users, keisi-stage-per-app-users,
+      # postgres-per-app-users and rustfs-per-app-users run, and
+      # per-app-users-guard checks the option's refusals (evaluation only).
       checks = forAllSystems (pkgs: {
         keisi-ship = import ./tests/keisi-ship.nix { inherit pkgs self sops-nix; };
         keisi-ship-hub = import ./tests/keisi-ship-hub.nix { inherit pkgs self sops-nix; };
+        keisi-ship-hub-per-app-users = import ./tests/keisi-ship-hub-per-app-users.nix { inherit pkgs self sops-nix; };
         keisi-ship-hub-guard = import ./tests/keisi-ship-hub-guard.nix { inherit pkgs self sops-nix nixpkgs; };
         keisi-hub = import ./tests/keisi-hub.nix { inherit pkgs self sops-nix; };
         # services.keisi.egress: enforce and log mode on an iptables and an
         # nftables host (VM), and its evaluation-time checks (no VM).
         egress = import ./tests/egress.nix { inherit pkgs self sops-nix; };
+        egress-per-app-users = import ./tests/egress.nix { inherit pkgs self sops-nix; perAppUsers = true; };
         egress-guard = import ./tests/egress-guard.nix { inherit pkgs self sops-nix nixpkgs; };
         staging-access = import ./tests/staging-access.nix { inherit pkgs self sops-nix; };
         keisi-stage = import ./tests/keisi-stage.nix { inherit pkgs self sops-nix; };
+        keisi-stage-per-app-users = import ./tests/keisi-stage.nix { inherit pkgs self sops-nix; perAppUsers = true; };
         keisi-stage-guard = import ./tests/keisi-stage-guard.nix { inherit pkgs self sops-nix nixpkgs; };
         postgres = import ./tests/postgres.nix { inherit pkgs self sops-nix; };
+        postgres-per-app-users = import ./tests/postgres.nix { inherit pkgs self sops-nix; perAppUsers = true; };
         rustfs = import ./tests/rustfs.nix { inherit pkgs self sops-nix; };
+        rustfs-per-app-users = import ./tests/rustfs.nix { inherit pkgs self sops-nix; perAppUsers = true; };
+        per-app-users = import ./tests/per-app-users.nix { inherit pkgs self sops-nix; };
+        # services.keisi.perAppUsers and dataWriters: their refusals, the box
+        # without the option, the env-file lock step (evaluation; no VM).
+        per-app-users-guard = import ./tests/per-app-users-guard.nix { inherit pkgs self sops-nix nixpkgs; };
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixpkgs-fmt);
