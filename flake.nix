@@ -16,7 +16,7 @@
       # ── Reusable NixOS pieces (imported by box configs) ──────────────────
       nixosModules = {
         base = import ./modules/base.nix; # ssh/firewall/deploy-user/gc/sops age; keisi.tailnetOnly, keisi.healthcheck
-        apps = import ./modules/apps.nix; # the managed app runner (app@ + Caddy) + keisi-ship's `ship` user + Mailpit + opt-in PostgreSQL
+        apps = import ./modules/apps.nix; # the managed app runner (app@ + Caddy) + keisi-ship's `ship` user + Mailpit + opt-in PostgreSQL + opt-in egress allowlists
         hub = import ./modules/hub.nix; # keisi-hub: review and approve ships from a phone (its own host; not with base/apps)
       };
 
