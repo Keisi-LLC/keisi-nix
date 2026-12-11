@@ -1,0 +1,514 @@
+package egress
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"net"
+	"net/http"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Resolver looks up a name's addresses (net.Resolver has this method).
+type Resolver interface {
+	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
+}
+
+// Options are the parts of a Server that tests replace.
+type Options struct {
+	// Resolver: nil is net.DefaultResolver (the box's /etc/hosts and DNS).
+	Resolver Resolver
+	// Dial connects to an upstream; nil is a net.Dialer.
+	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// Listen binds one of the server's addresses; nil is net.Listen.
+	Listen func(network, addr string) (net.Listener, error)
+	// Log receives one record per connection; nil is slog.Default().
+	Log *slog.Logger
+}
+
+// Server is the proxy and the forwards of every configured app.
+type Server struct {
+	cfg  *Config
+	apps []*App
+	opt  Options
+
+	handshake, dial, idle time.Duration
+
+	mu        sync.Mutex
+	listeners []*listener
+}
+
+type listener struct {
+	app     *App
+	forward *forward // nil: the CONNECT proxy
+	ln      net.Listener
+}
+
+// New makes a server for a checked configuration (ParseConfig's apps).
+func New(cfg *Config, apps []*App, opt Options) *Server {
+	if opt.Resolver == nil {
+		opt.Resolver = net.DefaultResolver
+	}
+	if opt.Dial == nil {
+		opt.Dial = (&net.Dialer{}).DialContext
+	}
+	if opt.Listen == nil {
+		opt.Listen = net.Listen
+	}
+	if opt.Log == nil {
+		opt.Log = slog.Default()
+	}
+	return &Server{
+		cfg: cfg, apps: apps, opt: opt,
+		handshake: time.Duration(cfg.HandshakeTimeoutSeconds) * time.Second,
+		dial:      time.Duration(cfg.DialTimeoutSeconds) * time.Second,
+		idle:      time.Duration(cfg.IdleTimeoutSeconds) * time.Second,
+	}
+}
+
+// Listen binds every app's proxy port and forwards. It fails, and binds
+// nothing, if any of them cannot be bound.
+func (s *Server) Listen() error {
+	var ls []*listener
+	bind := func(a *App, f *forward, port int) error {
+		ln, err := s.opt.Listen("tcp4", net.JoinHostPort(a.Addr.String(), strconv.Itoa(port)))
+		if err != nil {
+			for _, l := range ls {
+				l.ln.Close()
+			}
+			return fmt.Errorf("app %s: %w", a.Name, err)
+		}
+		ls = append(ls, &listener{app: a, forward: f, ln: ln})
+		return nil
+	}
+	for _, a := range s.apps {
+		if err := bind(a, nil, s.cfg.ProxyPort); err != nil {
+			return err
+		}
+		for i := range a.forwards {
+			f := &a.forwards[i]
+			if err := bind(a, f, int(f.port)); err != nil {
+				return err
+			}
+		}
+	}
+	s.mu.Lock()
+	s.listeners = ls
+	s.mu.Unlock()
+	return nil
+}
+
+// Addr is where app's proxy (port 0) or forward (its configured port)
+// actually listens, or nil.
+func (s *Server) Addr(app string, port int) net.Addr {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, l := range s.listeners {
+		if l.app.Name != app {
+			continue
+		}
+		if (port == 0 && l.forward == nil) || (l.forward != nil && int(l.forward.port) == port) {
+			return l.ln.Addr()
+		}
+	}
+	return nil
+}
+
+// Serve accepts connections until ctx is done, then closes the listeners.
+// Tunnels that are open then are cut when the process exits.
+func (s *Server) Serve(ctx context.Context) {
+	s.mu.Lock()
+	ls := s.listeners
+	s.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, l := range ls {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.accept(ctx, l)
+		}()
+	}
+	<-ctx.Done()
+	for _, l := range ls {
+		l.ln.Close()
+	}
+	wg.Wait()
+}
+
+func (s *Server) accept(ctx context.Context, l *listener) {
+	backoff := 5 * time.Millisecond
+	for {
+		c, err := l.ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			// Out of file descriptors or the like: wait a little, as
+			// net/http does, rather than spin or give up.
+			s.opt.Log.Warn("accept", "app", l.app.Name, "error", err.Error())
+			time.Sleep(backoff)
+			backoff = min(2*backoff, time.Second)
+			continue
+		}
+		backoff = 5 * time.Millisecond
+		a := l.app
+		select {
+		case a.sem <- struct{}{}:
+		default:
+			// The app has MaxConnsPerApp connections open already.
+			c.Close()
+			if n, ok := a.overCap.allow(time.Now()); ok {
+				s.opt.Log.Warn("egress", "app", a.Name, "mode", a.Mode(), "decision", "refused",
+					"reason", "too many connections", "limit", s.cfg.MaxConnsPerApp, "suppressed", n)
+			}
+			continue
+		}
+		go func() {
+			defer func() { <-a.sem }()
+			defer c.Close()
+			if l.forward != nil {
+				s.handleForward(ctx, a, l.forward, c)
+			} else {
+				s.handleConnect(ctx, a, c)
+			}
+		}()
+	}
+}
+
+// event is one connection's log line.
+type event struct {
+	app      *App
+	kind     string // "connect" or "forward"
+	target   string
+	decision string // "allowed", "refused" or "would-refuse"
+	reasons  []string
+	remote   string
+	err      string
+	up, down int64
+	start    time.Time
+}
+
+// refuse records why a connection is refused (enforce) or would have
+// been (log), and reports whether it must be refused now.
+func (e *event) refuse(reason string) bool {
+	e.reasons = append(e.reasons, reason)
+	if e.app.Enforce {
+		e.decision = "refused"
+		return true
+	}
+	e.decision = "would-refuse"
+	return false
+}
+
+func (s *Server) logEvent(e *event) {
+	attrs := []slog.Attr{
+		slog.String("app", e.app.Name),
+		slog.String("mode", e.app.Mode()),
+		slog.String("kind", e.kind),
+		slog.String("target", e.target),
+		slog.String("decision", e.decision),
+	}
+	if len(e.reasons) > 0 {
+		attrs = append(attrs, slog.String("reason", strings.Join(e.reasons, "; ")))
+	}
+	if e.remote != "" {
+		attrs = append(attrs, slog.String("remote", e.remote))
+	}
+	if e.err != "" {
+		attrs = append(attrs, slog.String("error", e.err))
+	}
+	attrs = append(attrs,
+		slog.Int64("bytes_up", e.up),
+		slog.Int64("bytes_down", e.down),
+		slog.Int64("duration_ms", time.Since(e.start).Milliseconds()))
+	s.opt.Log.LogAttrs(context.Background(), slog.LevelInfo, "egress", attrs...)
+}
+
+// maxRequestHeader bounds the CONNECT request and its headers.
+const maxRequestHeader = 16 << 10
+
+func respond(c net.Conn, code int, msg string) {
+	fmt.Fprintf(c, "HTTP/1.1 %d %s\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s",
+		code, http.StatusText(code), len(msg)+len("keisi-egress: \n"), "keisi-egress: "+msg+"\n")
+}
+
+func (s *Server) handleConnect(ctx context.Context, a *App, c net.Conn) {
+	e := &event{app: a, kind: "connect", decision: "allowed", start: time.Now()}
+	defer s.logEvent(e)
+
+	c.SetDeadline(time.Now().Add(s.handshake))
+	lr := &io.LimitedReader{R: c, N: maxRequestHeader}
+	br := bufio.NewReader(lr)
+	req, err := http.ReadRequest(br)
+	if err != nil {
+		e.decision = "refused"
+		e.reasons = append(e.reasons, "unreadable request")
+		e.err = err.Error()
+		respond(c, http.StatusBadRequest, "unreadable request")
+		return
+	}
+	if req.Method != http.MethodConnect {
+		// Plain HTTP is never proxied, in either mode: the app gets only
+		// HTTPS_PROXY, so this is something going around that.
+		e.target = req.Method + " " + req.Host
+		e.decision = "refused"
+		e.reasons = append(e.reasons, "not CONNECT (only HTTPS, through CONNECT, is proxied)")
+		respond(c, http.StatusMethodNotAllowed, "only CONNECT is proxied")
+		return
+	}
+	// From here on the proxy may wait on DNS and the upstream; the client
+	// gets its deadline again for the ClientHello.
+	c.SetDeadline(time.Time{})
+	e.target = req.RequestURI
+	t, err := ParseTarget(req.RequestURI, 0)
+	if err != nil {
+		e.decision = "refused"
+		e.reasons = append(e.reasons, "bad target")
+		e.err = err.Error()
+		respond(c, http.StatusBadRequest, "bad CONNECT target")
+		return
+	}
+	e.target = t.String()
+
+	// The allowlist first, before any lookup: in enforce mode a name the
+	// app made up never reaches DNS, so lookups cannot carry data out.
+	if !a.Allowed(t) {
+		reason := "not in the allowlist"
+		if t.IP.IsValid() {
+			reason = "an IP address not in the allowlist"
+		}
+		if e.refuse(reason) {
+			respond(c, http.StatusForbidden, t.String()+" is "+reason)
+			return
+		}
+	}
+
+	addrs := []netip.Addr{t.IP}
+	if !t.IP.IsValid() {
+		lctx, cancel := context.WithTimeout(ctx, s.handshake)
+		addrs, err = s.opt.Resolver.LookupNetIP(lctx, "ip", t.Host)
+		cancel()
+		if err != nil || len(addrs) == 0 {
+			e.err = fmt.Sprintf("lookup: %v", err)
+			respond(c, http.StatusBadGateway, "cannot resolve "+t.Host)
+			return
+		}
+	}
+	// Only the addresses the app may reach are dialled, and they are
+	// dialled as resolved (no second lookup that a rebinding DNS server
+	// could answer differently).
+	var ok []netip.Addr
+	var bad []string
+	for _, ip := range addrs {
+		if fine, why := a.MayDial(ip); fine {
+			ok = append(ok, ip)
+		} else {
+			bad = append(bad, ip.String()+" ("+why+")")
+		}
+	}
+	if len(ok) == 0 {
+		if e.refuse("resolves only to non-public addresses: " + strings.Join(bad, ", ")) {
+			respond(c, http.StatusForbidden, t.Host+" resolves only to non-public addresses")
+			return
+		}
+		ok = addrs
+	}
+
+	up, err := s.dialAny(ctx, ok, t.Port)
+	if err != nil {
+		e.err = err.Error()
+		respond(c, http.StatusBadGateway, "cannot connect to "+t.String())
+		return
+	}
+	defer up.Close()
+	e.remote = up.RemoteAddr().String()
+	if _, err := io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
+		e.err = err.Error()
+		return
+	}
+
+	// The tunnel must start with a ClientHello for the host asked for
+	// (ReadClientHello bounds its size itself).
+	lr.N = math.MaxInt64
+	c.SetReadDeadline(time.Now().Add(s.handshake))
+	raw, hello, herr := ReadClientHello(br)
+	c.SetReadDeadline(time.Time{})
+	reason := ""
+	switch {
+	case herr != nil:
+		reason = "no TLS ClientHello: " + herr.Error()
+	case hello.ECH:
+		reason = "encrypted ClientHello (ECH) hides the server name"
+	case t.IP.IsValid():
+		// An allowed IP literal: there is no name to compare.
+	case hello.ServerName == "":
+		reason = "no server name (SNI) in the ClientHello"
+	default:
+		sni, err := normalizeName(hello.ServerName)
+		if err != nil || sni != t.Host {
+			reason = fmt.Sprintf("server name (SNI) %q is not %q", hello.ServerName, t.Host)
+		}
+	}
+	if reason != "" && e.refuse(reason) {
+		return // the ClientHello is not passed on
+	}
+	if len(raw) > 0 {
+		if _, err := up.Write(raw); err != nil {
+			e.err = err.Error()
+			return
+		}
+		e.up = int64(len(raw))
+	}
+
+	up2, down, err := s.splice(br, c, up)
+	e.up += up2
+	e.down = down
+	if err != nil {
+		e.err = err.Error()
+	}
+}
+
+// dialAny connects to the first address that answers.
+func (s *Server) dialAny(ctx context.Context, addrs []netip.Addr, port uint16) (net.Conn, error) {
+	var errs []error
+	for _, ip := range addrs {
+		dctx, cancel := context.WithTimeout(ctx, s.dial)
+		c, err := s.opt.Dial(dctx, "tcp", netip.AddrPortFrom(ip, port).String())
+		cancel()
+		if err == nil {
+			return c, nil
+		}
+		errs = append(errs, err)
+	}
+	return nil, errors.Join(errs...)
+}
+
+func (s *Server) handleForward(ctx context.Context, a *App, f *forward, c net.Conn) {
+	e := &event{app: a, kind: "forward", target: f.target.String(), decision: "allowed", start: time.Now()}
+	defer s.logEvent(e)
+	dctx, cancel := context.WithTimeout(ctx, s.dial)
+	up, err := s.opt.Dial(dctx, "tcp", f.target.String())
+	cancel()
+	if err != nil {
+		e.err = err.Error()
+		return
+	}
+	defer up.Close()
+	e.remote = up.RemoteAddr().String()
+	e.up, e.down, err = s.splice(c, c, up)
+	if err != nil {
+		e.err = err.Error()
+	}
+}
+
+// splice copies both ways until both are done, passing a half-close on,
+// and cuts the tunnel after IdleTimeoutSeconds with nothing sent either
+// way. clientR is what to read the client from (a reader that may still
+// hold buffered bytes); client is its connection.
+func (s *Server) splice(clientR io.Reader, client, up net.Conn) (upBytes, downBytes int64, err error) {
+	var last atomic.Int64
+	last.Store(time.Now().UnixNano())
+	var idled atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		t := time.NewTicker(max(s.idle/4, 10*time.Millisecond))
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case now := <-t.C:
+				if now.UnixNano()-last.Load() > int64(s.idle) {
+					idled.Store(true)
+					client.Close()
+					up.Close()
+					return
+				}
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	var errUp, errDown error
+	pipe := func(dst net.Conn, src io.Reader, n *int64, errp *error) {
+		defer wg.Done()
+		*n, *errp = io.Copy(dst, &activity{r: src, last: &last})
+		if *errp != nil {
+			// Something broke: stop the other direction too.
+			client.Close()
+			up.Close()
+			return
+		}
+		closeWrite(dst)
+	}
+	wg.Add(2)
+	go pipe(up, clientR, &upBytes, &errUp)
+	go pipe(client, up, &downBytes, &errDown)
+	wg.Wait()
+	close(done)
+	if idled.Load() {
+		return upBytes, downBytes, errors.New("idle timeout")
+	}
+	// After one side failed the other is closed under it; report the first.
+	if errUp != nil && !errors.Is(errUp, net.ErrClosed) {
+		return upBytes, downBytes, errUp
+	}
+	if errDown != nil && !errors.Is(errDown, net.ErrClosed) {
+		return upBytes, downBytes, errDown
+	}
+	return upBytes, downBytes, nil
+}
+
+func closeWrite(c net.Conn) {
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		cw.CloseWrite()
+	} else {
+		c.Close()
+	}
+}
+
+// activity notes the time of every read that returned data.
+type activity struct {
+	r    io.Reader
+	last *atomic.Int64
+}
+
+func (a *activity) Read(p []byte) (int, error) {
+	n, err := a.r.Read(p)
+	if n > 0 {
+		a.last.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+// logLimiter lets one "too many connections" line through per 10 seconds
+// and counts the ones it held back, so an app hammering the proxy cannot
+// flood the journal (and push the proxy's other lines out of journald's
+// rate limit).
+type logLimiter struct {
+	mu         sync.Mutex
+	next       time.Time
+	suppressed int
+}
+
+func (l *logLimiter) allow(now time.Time) (int, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if now.Before(l.next) {
+		l.suppressed++
+		return 0, false
+	}
+	n := l.suppressed
+	l.suppressed = 0
+	l.next = now.Add(10 * time.Second)
+	return n, true
+}
