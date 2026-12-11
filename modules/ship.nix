@@ -67,7 +67,9 @@
 #
 # consumes the nonce (moving it into the root-only
 # /var/lib/keisi-ship-hub/used), and then execs the same keisi-ship-deploy as
-# above (lock, <expect> check, SHA-256, deploy, record). The hub key alone
+# above (lock, <expect> check, SHA-256, deploy, record), with the same
+# keisi-deploy: the binary runs, and its backup is made, as `apps` or (with
+# services.keisi.perAppUsers) as app-<app>, just as for ship. The hub key alone
 # can only ask `live` and `nonce`. The upload directory, the locks and the
 # live records are shared by both users and exist when either is on. Off
 # until keisi.shipHub.keys is set; with both lists empty this module changes

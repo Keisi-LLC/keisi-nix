@@ -37,7 +37,8 @@ can pin it. Lives here only as the authoring home.
 | `checks.<sys>.rustfs` | NixOS VM test of `services.keisi.rustfs` and `services.keisi.listeners`: RustFS on loopback with keys made on the box, each app's bucket, bucket-scoped user and env file, a real `app@` start reading it, S3 and STS through Caddy (the user's and the session policy enforced, no anonymous access, no admin API), a dropped app disabled, RustFS down and a reboot, the second listener refused to restricted clients (IPv4, IPv6, uppercase Host), and apps using neither left on the plain template (needs KVM) |
 | `checks.<sys>.postgres` | NixOS VM test of `services.keisi.postgres` beside a SQLite app, `keisi-deploy`'s pre-swap `pg_dump`, and the backups against a MinIO node: first-boot stanza, full backup and dump, encrypted WAL archiving, and the check passing when healthy and failing on a down bucket or a stale backup (needs KVM) |
 | `checks.<sys>.per-app-users` | NixOS VM test of `services.keisi.perAppUsers` and `dataWriters`: a box switched on and back off with data and a running Litestream, each app kept from the other's files, processes, environment and socket, keisi-deploy's backup, rollback and refusals as the app's user (needs KVM) |
-| `checks.<sys>.keisi-stage-per-app-users`, `….postgres-per-app-users` | the `keisi-stage` and `postgres` tests with `perAppUsers` on; `rustfs` runs with it on, the others with it off (needs KVM) |
+| `checks.<sys>.keisi-stage-per-app-users`, `….postgres-per-app-users`, `….egress-per-app-users` | the `keisi-stage`, `postgres` and `egress` tests with `perAppUsers` on; `rustfs` runs with it on, the others with it off (needs KVM) |
+| `checks.<sys>.keisi-ship-hub-per-app-users` | NixOS VM test of a `shiphub` deploy on a `perAppUsers` box through the real keisi-deploy: the app runs as `app-<app>`, and its pre-swap backup is made as that user (needs KVM) |
 | `services.keisi.egress` (in `nixosModules.apps`) | per-app outbound allowlists, enforced by the kernel: each app's own loopback address, `keisi-egress` as its only way out, log and enforce modes (`modules/egress.nix`; see "Outbound network") |
 | `packages.<sys>.keisi-egress` | the apps' outbound proxy (`go/egress`, `go/cmd/keisi-egress`); its build runs `go/egress`'s unit tests |
 | `checks.<sys>.egress` | NixOS VM test of `services.keisi.egress`: enforce mode (only the allowlist, through the proxy; nothing direct, no DNS, no other app's address; a `/run` of its own; the forward), log mode (everything through, logged by the proxy and the kernel, also after a restart), no binding, the probe, keisi-egress down, a switch, an app without it unchanged, and an nftables host (needs KVM) |
@@ -175,7 +176,9 @@ unless ED is set; the ES256 signature over `authenticatorData ||
 SHA-256(clientDataJSON)` verifies with that key's public key; and then the
 nonce is consumed as above. Extension data (ED) is accepted and not read:
 the signature covers it and the hub asks for no extensions. Then
-keisi-ship-deploy runs as for `ship`. keisi-approve-verify parses the
+keisi-ship-deploy runs as for `ship`, with the box's own keisi-deploy: with
+`services.keisi.perAppUsers` the binary runs as `app-<app>` and its pre-swap
+backup is made as that user. keisi-approve-verify parses the
 request's bytes, so it runs as `shiphub-verify`, a user nothing else runs
 as, with no groups, no capabilities and no new privileges.
 
@@ -540,6 +543,13 @@ services.keisi.dataWriters.purse = [ "litestream" ];   # only if something else 
   avoid it, and writes its output (replicas, snapshots) outside the app's
   directory.
 
+- **With egress** (`services.keisi.egress`). Nothing changes there: its
+  identity is the cgroup and the address. An app in enforce mode gets its
+  own `/run` with `/run/apps/<app>` bound in, still `app-<app>`'s, so
+  Caddy reaches it through the group; the probe runs as `app-<app>`.
+- **keisi-ship and keisi-hub** deploy through the same keisi-deploy, so the
+  same applies to them.
+
 `checks.<sys>.per-app-users` switches a box with live data and a running
 Litestream on and back off and checks each of these.
 
@@ -877,9 +887,10 @@ reaching anyone who can read from an allowed destination:
 - **Other apps.** With the shared `apps` user, an app can reach other apps'
   files (`/var/lib/apps`), so it can hand data to an app in log mode, one
   not listed, or one with a wider list. (An app in enforce mode no longer
-  sees the others' sockets under `/run/apps` or their processes.) The full
-  benefit needs every app on the box in enforce mode, and per-app users
-  (`services.keisi.perAppUsers`, keisi-nix #14).
+  sees the others' sockets under `/run/apps` or their processes.) With
+  per-app users (`services.keisi.perAppUsers`) it cannot: each app has its
+  own directory, sockets and processes. The full benefit needs both, and
+  every app on the box in enforce mode.
 - **What is still reachable without IP.** PostgreSQL's socket, for an app
   with a database (and PostgreSQL can be made to connect out, by a superuser
   only; the app's role is not one), `runPaths`, and abstract-namespace unix
@@ -933,9 +944,9 @@ APP_DATABASE_URL=postgres:///<name>?host=/run/postgresql&user=<name>
 ```
 
 so the app needs no secret to find its database. On a shared box (keisi-home)
-every app runs as `apps`, so every app there can log in as every listed role,
-just as each can open every other app's SQLite file; `perAppUsers` (the
-handbook plan's 2.3) closes both, and then requires every database to be an
+without `perAppUsers`, every app runs as `apps`, so every app there can log in
+as every listed role, just as each can open every other app's SQLite file;
+`perAppUsers` (the handbook plan's 2.3) closes both, and then requires every database to be an
 app in `services.keisi.apps`. That variable, and an
 ordering after PostgreSQL, arrive in a per-instance drop-in
 (`app@<name>.service.d/`). The shared `app@` template is not touched, so
