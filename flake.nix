@@ -60,6 +60,10 @@
         keisi-ship-hub = import ./tests/keisi-ship-hub.nix { inherit pkgs self sops-nix; };
         keisi-ship-hub-guard = import ./tests/keisi-ship-hub-guard.nix { inherit pkgs self sops-nix nixpkgs; };
         keisi-hub = import ./tests/keisi-hub.nix { inherit pkgs self sops-nix; };
+        # services.keisi.egress: enforce and log mode on an iptables and an
+        # nftables host (VM), and its evaluation-time checks (no VM).
+        egress = import ./tests/egress.nix { inherit pkgs self sops-nix; };
+        egress-guard = import ./tests/egress-guard.nix { inherit pkgs self sops-nix nixpkgs; };
         staging-access = import ./tests/staging-access.nix { inherit pkgs self sops-nix; };
         keisi-stage = import ./tests/keisi-stage.nix { inherit pkgs self sops-nix; };
         keisi-stage-guard = import ./tests/keisi-stage-guard.nix { inherit pkgs self sops-nix nixpkgs; };
