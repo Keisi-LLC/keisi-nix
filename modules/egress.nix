@@ -32,10 +32,11 @@
 # - keisi-egress.socket holds every app's proxy port and forwards for good
 #   (socket activation): they stay bound while keisi-egress restarts or is
 #   down, and a connection starts it again. Every app listed here also gets
-#   SocketBindDeny=any (log and enforce): it cannot bind an IP address at
-#   all (it listens on unix sockets), so it cannot take another app's
-#   address and port. An app NOT listed here is not changed, so it could
-#   bind an address in 127.0.10.0/24 that no app uses yet (README).
+#   SocketBindDeny: enforce `any` (no IP bind at all; it listens on unix
+#   sockets), log TCP only (UDP binds, HTTP/3 say, keep working), so it
+#   cannot take another app's address and port. An app NOT listed here is
+#   not changed, so it could bind an address in 127.0.10.0/24 that no app
+#   uses yet (README).
 # - enforce: app@<app> gets IPAddressDeny=any and IPAddressAllow=<its
 #   address>/32. systemd attaches these to the unit's cgroup as BPF
 #   programs, so they hold for every process of the app whatever it does
@@ -52,13 +53,15 @@
 #   socket, which is the network by another road (nscd and resolved look
 #   names up, D-Bus, tailscaled, …), is not there at all, also after it
 #   restarts. /nix/var is hidden the same way: nix-daemon's socket would
-#   fetch any URL for it.
+#   fetch any URL for it. And a PID namespace of its own (PrivatePIDs), with
+#   its own /proc: /proc/<pid>/root of another process with the same uid
+#   would lead back to the full /run otherwise.
 # - The app gets HTTPS_PROXY (and https_proxy) = http://<address>:3128,
 #   KEISI_EGRESS_ADDR = <address> and an empty NO_PROXY; Go's net/http and
 #   the AWS SDK honour these. Plain HTTP is never proxied. Unix sockets
 #   (its own app.sock, PostgreSQL's) are not IP and are not affected.
-# - log: the same proxy, variables and SocketBindDeny, but no IP filter and
-#   the usual /run; the proxy allows everything and logs what enforce would
+# - log: the same proxy and variables, TCP bind denial, but no IP filter,
+#   the usual /run and PIDs; the proxy allows everything and logs what enforce would
 #   refuse ("would-refuse"). What goes around the proxy is logged by the
 #   kernel (nftables, below).
 #
@@ -204,14 +207,26 @@ let
   #
   # It runs as ExecStartPre=+ of the apps, and systemd runs that inside the
   # app's mount namespace (root, but with the app's /run: no systemctl, no
-  # writable /run). So it needs neither: the lock is on the cgroup root
-  # (flock(2) needs no write access, and it is the same inode in every
-  # namespace), and a running app is found by its cgroup directory.
+  # writable /run, a read-only /var/lib). So it needs neither: a running app
+  # is found by its cgroup directory, and the lock is a file only root can
+  # open (an app could hold a lock on anything it can open, flock(2) needs
+  # no write access, and stall every sync), made beforehand by tmpfiles or
+  # by keisi-egress-nft. The lock only orders scan and load (each load is
+  # one atomic transaction), so after 10 s, or without the file, the sync
+  # goes on without it.
+  nftLock = "/var/lib/keisi-egress-nft/lock";
   nftSync = pkgs.writeShellScript "keisi-egress-nft" ''
     set -u
     PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.util-linux pkgs.nftables ]}
-    exec 9</sys/fs/cgroup
-    flock 9
+    lock=${nftLock}
+    if [ ! -e "$lock" ]; then
+      (umask 077 && mkdir -p "''${lock%/*}" && : >>"$lock") 2>/dev/null
+    fi
+    if [ -r "$lock" ] && exec 9<"$lock"; then
+      flock -w 10 9 || echo "keisi-egress-nft: $lock is held for more than 10 s; going on without it" >&2
+    else
+      echo "keisi-egress-nft: cannot open $lock; going on without it" >&2
+    fi
 
     guard() {
       cat <<'EOF'
@@ -481,6 +496,11 @@ in
         listenStreams = map (s: "${s.addr}:${s.port}") served;
       };
 
+      systemd.tmpfiles.rules = [
+        "d ${dirOf nftLock} 0700 root root -"
+        "f ${nftLock} 0600 root root -"
+      ];
+
       systemd.services = lib.mkMerge ([
         {
           # ── The proxy ───────────────────────────────────────────────────────
@@ -548,6 +568,8 @@ in
             serviceConfig = {
               Type = "oneshot";
               RemainAfterExit = true;
+              # Never hang a boot or a switch (the lock wait is 10 s).
+              TimeoutStartSec = 60;
               ExecStart = nftSync;
               ExecReload = nftSync;
               # Gone from the configuration (or stopped): the tables go too;
@@ -583,14 +605,19 @@ in
                 no_proxy = "";
                 KEISI_EGRESS_ADDR = addressOf name;
               };
-              serviceConfig = {
+              serviceConfig = (if a.mode == "enforce" then {
                 # No bind() to any IP address or port (cgroup bind hooks; unix
                 # sockets are not affected): the app cannot take another
                 # app's proxy address, nor anything else, at any time.
                 SocketBindDeny = "any";
-              } // (if a.mode == "enforce" then {
                 IPAddressDeny = "any";
                 IPAddressAllow = "${addressOf name}/32";
+                # A PID namespace of its own, with its own /proc: otherwise
+                # /proc/<pid>/root of any process with the same uid (another
+                # app, with the shared `apps` user) leads back into the full
+                # /run and /nix/var below.
+                PrivatePIDs = true;
+                ProtectProc = "invisible";
                 # A /run of its own: only what is bound back in below is
                 # there (see the top). /nix/var: nix-daemon's socket.
                 TemporaryFileSystem = [ "/run:ro" "/nix/var:ro" ];
@@ -603,6 +630,10 @@ in
                 # force.
                 ExecStartPre = [ "+${nftSync}" (probe name) ];
               } else {
+                # No TCP bind() (no proxy or forward squatting), but UDP
+                # binds stay allowed (HTTP/3, say): log mode should change
+                # nothing else.
+                SocketBindDeny = [ "ipv4:tcp" "ipv6:tcp" ];
                 # Best effort (-): logging must not keep an app in log mode
                 # from starting. The probe says so if SocketBindDeny is not
                 # in force.
