@@ -57,6 +57,10 @@ type Config struct {
 	// the hub leaves files out of a request, and says which, to stay under it.
 	ReviewSocket     string `json:"reviewSocket"`
 	ReviewInputLimit int    `json:"reviewInputLimit"`
+	// ReviewExpected are the names of the reviewers every review should have.
+	// One that keisi-hub-review does not have is listed all the same, as
+	// missing: its key was never set up.
+	ReviewExpected []string `json:"reviewExpected"`
 
 	// AllowLarge is keisi-ship's --allow-large for every review (default
 	// false): a review GitHub truncated is shown, with what was not shown,
@@ -174,7 +178,7 @@ func requireFields(data []byte) error {
 	}
 	for _, k := range []string{"listen", "origin", "rpId", "requireUserVerification", "stateDir", "apps", "targets",
 		"ssh", "sshKeyFile", "githubTokenFiles", "enrolledKeysFile", "pollSeconds", "githubPollSeconds",
-		"automaticPollSeconds", "reviewSocket", "reviewInputLimit", "allowLarge", "testGitHubBaseURL", "links"} {
+		"automaticPollSeconds", "reviewSocket", "reviewInputLimit", "reviewExpected", "allowLarge", "testGitHubBaseURL", "links"} {
 		if _, ok := m[k]; !ok {
 			return fmt.Errorf("config: %q is missing", k)
 		}
@@ -222,6 +226,11 @@ func (c *Config) Validate() error {
 	}
 	if (c.ReviewSocket == "") != (c.ReviewInputLimit == 0) || c.ReviewInputLimit < 0 || c.ReviewInputLimit > client.HardInputLimit {
 		return bad("reviewInputLimit must be 1 to %d with a reviewSocket, and 0 without one", client.HardInputLimit)
+	}
+	for i, n := range c.ReviewExpected {
+		if !client.ValidName(n) || contains(c.ReviewExpected[:i], n) {
+			return bad("reviewExpected: %q is not a reviewer's name, or is there twice", n)
+		}
 	}
 	if len(c.Targets) == 0 {
 		return bad("no targets")

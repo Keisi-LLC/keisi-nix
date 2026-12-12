@@ -534,6 +534,14 @@ services.keisi-hub.review = {
 };
 ```
 
+`expected = [ "Claude" "GPT" ]` names the reviewers every review should have.
+One that isn't in `reviewers`, because its key was never set up, is then
+listed all the same ("Not reviewed: no key set up") and counts as a missing
+review on every page and in the notification, also when there is no reviewer
+at all. It is empty by default. A review keeps whom it was made with: a key
+set up later counts from the next one, or from "Ask the AI reviewers again"
+if nobody had answered.
+
 `kind = "claude-code"` runs the unmodified Claude Code program with your
 own Claude subscription, through a token from `claude setup-token`; it is
 unfree (`nixpkgs.config.allowUnfreePredicate`). The other options are

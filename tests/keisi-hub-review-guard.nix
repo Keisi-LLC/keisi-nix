@@ -54,6 +54,8 @@ let
     "a credential in the store" = { reviewers = [ (claude // { credentialFile = "${pkgs.writeText "key" "x"}"; }) ]; };
     "a relative credential" = { reviewers = [ (claude // { credentialFile = "key"; }) ]; };
     "an unknown summarizer" = { reviewers = [ claude ]; summarizer = "gpt"; };
+    "the same expected name twice" = { reviewers = [ claude ]; expected = [ "Claude" "Claude" ]; };
+    "a bad expected name" = { reviewers = [ claude ]; expected = [ "Claude" "<b>" ]; };
     "a daily limit of 0" = { reviewers = [ claude ]; dailyLimit = 0; };
     "an input limit over the service's" = { reviewers = [ claude ]; inputLimit = 3000001; };
     "a test URL without TLS" = { reviewers = [ claude ]; internal.testBaseURL = "http://ai.test"; };
@@ -66,7 +68,8 @@ let
     let file = lib.last (lib.splitString " " c.systemd.services.keisi-hub-review-egress.serviceConfig.ExecStart);
     in (lib.head (builtins.fromJSON (builtins.readFile file)).apps).allow;
 
-  none = configOf { };
+  # `expected` only lists names: it turns nothing on.
+  none = configOf { expected = [ "Claude" "GPT" ]; };
   one = configOf { reviewers = [ claude ]; };
   both = configOf { reviewers = [ claude gpt ]; summarizer = "claude"; };
   code = configOf { reviewers = [ sub ]; claudeCodePackage = fakeClaude "2.1.223"; };

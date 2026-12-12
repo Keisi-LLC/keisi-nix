@@ -120,6 +120,7 @@ let
   };
 
   idRe = "[a-z][a-z0-9-]{0,31}";
+  reviewerName = types.strMatching "[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}";
   unique = l: lib.length (lib.unique l) == lib.length l;
 in
 {
@@ -133,7 +134,7 @@ in
             description = "The reviewer's name in the hub's records. Keep it when the model changes.";
           };
           name = mkOption {
-            type = types.strMatching "[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}";
+            type = reviewerName;
             example = "Claude";
             description = "What the hub's pages call it.";
           };
@@ -181,6 +182,19 @@ in
         The AI models the hub can ask about a release (at most 8). Empty:
         there is no keisi-hub-review at all. The diff and the changed files
         of a release are sent to the providers named here.
+      '';
+    };
+
+    expected = mkOption {
+      type = types.listOf reviewerName;
+      default = [ ];
+      example = [ "Claude" "GPT" ];
+      description = ''
+        The names of the reviewers every review should have (at most 8). One
+        that is not in `reviewers`, because its key was never set up, is
+        listed on the hub's pages all the same, "Not reviewed: no key set
+        up", and counts as a missing review. Empty: only the reviewers that
+        are set up are listed.
       '';
     };
 

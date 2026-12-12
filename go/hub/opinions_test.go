@@ -3,10 +3,12 @@ package hub
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -566,6 +568,85 @@ func TestNoReviewers(t *testing.T) {
 			t.Fatalf("%s: %+v", name, j)
 		}
 	}
+}
+
+// A reviewer that every review should have and that has no key is listed as
+// missing everywhere, whoever else there is.
+func TestExpectedReviewers(t *testing.T) {
+	onlyClaude := twoReviewers(nil)
+	onlyClaude.List.Reviewers = onlyClaude.List.Reviewers[:1]
+	for name, cs := range map[string]struct {
+		svc     client.Service
+		keyless []string
+		missing int
+		without string
+	}{
+		"Claude's key only": {onlyClaude, []string{"GPT"}, 1, "without GPT&#39;s review"},
+		"both":              {twoReviewers(nil), nil, 0, ""},
+		"no service":        {nil, []string{"Claude", "GPT"}, 2, "without 2 reviews"},
+		"nobody in it":      {&client.Fake{List: client.Reviewers{Reviewers: []client.Reviewer{}}}, []string{"Claude", "GPT"}, 2, "without 2 reviews"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newAutoEnv(t, func(e *env) {
+				e.deps.Reviewers = cs.svc
+				e.cfg.ReviewExpected = []string{"Claude", "GPT"}
+			})
+			c := e.login()
+			id := e.ship()
+			r := e.rows(id)
+			if len(r) != 3 {
+				t.Fatalf("%v", r)
+			}
+			page := c.page("/review/" + id)
+			if n := strings.Count(page, "Not reviewed: no key set up"); n != len(cs.keyless) {
+				t.Fatalf("%d without a key in %s", n, page)
+			}
+			for _, k := range cs.keyless {
+				if r[k] != rowNot {
+					t.Fatalf("%v", r)
+				}
+			}
+			wantIn(t, "review", page, cs.without)
+			dash, say, ap := c.page("/"), e.pushes()[0], c.page("/review/"+id+"/approve")
+			if cs.missing == 0 {
+				wantNot(t, "dashboard", dash, "missing")
+				wantNot(t, "notification", say, "missing")
+				wantNot(t, "approve", ap, "Reviews missing")
+			} else {
+				wantIn(t, "dashboard", dash, fmt.Sprintf(", %d missing", cs.missing))
+				wantIn(t, "notification", say, count(cs.missing, "review", "reviews")+" missing")
+				wantIn(t, "approve", ap, `Reviews missing</span><span class="look">`+strconv.Itoa(cs.missing)+`<`)
+			}
+			// Asking again can't help a reviewer without a key.
+			if name == "Claude's key only" {
+				wantNot(t, "review", page, "/ask")
+				if code := c.form("/review/"+id+"/ask", url.Values{}).Code; code != 409 {
+					t.Fatal(code)
+				}
+			}
+			// It stops nobody; and going back needs no reviewer.
+			e.twoShips(c)
+			back := strings.TrimPrefix(c.back(fakegithub.Release).Header.Get("Location"), "/review/")
+			e.quiet()
+			wantNot(t, "going back", c.page("/review/"+back), "no key set up", "without")
+		})
+	}
+
+	// A tag's review.
+	e := newEnvWith(t, func(e *env) { e.deps.Reviewers, e.cfg.ReviewExpected = onlyClaude, []string{"Claude", "GPT"} })
+	c := e.login()
+	id := c.openReview(fakegithub.ReleaseTag)
+	e.quiet()
+	wantIn(t, "tag", c.page("/review/"+id), "Not reviewed: no key set up", "without GPT&#39;s review")
+
+	// The service is down: who has a key isn't known, and all are missing.
+	e = newAutoEnv(t, func(e *env) { e.deps.Reviewers, e.cfg.ReviewExpected = &downService{}, []string{"Claude", "GPT"} })
+	c = e.login()
+	page := c.page("/review/" + e.ship())
+	if n := strings.Count(page, "the review service can&#39;t be reached</span>"); n != 2 {
+		t.Fatalf("%d: %s", n, page)
+	}
+	wantIn(t, "service down", page, "without 2 reviews")
 }
 
 // downService is an AI service that cannot be reached.

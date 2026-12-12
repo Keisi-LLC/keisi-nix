@@ -8,7 +8,7 @@
 # Tags (nodes hub, box): sign in, review a release, approve it with the key's
 # PIN; the box's keisi-hub-deploy verifies the approval and deploys, and its
 # record then says the release is live. This hub has no `automatic` and no AI
-# reviewers.
+# reviewers, and says that the two it should have are missing.
 #
 # The default branch (nodes autohub, home, prod): a merge goes to the staging
 # box by itself, its review for production is made with the fixed checks and
@@ -159,6 +159,7 @@ let
       enable = true;
       hostName = hubName;
       apps.demo = lib.mkDefault { repo = "Keisi-LLC/demo"; targets = [ "box" ]; };
+      review.expected = [ "Claude" "GPT" ];
       links = [ { name = "AppShelf"; host = "keisi-forge.taila70b3f.ts.net"; port = 4160; } ];
       # Same server, wrong host key: the hub's ssh must refuse it.
       apps.other = { repo = "Keisi-LLC/demo"; targets = [ "imposter" ]; };
@@ -423,7 +424,7 @@ pkgs.testers.runNixOSTest {
     with subtest("review, prepare, approve: the box deploys exactly the reviewed binary"):
         rid = open_review("v2026.12.10", csrf)
         _, page, h = curl("GET", f"/review/{rid}", expect=200)
-        assert "script-src" not in h and "Not reviewed: none are set up" in page, page
+        assert "script-src" not in h and page.count("Not reviewed: no key set up") == 2 and "without 2 reviews" in page, page
         _, page, h = curl("GET", f"/review/{rid}/diff", expect=200)
         assert "script-src" not in h and "&lt;script&gt;alert(1)&lt;/script&gt;" in page and "<script>alert" not in page, page
         items = sorted(set(re.findall(rf'(/review/{rid}/(?:file|sensitive)/\d+)"', page)))

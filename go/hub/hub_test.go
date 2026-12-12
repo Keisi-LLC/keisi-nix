@@ -995,9 +995,12 @@ func TestConfig(t *testing.T) {
 		"bad host": mut(func(c map[string]any) {
 			c["targets"] = map[string]any{"box": map[string]any{"host": "-oProxyCommand=x", "knownHostsFile": "/k"}}
 		}),
-		"trailing data": append(append([]byte{}, b...), []byte(" {}")...),
-		"wrong type":    mut(func(c map[string]any) { c["allowLarge"] = "yes" }),
-		"missing links": mut(func(c map[string]any) { delete(c, "links") }),
+		"missing expected":   mut(func(c map[string]any) { delete(c, "reviewExpected") }),
+		"bad expected name":  mut(func(c map[string]any) { c["reviewExpected"] = []string{"<b>"} }),
+		"the same one twice": mut(func(c map[string]any) { c["reviewExpected"] = []string{"GPT", "GPT"} }),
+		"trailing data":      append(append([]byte{}, b...), []byte(" {}")...),
+		"wrong type":         mut(func(c map[string]any) { c["allowLarge"] = "yes" }),
+		"missing links":      mut(func(c map[string]any) { delete(c, "links") }),
 		"link label": mut(func(c map[string]any) {
 			c["links"] = []any{map[string]any{"name": "App Shelf", "host": "a.ts.net", "port": 0}}
 		}),

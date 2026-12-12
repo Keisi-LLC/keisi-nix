@@ -129,7 +129,11 @@ func (s *Server) loadAsked(m *reviewMeta) (*askedFile, error) {
 			if len(f.Reviewers) == 0 {
 				return false
 			}
-		case skipNone, skipDown, skipTooLarge, skipNothing, skipInput:
+		case skipNone, skipDown:
+		case skipTooLarge, skipNothing, skipInput:
+			if len(f.Reviewers) == 0 {
+				return false
+			}
 		default:
 			return false
 		}
@@ -680,6 +684,7 @@ func skipWord(skip string) string {
 const (
 	aiReviewers = "AI reviewers"
 	noReviewers = "no AI reviewer is set up"
+	noKey       = "no key set up"
 )
 
 // verdictOf reads what was said about a review.
@@ -733,47 +738,69 @@ func (s *Server) verdictWhile(m *reviewMeta, active bool) *verdict {
 	case err == nil && asked.Skip == "":
 		s.heard(v, m, asked, active)
 		unseen(v, asked)
-	case err == nil && (asked.Skip != skipDown || !active):
-		why := skipWord(asked.Skip)
-		if asked.Skip == skipNone || len(asked.Reviewers) == 0 {
-			v.Rows = append(v.Rows, reviewerRow{Name: aiReviewers, Why: why})
+		v.Unanswered = slices.ContainsFunc(v.Rows, func(r reviewerRow) bool { return r.State == rowNot })
+		s.withoutKey(v, asked.Reviewers)
+	case err == nil && asked.Skip == skipNone, s.reviewers == nil && errors.Is(err, os.ErrNotExist):
+		if len(s.cfg.ReviewExpected) == 0 {
+			v.Rows = append(v.Rows, reviewerRow{Name: aiReviewers, Why: skipWord(skipNone)})
 		}
+		s.withoutKey(v, nil)
+		v.Unanswered, v.NoSummary = true, noReviewers
+	case err == nil && asked.Skip != skipDown:
+		why := skipWord(asked.Skip)
 		for _, r := range asked.Reviewers {
 			v.Rows = append(v.Rows, reviewerRow{Name: r.Name, Why: why})
+			v.Missing = append(v.Missing, r.Name+"'s review")
 		}
-		if asked.Skip != skipNone {
-			for _, r := range asked.Reviewers {
-				v.Missing = append(v.Missing, r.Name)
-			}
-			if len(asked.Reviewers) == 0 {
-				v.Missing = append(v.Missing, "the AI reviewers")
-			}
-		}
-		if v.NoSummary = why; asked.Skip == skipNone {
-			v.NoSummary = noReviewers
-		}
+		v.Unanswered, v.NoSummary = true, why
 		unseen(v, asked)
-	case s.reviewers == nil && errors.Is(err, os.ErrNotExist):
-		v.Rows = append(v.Rows, reviewerRow{Name: aiReviewers, Why: skipWord(skipNone)})
-		v.NoSummary = noReviewers
+		s.withoutKey(v, asked.Reviewers)
 	case active && (err == nil || errors.Is(err, os.ErrNotExist)):
-		v.Rows = append(v.Rows, reviewerRow{Name: aiReviewers, State: rowRunning})
+		for _, n := range s.reviewerNames() {
+			v.Rows = append(v.Rows, reviewerRow{Name: n, State: rowRunning})
+		}
 		v.Running, v.NoSummary = true, "still being written"
 	default:
 		why := "they were not asked"
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		switch {
+		case err == nil:
+			why = skipWord(skipDown)
+		case !errors.Is(err, os.ErrNotExist):
 			why = "the result was damaged on the hub"
 		}
-		v.Rows = append(v.Rows, reviewerRow{Name: aiReviewers, Why: why})
-		v.Missing = append(v.Missing, "the AI reviewers")
-		v.NoSummary = why
-	}
-	for _, r := range v.Rows {
-		v.Unanswered = v.Unanswered || r.State == rowNot
+		for _, n := range s.reviewerNames() {
+			v.Rows = append(v.Rows, reviewerRow{Name: n, Why: why})
+			if n == aiReviewers {
+				v.Missing = append(v.Missing, "the AI reviewers")
+			} else {
+				v.Missing = append(v.Missing, n+"'s review")
+			}
+		}
+		v.Unanswered, v.NoSummary = true, why
 	}
 	v.Rows = append(v.Rows, checksRow)
 	sortFlags(v.Flags)
 	return v
+}
+
+// reviewerNames is whom to list while it isn't known who could be asked: the
+// expected reviewers, or all of them in one line.
+func (s *Server) reviewerNames() []string {
+	if len(s.cfg.ReviewExpected) > 0 {
+		return s.cfg.ReviewExpected
+	}
+	return []string{aiReviewers}
+}
+
+// withoutKey lists the expected reviewers that are not among those who could
+// be asked, as missing. Asking again does not help them, a key does.
+func (s *Server) withoutKey(v *verdict, have []client.Reviewer) {
+	for _, n := range s.cfg.ReviewExpected {
+		if !slices.ContainsFunc(have, func(r client.Reviewer) bool { return r.Name == n }) {
+			v.Rows = append(v.Rows, reviewerRow{Name: n, Why: noKey})
+			v.Missing = append(v.Missing, n+"'s review")
+		}
+	}
 }
 
 // tagFlags says what stands between a tag and real users. An automatic app's
