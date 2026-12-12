@@ -25,6 +25,9 @@ type App struct {
 	// keisi-ship's Kirkpatrick guard (a PostgreSQL build must not go to
 	// keisi-ovh). They catch mistakes, not malice.
 	GoModGuards []GoModGuard
+	// Branch is the default branch whose builds may be shipped without a tag
+	// (branch.go), e.g. "main". Empty: tags only.
+	Branch string
 }
 
 // GoModGuard refuses Target when go.mod at the release commit contains
@@ -60,6 +63,9 @@ func (c Config) Validate() error {
 			if !targetRE.MatchString(t) {
 				return fmt.Errorf("review: app %s: bad target %q", name, t)
 			}
+		}
+		if a.Branch != "" && !ValidBranch(a.Branch) {
+			return fmt.Errorf("review: app %s: bad branch %q", name, a.Branch)
 		}
 		for _, g := range a.GoModGuards {
 			if !targetRE.MatchString(g.Target) || g.Contains == "" || !printable(g.Contains) || !printable(g.Reason) {

@@ -2,8 +2,9 @@
 // ONLY: keisi-hub's unit tests and keisi-hub-fakegithub (the NixOS VM test's
 // GitHub) serve it. It holds one repository with a linear history of a few
 // commits, tags on them, a release.yml workflow whose runs have built an
-// artifact <app>-<commit> holding <app>.bin, and serves exactly the
-// endpoints package review reads. Its content is hostile on purpose (an
+// artifact <app>-<commit> holding <app>.bin, a default branch (at Release,
+// not built, at first), and serves exactly the endpoints package review
+// reads. Its content is hostile on purpose (an
 // escape sequence and HTML in a commit message and in a file).
 //
 // Control endpoints (POST, JSON body), for a test to change the world:
@@ -13,6 +14,15 @@
 //	                 successful release.yml run with its artifact
 //	/_control/build  {"tag":"v2026.12.11"} builds the tag's current commit
 //	/_control/fail   {"status":403} makes every API call fail (0: stop)
+//	/_control/commit {"parent":"<sha>","message":"x","files":{"main.go":"..."},"remove":["y.go"]}
+//	                 adds a commit on parent ("": the branch's head);
+//	                 answers its SHA
+//	/_control/branch {"commit":"<sha>","state":"running"} moves the default
+//	                 branch (a push); state as below, or "" for no run yet
+//	/_control/run    {"ref":"main","commit":"<sha>","state":"success"} a
+//	                 release.yml push run for ref at commit: running, success,
+//	                 failure or expired (success, its artifact gone); the
+//	                 existing run of both changes state
 package fakegithub
 
 import (
@@ -58,6 +68,8 @@ type Options struct {
 	// (https://<another host>); requests there carry no token. Empty: the
 	// zip is served at the API's own /_storage/ path.
 	StorageURL string
+	// Branch is the default branch's name (default "main").
+	Branch string
 }
 
 type commit struct {
@@ -65,9 +77,26 @@ type commit struct {
 	files                      map[string]string
 }
 
+// run is a release.yml push run. ref is its head_branch: a tag or a branch.
 type run struct {
 	id          int
-	tag, commit string
+	ref, commit string
+	state       string
+}
+
+// A run's states, for AddRun and the control endpoints.
+const (
+	Running = "running"
+	Success = "success"
+	Failure = "failure"
+	Expired = "expired" // success, with an expired artifact
+)
+
+// number is the run's run_number, and created its creation time: both fixed
+// by the id, as a re-run keeps them.
+func (x run) number() int64 { return int64(x.id - 500) }
+func (x run) created() string {
+	return time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC).Add(time.Duration(x.number()) * time.Minute).Format("2006-01-02T15:04:05Z")
 }
 
 // Server is the fake.
@@ -79,6 +108,7 @@ type Server struct {
 	order   []string
 	tags    map[string]string // tag -> commit ("annotated" for ReleaseTag at first)
 	annot   map[string]bool
+	head    string // the default branch's commit
 	runs    []run
 	fail    int
 	log     []string
@@ -89,7 +119,10 @@ type Server struct {
 // New makes the fake, with BaseTag on Base and ReleaseTag (annotated) on
 // Release, both built.
 func New(o Options) *Server {
-	s := &Server{o: o, commits: map[string]*commit{}, tags: map[string]string{}, annot: map[string]bool{}}
+	if o.Branch == "" {
+		o.Branch = "main"
+	}
+	s := &Server{o: o, head: Release, commits: map[string]*commit{}, tags: map[string]string{}, annot: map[string]bool{}}
 	add := func(sha, parent, msg, date string, files map[string]string) {
 		s.commits[sha] = &commit{sha, parent, msg, date, files}
 		s.order = append(s.order, sha)
@@ -113,7 +146,7 @@ func New(o Options) *Server {
 	s.tags[BaseTag] = Base
 	s.tags[ReleaseTag] = Release
 	s.annot[ReleaseTag] = true
-	s.runs = append(s.runs, run{501, BaseTag, Base}, run{502, ReleaseTag, Release})
+	s.runs = append(s.runs, run{501, BaseTag, Base, Success}, run{502, ReleaseTag, Release, Success})
 	return s
 }
 
@@ -154,9 +187,89 @@ func (s *Server) SetTag(tag, sha string, built bool) error {
 	s.tags[tag] = sha
 	delete(s.annot, tag)
 	if built {
-		s.runs = append(s.runs, run{600 + len(s.runs), tag, sha})
+		s.runs = append(s.runs, run{600 + len(s.runs), tag, sha, Success})
 	}
 	return nil
+}
+
+// AddCommit adds a commit on parent ("": the default branch's head) with
+// files written and remove deleted, and returns its SHA.
+func (s *Server) AddCommit(parent, message string, files map[string]string, remove ...string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if parent == "" {
+		parent = s.head
+	}
+	pc := s.commits[parent]
+	if pc == nil {
+		return "", fmt.Errorf("unknown parent commit")
+	}
+	all := copyFiles(pc.files)
+	for p, c := range files {
+		all[p] = c
+	}
+	for _, p := range remove {
+		delete(all, p)
+	}
+	n := strconv.Itoa(len(s.order))
+	sha := hash40("commit", parent, message, n)
+	s.commits[sha] = &commit{sha, parent, message, "2026-12-11T09:00:00Z", all}
+	s.order = append(s.order, sha)
+	return sha, nil
+}
+
+// SetBranch moves the default branch to sha (a push). state "" starts no
+// run; else see AddRun.
+func (s *Server) SetBranch(sha, state string) error {
+	s.mu.Lock()
+	if s.commits[sha] == nil {
+		s.mu.Unlock()
+		return fmt.Errorf("unknown commit")
+	}
+	s.head = sha
+	s.mu.Unlock()
+	if state == "" {
+		return nil
+	}
+	return s.AddRun(s.o.Branch, sha, state)
+}
+
+// AddRun adds a release.yml push run with head_branch ref at sha, in the
+// given state, or changes the state of the last one of both. ref is free: a
+// tag named like the branch is a run too.
+func (s *Server) AddRun(ref, sha, state string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch state {
+	case Running, Success, Failure, Expired:
+	default:
+		return fmt.Errorf("bad run state")
+	}
+	if ref == "" || s.commits[sha] == nil {
+		return fmt.Errorf("bad ref or unknown commit")
+	}
+	for i := len(s.runs) - 1; i >= 0; i-- {
+		if s.runs[i].ref == ref && s.runs[i].commit == sha {
+			s.runs[i].state = state
+			return nil
+		}
+	}
+	s.runs = append(s.runs, run{600 + len(s.runs), ref, sha, state})
+	return nil
+}
+
+// BranchLabel is the label of the default branch's build of sha, "" if there
+// is no run.
+func (s *Server) BranchLabel(sha string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.runs) - 1; i >= 0; i-- {
+		if x := s.runs[i]; x.ref == s.o.Branch && x.commit == sha {
+			l, _ := review.BuildLabel(x.created(), x.number())
+			return l
+		}
+	}
+	return ""
 }
 
 // Build adds a run for a tag's current commit.
@@ -167,7 +280,7 @@ func (s *Server) Build(tag string) error {
 	if !ok {
 		return fmt.Errorf("no such tag")
 	}
-	s.runs = append(s.runs, run{600 + len(s.runs), tag, sha})
+	s.runs = append(s.runs, run{600 + len(s.runs), tag, sha, Success})
 	return nil
 }
 
@@ -239,6 +352,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			obj = map[string]string{"type": "tag", "sha": tagObject}
 		}
 		writeJSON(w, map[string]any{"ref": "refs/tags/" + t, "object": obj})
+	case strings.HasPrefix(rel, "git/ref/heads/"):
+		if strings.TrimPrefix(rel, "git/ref/heads/") != s.o.Branch {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, map[string]any{"ref": "refs/heads/" + s.o.Branch, "object": map[string]string{"type": "commit", "sha": s.head}})
 	case rel == "git/tags/"+tagObject:
 		writeJSON(w, map[string]any{"object": map[string]string{"type": "commit", "sha": s.tags[ReleaseTag]}})
 	case rel == "git/matching-refs/tags/v":
@@ -319,6 +438,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
+		if s.mergeBase(bc, hc) == nil {
+			http.NotFound(w, r)
+			return
+		}
 		if accept == "application/vnd.github.diff" {
 			d := s.diff(bc, hc)
 			if s.editDiff != nil {
@@ -331,30 +454,41 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case rel == "actions/workflows/release.yml":
 		writeJSON(w, map[string]any{"id": WorkflowID, "path": ".github/workflows/release.yml", "state": "active"})
 	case rel == "actions/workflows/"+strconv.Itoa(WorkflowID)+"/runs":
-		head := r.URL.Query().Get("head_sha")
+		// GitHub's filters: each narrows the list only if given.
+		q := r.URL.Query()
 		runs := []any{}
 		for _, x := range s.runs {
-			if x.commit == head {
-				runs = append(runs, map[string]any{"id": x.id, "workflow_id": WorkflowID, "path": ".github/workflows/release.yml",
-					"event": "push", "status": "completed", "conclusion": "success", "head_sha": x.commit, "head_branch": x.tag,
-					"repository": map[string]int{"id": 7}, "head_repository": map[string]int{"id": 7}})
+			status, conclusion := "completed", any("success")
+			switch x.state {
+			case Running:
+				status, conclusion = "in_progress", nil
+			case Failure:
+				conclusion = "failure"
 			}
+			if q.Get("head_sha") != x.commit || q.Has("branch") && q.Get("branch") != x.ref ||
+				q.Has("status") && q.Get("status") != status && q.Get("status") != conclusion {
+				continue
+			}
+			runs = append(runs, map[string]any{"id": x.id, "workflow_id": WorkflowID, "path": ".github/workflows/release.yml",
+				"event": "push", "status": status, "conclusion": conclusion, "head_sha": x.commit, "head_branch": x.ref,
+				"run_number": x.number(), "created_at": x.created(),
+				"repository": map[string]int{"id": 7}, "head_repository": map[string]int{"id": 7}})
 		}
 		writeJSON(w, map[string]any{"total_count": len(runs), "workflow_runs": runs})
 	case strings.HasPrefix(rel, "actions/runs/") && strings.HasSuffix(rel, "/artifacts"):
 		id, _ := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(rel, "actions/runs/"), "/artifacts"))
 		arts := []any{}
 		for _, x := range s.runs {
-			if x.id == id {
-				arts = append(arts, map[string]any{"id": x.id + 9000, "name": s.o.App + "-" + x.commit, "expired": false,
-					"workflow_run": map[string]any{"id": x.id, "head_sha": x.commit, "head_branch": x.tag}})
+			if x.id == id && (x.state == Success || x.state == Expired) {
+				arts = append(arts, map[string]any{"id": x.id + 9000, "name": s.o.App + "-" + x.commit, "expired": x.state == Expired,
+					"workflow_run": map[string]any{"id": x.id, "head_sha": x.commit, "head_branch": x.ref}})
 			}
 		}
 		writeJSON(w, map[string]any{"total_count": len(arts), "artifacts": arts})
 	case strings.HasPrefix(rel, "actions/artifacts/") && strings.HasSuffix(rel, "/zip"):
 		id, _ := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(rel, "actions/artifacts/"), "/zip"))
 		for _, x := range s.runs {
-			if x.id+9000 == id {
+			if x.id+9000 == id && x.state == Success {
 				base := s.o.StorageURL
 				if base == "" {
 					base = "https://" + r.Host
@@ -409,8 +543,15 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		Commit string `json:"commit"`
 		Built  bool   `json:"built"`
 		Status int    `json:"status"`
+
+		Ref     string            `json:"ref"`
+		State   string            `json:"state"`
+		Parent  string            `json:"parent"`
+		Message string            `json:"message"`
+		Files   map[string]string `json:"files"`
+		Remove  []string          `json:"remove"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		http.Error(w, "bad json", 400)
 		return
 	}
@@ -422,6 +563,16 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		err = s.Build(req.Tag)
 	case "/_control/fail":
 		s.Fail(req.Status)
+	case "/_control/commit":
+		var sha string
+		if sha, err = s.AddCommit(req.Parent, req.Message, req.Files, req.Remove...); err == nil {
+			io.WriteString(w, sha+"\n")
+			return
+		}
+	case "/_control/branch":
+		err = s.SetBranch(req.Commit, req.State)
+	case "/_control/run":
+		err = s.AddRun(req.Ref, req.Commit, req.State)
 	default:
 		http.NotFound(w, r)
 		return
@@ -508,17 +659,34 @@ func toStrMap(m map[string]bool) map[string]string {
 	return o
 }
 
-func (s *Server) compare(base, head *commit) any {
-	status, ahead, behind := "identical", 0, 0
-	var list []*commit
-	if base.sha != head.sha {
-		if l, ok := s.between(base, head); ok {
-			status, ahead, list = "ahead", len(l), l
-		} else if l, ok := s.between(head, base); ok {
-			status, behind = "behind", len(l)
-		} else {
-			status = "diverged"
+// mergeBase is the nearest commit both come from, or nil.
+func (s *Server) mergeBase(a, b *commit) *commit {
+	seen := map[string]bool{}
+	for c := a; c != nil; c = s.commits[c.parent] {
+		seen[c.sha] = true
+	}
+	for c := b; c != nil; c = s.commits[c.parent] {
+		if seen[c.sha] {
+			return c
 		}
+	}
+	return nil
+}
+
+func (s *Server) compare(base, head *commit) any {
+	// Three dots: from the merge base, so nothing at all when head is behind.
+	mb := s.mergeBase(base, head)
+	list, _ := s.between(mb, head)
+	gone, _ := s.between(mb, base)
+	ahead, behind := len(list), len(gone)
+	status := "identical"
+	switch {
+	case ahead > 0 && behind > 0:
+		status = "diverged"
+	case ahead > 0:
+		status = "ahead"
+	case behind > 0:
+		status = "behind"
 	}
 	commits := []any{}
 	for _, c := range list {
@@ -526,16 +694,20 @@ func (s *Server) compare(base, head *commit) any {
 			"author": map[string]string{"name": "Agent <b>bold</b>", "date": c.date}, "message": c.message}})
 	}
 	files := []any{}
-	for _, c := range s.changes(base, head) {
+	for _, c := range s.changes(mb, head) {
+		if len(files) == review.CompareMaxFiles {
+			break
+		}
 		files = append(files, map[string]any{"filename": c.path, "status": c.status, "additions": c.added, "deletions": c.removed})
 	}
 	return map[string]any{"status": status, "ahead_by": ahead, "behind_by": behind, "total_commits": ahead,
-		"commits": commits, "files": files}
+		"merge_base_commit": map[string]string{"sha": mb.sha},
+		"commits":           commits, "files": files}
 }
 
 func (s *Server) diff(base, head *commit) string {
 	var b strings.Builder
-	for _, c := range s.changes(base, head) {
+	for _, c := range s.changes(s.mergeBase(base, head), head) {
 		fmt.Fprintf(&b, "diff --git a/%s b/%s\n", c.path, c.path)
 		oldName, newName := "a/"+c.path, "b/"+c.path
 		switch c.status {
