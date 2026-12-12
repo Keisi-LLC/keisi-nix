@@ -924,11 +924,13 @@ in
     # By default Caddy's admin API listens on localhost:2019, and anything on
     # the box (every app, whatever its user) could POST a new config there:
     # drop the restricted-client routes or the Mailpit password. On a box
-    # that gates clients (restrictedClients) or serves Mailpit, it is a unix socket in
-    # Caddy's own 0700 runtime directory instead, mode 0200 (Caddy's
-    # default for a socket): only Caddy (its ExecReload) and root reach it.
-    # Other boxes are left as they were.
-    (mkIf (cfg.wildcardDomain != null && (restricted || mp.enable)) {
+    # that gates clients (restrictedClients), serves Mailpit, or keeps the apps
+    # apart (perAppUsers: one app could otherwise read the DNS token there and
+    # route another app's domain to itself), it is a unix socket in Caddy's
+    # own 0700 runtime directory instead, mode 0200 (Caddy's default for a
+    # socket): only Caddy (its ExecReload) and root reach it. Other boxes are
+    # left as they were.
+    (mkIf (cfg.wildcardDomain != null && (restricted || mp.enable || cfg.perAppUsers)) {
       services.caddy.globalConfig = "admin unix/${caddyAdminSocket}";
       systemd.services.caddy.serviceConfig = {
         RuntimeDirectory = "caddy";
