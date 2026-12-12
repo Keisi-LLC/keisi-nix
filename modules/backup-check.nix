@@ -135,8 +135,9 @@ in
           example = "/etc/litestream/purse.yml";
           description = ''
             Its configuration file, with an entry in `dbs` whose `path` is
-            exactly /var/lib/apps/<app>/<app>.db. Every user must be able to
-            read it, so no credentials in it: those go in environmentFile.
+            exactly /var/lib/apps/<app>/<app>.db. The user the check restores
+            as must be able to read it; no credentials in it: those go in
+            environmentFile.
             (What is in the file is not looked at when the box is built; with
             no such entry the check fails.)
           '';
@@ -202,6 +203,11 @@ in
       {
         assertion = !keisi.perAppUsers || lib.all (app: builtins.stringLength (checkUser app) <= 31) (attrNames checks);
         message = "services.keisi.backupCheck: with services.keisi.perAppUsers each app's copy is restored as the user restore-<app>, so the app's name must be at most 23 characters (a user name is at most 31).";
+      }
+      {
+        # It opens what an app wrote, so it must not be able to write an app's data.
+        assertion = !(lib.any (app: builtins.elem (checkUser app) (lib.concatLists (lib.attrValues keisi.dataWriters))) (attrNames checks));
+        message = "services.keisi.backupCheck: the user a copy is restored as (restore-<app>) must not be one of services.keisi.dataWriters.";
       }
     ];
 

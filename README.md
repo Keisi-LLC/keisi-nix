@@ -1234,8 +1234,8 @@ services.keisi.litestreamInstances.purse = {
 ```
 
 That runs no Litestream and turns no check on, so a module can declare every
-app it replicates. An app with both this and a `services.litestream` entry is
-refused: which copy counts would be a guess.
+app it replicates. A checked app with both this and a `services.litestream`
+entry for its database is refused: which copy counts would be a guess.
 
 `keisi-backup-check-<app>` restores the off-site copy (`litestream restore
 -integrity-check full`, with the credentials in that `environmentFile`, or

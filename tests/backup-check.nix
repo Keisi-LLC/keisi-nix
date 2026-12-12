@@ -208,6 +208,7 @@ let
       (lib.attrNames (boxWith { services.keisi = { backupCheck = { x = { }; y = { }; }; litestreamInstances.y = own "y"; }; }).users.users)
     == (if perAppUsers then [ "restore-x" "restore-y" ] else [ "keisi-backup-check" ])
     || throw "backup-check: not the users expected";
+    assert !perAppUsers || refuses "must not be one of services.keisi.dataWriters" { services.keisi = { backupCheck.x = { }; dataWriters.y = [ "restore-x" ]; }; };
     assert passes (longBox 23) || throw "backup-check: a name of 23 characters is refused";
     assert if perAppUsers then refuses "at most 23 characters" (longBox 24) else passes (longBox 24);
     "ok";
