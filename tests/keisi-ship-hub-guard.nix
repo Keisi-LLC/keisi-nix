@@ -10,6 +10,10 @@
 # public key that is well formed but not a point on P-256 passes the
 # assertions and fails the build of the enrolled keys file instead: that is
 # checked by running the same keisi-approve-verify check-keys on it.
+#
+# keisi.shipHub.automatic is checked on a staging box (tailnet-only): each
+# production trait must fail its own assertion; a production box that turns it
+# on is refused; and without it no script or sudo rule mentions it.
 
 let
   inherit (pkgs) lib;
@@ -76,6 +80,76 @@ let
     "an upper-case host name" = { lib, ... }: { networking.hostName = lib.mkForce "Keisi-OVH"; };
   };
 
+  # keisi-home's shape: tailnet-only, a wildcard domain, automatic deploys.
+  # Its apps replicated by Litestream, and no perAppUsers: neither is refused.
+  staging = extra: {
+    imports = [
+      ({ lib, ... }: {
+        networking.hostName = lib.mkForce "keisi-home";
+        keisi.tailnetOnly.enable = true; # 22 and 443 on tailscale0 only
+        keisi.shipHub.automatic = true;
+        services.keisi = {
+          env = "prod";
+          wildcardDomain = "staging.example";
+          dnsProvider = "cloudflare";
+          restrictedClients = { addresses = [ "100.64.0.2/32" "fd7a:115c:a1e0::2/128" ]; apps = [ "demo" ]; };
+        };
+        services.litestream = { enable = true; settings.dbs = [{ path = "/var/lib/apps/demo/demo.db"; }]; };
+      })
+      extra
+    ];
+  };
+
+  # What each is refused for: part of the message of the assertion it must fail.
+  noKeys = "keisi.shipHub.automatic is on but keisi.shipHub.keys is empty";
+  copies = "keisi.shipHub.automatic: keisi.stagingCopy is enabled";
+  notTailnet = "keisi.shipHub.automatic: deploys without an approval are for a";
+  ownDomains = "keisi.shipHub.automatic: this box serves apps on their own public";
+  publicBox = "keisi.shipHub.automatic: this box has HTTP or HTTPS open beyond";
+  autoRefused = {
+    "no hub key" = { why = noKeys; box = { lib, ... }: { keisi.shipHub.keys = lib.mkForce [ ]; }; };
+    "production copies" = {
+      why = copies;
+      box = { lib, ... }: {
+        keisi.stagingCopy = { enable = true; apps = [ "demo" ]; };
+        services.litestream.enable = lib.mkForce false;
+      };
+    };
+    "production copies, with no hub key" = {
+      why = copies;
+      box = { lib, ... }: { keisi.shipHub.keys = lib.mkForce [ ]; keisi.stagingCopy = { enable = true; apps = [ "demo" ]; }; };
+    };
+    "not a tailnet-only box" = { why = notTailnet; box = { lib, ... }: { keisi.tailnetOnly.enable = lib.mkForce false; }; };
+    "not a tailnet-only box, though nothing public is open" = {
+      why = notTailnet;
+      box = { lib, ... }: { keisi.tailnetOnly.enable = lib.mkForce false; networking.firewall.allowedTCPPorts = lib.mkForce [ 22 ]; };
+    };
+    "an app on its own public domain" = { why = ownDomains; box = { services.keisi.domains.demo = "demo.example"; }; };
+    "HTTPS open on every interface" = { why = publicBox; box = { lib, ... }: { networking.firewall.allowedTCPPorts = lib.mkForce [ 22 443 ]; }; };
+    "HTTP open on every interface" = { why = publicBox; box = { lib, ... }: { networking.firewall.allowedTCPPorts = lib.mkForce [ 80 ]; }; };
+    "HTTPS in an open port range" = { why = publicBox; box = { lib, ... }: { networking.firewall.allowedTCPPortRanges = lib.mkForce [{ from = 400; to = 500; }]; }; };
+    "HTTP/3 (UDP 443) open" = { why = publicBox; box = { lib, ... }: { networking.firewall.allowedUDPPorts = lib.mkForce [ 443 ]; }; };
+    "HTTPS open on a public interface" = { why = publicBox; box = { networking.firewall.interfaces.ens3.allowedTCPPorts = [ 443 ]; }; };
+    "a trusted public interface" = { why = publicBox; box = { networking.firewall.trustedInterfaces = [ "ens3" ]; }; };
+    "no firewall" = { why = publicBox; box = { lib, ... }: { networking.firewall.enable = lib.mkForce false; }; };
+  };
+  autoNotRefused = lib.filter
+    (name: !(lib.any (lib.hasInfix autoRefused.${name}.why) (failed (staging autoRefused.${name}.box))))
+    (builtins.attrNames autoRefused);
+
+  # keisi-ovh's shape with automatic turned on: refused three times over.
+  production = {
+    keisi.shipHub.automatic = true;
+    services.keisi.domains.demo = "demo.example";
+  };
+  productionMissed = lib.filter (why: !(lib.any (lib.hasInfix why) (failed production))) [ notTailnet ownDomains publicBox ];
+
+  stagingFailures = failed (staging { });
+  # The shiphub user's commands, as sudo has them, and its forced command.
+  hubCommands = c: map (r: r.command) (lib.concatMap (r: r.commands) (lib.filter (r: r.users == [ "shiphub" ]) c.security.sudo.extraRules));
+  forced = c: lib.concatStringsSep "\n" c.users.users.shiphub.openssh.authorizedKeys.keys;
+  stagingConfig = config (staging { });
+
   good = config { };
   goodFailures = failed { };
   notRefused = lib.filter (name: hubFailed refused.${name} == [ ]) (builtins.attrNames refused);
@@ -89,7 +163,26 @@ assert lib.assertMsg (good.keisi.shipHub.requireUserVerification)
   "keisi-ship-hub-guard: requireUserVerification is not on by default";
 assert lib.assertMsg (good.users.users ? shiphub && good.users.users ? shiphub-verify)
   "keisi-ship-hub-guard: the good configuration has no shiphub or shiphub-verify user";
+assert lib.assertMsg (!good.keisi.shipHub.automatic)
+  "keisi-ship-hub-guard: keisi.shipHub.automatic is not off by default";
+assert lib.assertMsg (stagingFailures == [ ])
+  "keisi-ship-hub-guard: the staging box with keisi.shipHub.automatic fails assertions: ${lib.concatStringsSep "; " stagingFailures}";
+assert lib.assertMsg (autoNotRefused == [ ])
+  "keisi-ship-hub-guard: keisi.shipHub.automatic did not refuse (with its own message): ${lib.concatStringsSep "; " autoNotRefused}";
+assert lib.assertMsg (productionMissed == [ ])
+  "keisi-ship-hub-guard: a production box with keisi.shipHub.automatic was not refused for: ${lib.concatStringsSep "; " productionMissed}";
+assert lib.assertMsg (lib.length (hubCommands good) == 1 && lib.length (hubCommands stagingConfig) == 2)
+  "keisi-ship-hub-guard: shiphub must have one sudo command, and two with keisi.shipHub.automatic";
 pkgs.runCommand "keisi-ship-hub-guard" { } ''
+  # Without keisi.shipHub.automatic, neither the forced command nor what it
+  # may run as root has any trace of automatic deploys; with it, both do.
+  forced() { grep -o '/nix/store/[^"]*/bin/keisi-receive-hub' "$1" | head -n 1; }
+  if grep -il auto "$(forced ${pkgs.writeText "forced-off" (forced good)})" ${toString (hubCommands good)}; then
+    echo "a box without keisi.shipHub.automatic mentions automatic deploys" >&2; exit 1
+  fi
+  grep -q 'auto_req=' "$(forced ${pkgs.writeText "forced-on" (forced stagingConfig)})"
+  grep -lq 'automatic deploy of' ${toString (hubCommands stagingConfig)}
+
   # The keys file the module would build from offCurve: check-keys refuses it.
   printf '%s %s %s\n' ${offCurve.name} ${offCurve.credentialId} ${offCurve.publicKey} >bad
   if ${verify}/bin/keisi-approve-verify check-keys bad 2>err; then
@@ -98,5 +191,5 @@ pkgs.runCommand "keisi-ship-hub-guard" { } ''
   grep -q 'not a P-256 point' err
   printf '%s %s %s\n' ${keyA.name} ${keyA.credentialId} ${keyA.publicKey} >good
   ${verify}/bin/keisi-approve-verify check-keys good
-  echo "keisi.shipHub refuses: ${lib.concatStringsSep "; " (builtins.attrNames refused)}; check-keys refuses a point off the curve" >$out
+  echo "keisi.shipHub refuses: ${lib.concatStringsSep "; " (builtins.attrNames refused)}; check-keys refuses a point off the curve; keisi.shipHub.automatic refuses: ${lib.concatStringsSep "; " (builtins.attrNames autoRefused)}" >$out
 ''

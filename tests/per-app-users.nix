@@ -551,12 +551,32 @@ pkgs.testers.runNixOSTest {
             box.succeed(f"test -e /root/{app}.bin")
         box.succeed("test ! -e /opt/apps/delta")
 
-    with subtest("a data directory the app has not taken over yet: deployed with a warning, then taken over"):
-        box.succeed("systemctl stop app@beta.service")
+    with subtest("a data directory the app has not taken over yet: refused, and started once it is the app's"):
         # As it is after the switch until app@beta's first start.
-        box.succeed(f"chown -R {APPS_UID}:{APPS_UID} {D}/beta")
+        def not_taken_over():
+            box.succeed("systemctl stop app@beta.service")
+            box.succeed(f"chown -R {APPS_UID}:{APPS_UID} {D}/beta")
+        not_taken_over()
+        cur = box.succeed("readlink /opt/apps/beta/current")
+        out = deploy("beta", "${fakeApp}", expect=74)
+        assert "app-beta cannot open it" in out and "sudo systemctl restart app@beta" in out, out
+        assert box.succeed("readlink /opt/apps/beta/current") == cur
+        assert set(owners(f"{D}/beta")) == {f"{APPS_UID}:{APPS_UID}"}, owners(f"{D}/beta")
+        # What the message says to do.
+        box.succeed("systemctl restart app@beta")
+        deploy("beta", "${fakeApp}")
+        assert set(owners(f"{D}/beta")) == {"app-beta:app-beta"}, owners(f"{D}/beta")
+        assert state("beta")["notes"] == ["beta-off"]
+        # With no release to start it cannot be taken over by itself: the
+        # message says how to do it by hand.
+        not_taken_over()
+        box.succeed("mv /opt/apps/beta/current /root/beta-current")
+        out = deploy("beta", "${fakeApp}", expect=74)
+        assert f"sudo chown -hR app-beta:app-beta {D}/beta" in out, out
+        # Or once without a backup: its start takes the directory over.
+        box.succeed("mv /root/beta-current /opt/apps/beta/current && keisi-deploy-without-backup beta")
         out = deploy("beta", "${fakeApp}")
-        assert f"WARNING {D}/beta is not app-beta's yet" in out and "WITHOUT a pre-swap backup" in out, out
+        assert "deploying WITHOUT a backup" in out, out
         assert set(owners(f"{D}/beta")) == {"app-beta:app-beta"}, owners(f"{D}/beta")
         assert state("beta")["notes"] == ["beta-off"]
 
@@ -564,8 +584,8 @@ pkgs.testers.runNixOSTest {
         box.succeed("install -d -m 0700 /root/target && touch /root/target/keep.db")
         # The app itself points its backups/ at a root-only directory.
         can("beta", f"rm -rf {D}/beta/backups && ln -s /root/target {D}/beta/backups")
-        out = deploy("beta", "${fakeApp}")
-        assert "WARNING backup failed" in out, out
+        out = deploy("beta", "${fakeApp}", expect=74)
+        assert f"REFUSED, no backup: the backup of {D}/beta/beta.db failed" in out, out
         assert box.succeed("ls -A /root/target").split() == ["keep.db"]
         assert box.succeed("stat -c '%U %a' /root/target").strip() == "root 700"
         can("beta", f"rm {D}/beta/backups")

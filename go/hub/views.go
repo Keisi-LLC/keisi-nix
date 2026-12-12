@@ -80,8 +80,101 @@ type linkView struct {
 	Port int
 }
 
+// autoWord says where an automatic app's newest commit is.
+type autoWord int
+
+const (
+	wordNone autoWord = iota
+	wordBuilding
+	wordBuildFailed
+	wordBuildExpired
+	wordBuildUnusable
+	wordDeploying
+	wordChecking
+	wordSoon
+	wordUnreachable
+	wordBadReply
+	wordBusy
+	wordCopy
+	wordLost
+	wordDownload
+	wordFirst
+	wordFailedHealth
+	wordFailedRefused
+	wordFailedDamaged
+	wordFailedBackup
+	wordFailedDiffers
+	wordFailedUnknown
+	wordFailedTries
+	wordState
+)
+
+// autoWords are fixed texts: the only way words get on the dashboard.
+var autoWords = [...]string{
+	wordNone:          "",
+	wordBuilding:      "Building a new version",
+	wordBuildFailed:   "The newest build failed",
+	wordBuildExpired:  "The newest build is gone from GitHub",
+	wordBuildUnusable: "The newest build can't be used",
+	wordDeploying:     "Deploying a new version",
+	wordChecking:      "Checking how the last deploy ended",
+	wordSoon:          "A new version is about to be deployed",
+	wordUnreachable:   "Can't reach this server; trying again",
+	wordBadReply:      "This server gives an unexpected answer; trying again",
+	wordBusy:          "This server is busy; trying again",
+	wordCopy:          "Paused: a production copy is here",
+	wordLost:          "The connection broke; trying again",
+	wordDownload:      "The build can't be downloaded; trying again",
+	wordFirst:         "First release: use keisi-ship",
+	wordFailedHealth:  "The new version failed and was undone",
+	wordFailedRefused: "This server refused the new version",
+	wordFailedDamaged: "The upload arrived damaged",
+	wordFailedBackup:  "Not deployed: there is no good backup",
+	wordFailedDiffers: "Deployed, but something else is live",
+	wordFailedUnknown: "The last deploy did not go live",
+	wordFailedTries:   "Gave up after several tries",
+	wordState:         "The hub lost its notes: not deploying by itself",
+}
+
+func (w autoWord) String() string {
+	if w < 0 || int(w) >= len(autoWords) {
+		return ""
+	}
+	return autoWords[w]
+}
+
+// autoView is an automatic app's newest commit on the dashboard.
+type autoView struct {
+	Word autoWord
+	// Bad: it failed; Wait: something is in the way.
+	Bad, Wait bool
+	Label     safe.Tag
+	Commit    safe.Commit
+	Since     safe.Time
+	HasJob    bool
+	Job       safe.ID
+	CanRetry  bool
+	GitHub    ghErr
+}
+
+// offerState is what there is to ship to an automatic app's other target.
+type offerState int
+
+const (
+	offerUnknown   offerState = iota
+	offerUpToDate             // it runs what the automatic target runs
+	offerMaking               // the review is being made
+	offerReviewing            // reviewers are still at it
+	offerReady
+	offerNone // there is a reason: /offer/<app>/<target>
+)
+
 type dashAppView struct {
 	App safe.App
+	// Automatic: the app ships its default branch; Auto says how that goes,
+	// and the tag fields are unset.
+	Automatic bool
+	Auto      autoView
 	// Newest is the newest tag; NewestBuilt whether its build finished.
 	Newest      safe.Tag
 	NewestBuilt bool
@@ -111,6 +204,22 @@ type dashCellView struct {
 	// Running is the deploy job under way for this app and target, if any.
 	HasJob bool
 	Job    safe.ID
+
+	// The app's backups there: when they were last proven, and how long ago
+	// that is; when the server last answered about them.
+	Backup      backupState
+	BackupWhen  safe.Time
+	BackupAgo   safe.Built
+	BackupAsked safe.Time
+
+	// For an automatic app: Home is its automatic target. Any other cell has
+	// an Offer, and Only if it is the only one ("Production").
+	Home, Only bool
+	Offer      offerState
+	HasReview  bool
+	Review     safe.ID
+	Flags      int
+	Missing    int
 }
 
 type historyRowView struct {
@@ -120,7 +229,10 @@ type historyRowView struct {
 	Tag    safe.Tag
 	Commit safe.Commit
 	Signer safe.KeyName
-	Job    safe.ID
+	// Automatic: nobody signed it.
+	Automatic bool
+	Rollback  bool
+	Job       safe.ID
 	// Unconfirmed: exit 0, live not confirmed afterwards.
 	Unconfirmed bool
 }
@@ -136,9 +248,15 @@ type approveView struct {
 	BaseTag safe.Tag
 	// Counts.
 	Commits, Files, Additions, Deletions int
-	Items, Marked                        int
-	AllMarked                            bool
 	AllowLarge, NotShown                 bool
+	// What was said about it: how many flags, how many opinions missing, and
+	// whether some are still being written.
+	Flags, Missing int
+	Running        bool
+	// Back: this goes back to an earlier release. Tagged: Tag is a git tag.
+	Back, Tagged bool
+	// Over: superseded, or not shipped this way any more. Shipped: done.
+	Over, Shipped bool
 	// A deploy of this review is running or finished.
 	HasJob bool
 	Job    safe.ID
@@ -192,30 +310,46 @@ type refusedView struct {
 }
 
 type itemRow struct {
-	N        int
-	Name     review.Text
-	Sub      string // "+A -D", "no text hunks", or the sensitive status
-	Marked   bool
-	Stale    bool // marked, but for other content (cannot happen: snapshots are immutable)
-	Href     string
-	Previous review.Text
+	Name review.Text
+	Sub  string // "+A -D", "no text hunks", or the sensitive status
+	Href string
 }
 
 type reviewPageView struct {
 	textCommon
+	ID      string
+	Meta    *reviewMeta
+	Review  *review.Review
+	Verdict *verdict
+	Place   string // "production", or the target
+	Back    bool
+	Commits int
+	// BaseSince is the day the live release went live.
+	BaseSince string
+	// Home is the automatic target the build runs on ("": a tag, or going
+	// back), HomeSince since when.
+	Home, HomeSince string
+	// Open: it can be approved; Ship is then the button. Otherwise one of
+	// Shipped, Superseded and Closed (why) says why not.
+	Open                bool
+	Ship                string
+	Shipped, Superseded bool
+	Closed              string
+	Reload              bool
+	CanAsk              bool // the reviewers again
+	LastError           string
+	JobID               string
+	JobState            string
+	JobSpent            bool
+}
+
+type diffPageView struct {
+	textCommon
 	ID        string
-	Meta      *reviewMeta
 	Review    *review.Review
+	Back      bool
 	Sensitive []itemRow
 	Files     []itemRow
-	Items     int
-	Marked    int
-	AllMarked bool
-	NextHref  string
-	LastError string
-	JobID     string
-	JobState  string
-	JobSpent  bool
 }
 
 type itemPageView struct {
@@ -227,8 +361,6 @@ type itemPageView struct {
 	Sub       string
 	Lines     []review.DiffLine
 	Entry     *review.SensitiveEntry
-	Marked    bool
-	Digest    string
 	NextHref  string
 	PrevHref  string
 	ReviewRef string
@@ -249,6 +381,7 @@ type jobPageView struct {
 	Steps     []jobStep
 	ReviewID  string
 	Again     bool // the approval is spent: prepare again for another try
+	Automatic bool // nobody approved it
 }
 
 type jobStep struct {
@@ -258,9 +391,14 @@ type jobStep struct {
 	Label  string
 }
 
+type historyRow struct {
+	*historyEntry
+	Back bool // "Go back to this" is offered
+}
+
 type historyPageView struct {
 	textCommon
-	Rows    []historyEntry
+	Rows    []historyRow
 	Damaged []int
 }
 

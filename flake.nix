@@ -32,6 +32,8 @@
         keisi-approve-testsign = pkgs.callPackage ./pkgs/keisi-approve-testsign.nix { };
         # The hub itself (services.keisi-hub, modules/hub.nix).
         keisi-hub = pkgs.callPackage ./pkgs/keisi-hub.nix { };
+        # Its AI reviewer (services.keisi-hub.review, modules/hub-review.nix).
+        keisi-hub-review = pkgs.callPackage ./pkgs/keisi-hub-review.nix { };
         # The apps' outbound proxy (services.keisi.egress, modules/egress.nix).
         keisi-egress = pkgs.callPackage ./pkgs/keisi-egress.nix { };
       });
@@ -54,13 +56,15 @@
       # restricted clients, Mailpit) and of keisi.stagingCopy, and
       # keisi.stagingCopy's refusal to evaluate on a production box (evaluation
       # only), and of services.keisi.postgres with keisi-deploy's pre-swap
-      # pg_dump, of RustFS, and of services.keisi.perAppUsers (per-app-users:
+      # pg_dump, of services.keisi.backupCheck and keisi-deploy's refusal to
+      # deploy without a backup, of RustFS, and of services.keisi.perAppUsers (per-app-users:
       # the switch there and back, what each app can reach, deploys,
       # Litestream as a data writer).
       #
       # With services.keisi.perAppUsers off (the default), as keisi-ship,
       # keisi-ship-hub, keisi-hub, egress, staging-access, keisi-stage,
-      # postgres and rustfs run; with it on, as egress-per-app-users,
+      # postgres, backup-check and rustfs run; with it on, as
+      # egress-per-app-users, backup-check-per-app-users,
       # keisi-ship-hub-per-app-users, keisi-stage-per-app-users,
       # postgres-per-app-users and rustfs-per-app-users run, and
       # per-app-users-guard checks the option's refusals (evaluation only).
@@ -68,8 +72,13 @@
         keisi-ship = import ./tests/keisi-ship.nix { inherit pkgs self sops-nix; };
         keisi-ship-hub = import ./tests/keisi-ship-hub.nix { inherit pkgs self sops-nix; };
         keisi-ship-hub-per-app-users = import ./tests/keisi-ship-hub-per-app-users.nix { inherit pkgs self sops-nix; };
+        # keisi.shipHub.automatic: deploys without an approval, staging only.
+        keisi-ship-hub-auto = import ./tests/keisi-ship-hub-auto.nix { inherit pkgs self sops-nix; };
         keisi-ship-hub-guard = import ./tests/keisi-ship-hub-guard.nix { inherit pkgs self sops-nix nixpkgs; };
         keisi-hub = import ./tests/keisi-hub.nix { inherit pkgs self sops-nix; };
+        # services.keisi-hub.review against a fake AI provider (VM).
+        keisi-hub-review = import ./tests/keisi-hub-review.nix { inherit pkgs self; };
+        keisi-hub-review-guard = import ./tests/keisi-hub-review-guard.nix { inherit pkgs self nixpkgs; };
         # services.keisi.egress: enforce and log mode on an iptables and an
         # nftables host (VM), and its evaluation-time checks (no VM).
         egress = import ./tests/egress.nix { inherit pkgs self sops-nix; };
@@ -81,6 +90,10 @@
         keisi-stage-guard = import ./tests/keisi-stage-guard.nix { inherit pkgs self sops-nix nixpkgs; };
         postgres = import ./tests/postgres.nix { inherit pkgs self sops-nix; };
         postgres-per-app-users = import ./tests/postgres.nix { inherit pkgs self sops-nix; perAppUsers = true; };
+        # No deploy without a backup: services.keisi.backupCheck with a real
+        # Litestream and bucket, keisi-deploy's refusals, the way past them.
+        backup-check = import ./tests/backup-check.nix { inherit pkgs self sops-nix; };
+        backup-check-per-app-users = import ./tests/backup-check.nix { inherit pkgs self sops-nix; perAppUsers = true; };
         rustfs = import ./tests/rustfs.nix { inherit pkgs self sops-nix; };
         rustfs-per-app-users = import ./tests/rustfs.nix { inherit pkgs self sops-nix; perAppUsers = true; };
         per-app-users = import ./tests/per-app-users.nix { inherit pkgs self sops-nix; };

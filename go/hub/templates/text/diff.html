@@ -1,0 +1,34 @@
+{{define "title"}}Diff of {{.Review.App}} {{.Review.Tag}}{{end}}
+{{define "head"}}{{end}}
+{{define "body"}}{{$rv := .Review}}{{$c := .Review.Compare}}
+<header class="bar"><h1>The full diff</h1><a href="/review/{{.ID}}">Back</a></header>
+<p class="mute">{{$rv.App}} {{$rv.Tag}} on {{$rv.Target}} · {{$c.CommitsListed}} commits, {{$c.FilesListed}} files, +{{$c.Additions}} -{{$c.Deletions}}</p>
+{{if .Back}}<p class="notice"><strong>Read it the other way round.</strong> This is what was added since {{$rv.Tag}}; going back removes it.</p>{{end}}
+{{if $rv.NotShown}}<div class="notice bad"><strong>Not everything is shown:</strong> {{$rv.NotShown}}.<p class="mono">{{$rv.CompareURL}}</p></div>{{end}}
+{{if .Sensitive}}<section class="card">
+<h2>Read these first</h2>
+<p class="mute">Build and deploy settings, dependencies, vendored code.</p>
+<ul class="check">{{range .Sensitive}}<li><a class="name" href="{{.Href}}">{{.Name}}</a><span class="state">{{.Sub}}</span></li>{{end}}</ul>
+{{if $rv.Sensitive.Cut}}<p class="notice bad">{{$rv.Sensitive.Cut}}</p>{{end}}
+</section>{{end}}
+<section class="card">
+<h2>All files</h2>
+{{if .Files}}<ul class="check">{{range .Files}}<li><a class="name" href="{{.Href}}">{{.Name}}</a><span class="state">{{.Sub}}</span></li>{{end}}</ul>
+{{else}}<p class="mute">The diff has no files.</p>{{end}}
+</section>
+<section class="card">
+<h2>Commits</h2>
+<ul class="check">{{range $c.Commits}}<li><span><span class="mono">{{.SHA}}</span> {{.Date}} {{.Author}}<br>{{.Subject}}</span></li>{{end}}</ul>
+{{if $c.Truncated}}<p class="notice bad">{{$c.Truncated}}</p>{{end}}
+{{if and $rv.RangeTagsListed $rv.RangeTags}}<p class="mute">Other tags in this range: {{range $rv.RangeTags}}<span class="mono">{{.}}</span> {{end}}</p>{{end}}
+</section>
+<section class="card">
+<h2>Exactly which</h2>
+<dl class="facts">
+<dt>Commit</dt><dd>{{$rv.Commit}}</dd>
+<dt>Its title</dt><dd>{{$rv.HeadlineDate}} {{$rv.HeadlineSubject}}</dd>
+<dt>Replaces</dt><dd>{{$rv.Base}} ({{$rv.BaseTag}}, live since {{$rv.BaseWhen}})</dd>
+{{if $rv.Branch}}<dt>Built from</dt><dd>branch {{$rv.Branch}}</dd>{{end}}
+</dl>
+</section>
+{{end}}

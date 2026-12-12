@@ -1,8 +1,8 @@
-{{define "title"}}Refused{{end}}
+{{define "title"}}Not possible{{end}}
 {{define "head"}}{{end}}
 {{define "body"}}
-<header class="bar"><h1>Refused</h1><a href="/">Dashboard</a></header>
-<p class="mute">{{.App}} {{.Tag}} to {{.Target}}: nothing was reviewed or shipped.</p>
+<header class="bar"><h1>Not possible right now</h1><a href="/">Dashboard</a></header>
+<p class="mute">{{.App}}{{if .Tag}} {{.Tag}}{{end}} to {{.Target}}: nothing was shipped.</p>
 <div class="notice bad"><p class="pre">{{.Message}}</p></div>
 <p class="mute">Reason code: <span class="mono">{{.Code}}</span></p>
 {{end}}

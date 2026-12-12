@@ -621,13 +621,15 @@ pkgs.testers.runNixOSTest {
             "printf 'not a program' >/root/demo.bin",
         )
         status, out = box.execute("${realDeploy}/bin/keisi-deploy demo /root/demo.bin 2>&1")
-        assert "WARNING backup failed" in out, (status, out)
+        # No backup, no deploy: 74, nothing live, no release left behind.
+        assert status == 74 and "REFUSED, no backup: the backup of /var/lib/apps/demo/demo.db failed" in out, (status, out)
+        box.succeed("test ! -e /opt/apps/demo/current && test -z \"$(ls -A /opt/apps/demo/releases)\"")
         assert box.succeed("stat -c '%U %a' /root/target").strip() == "root 700"
         assert box.succeed("ls /root/target | wc -l").strip() == "7", box.succeed("ls -l /root/target")
         # A normal backup still works, and is the app's own file.
         box.succeed("printf 'not a program' >/root/other.bin")
         status, out = box.execute("${realDeploy}/bin/keisi-deploy other /root/other.bin 2>&1")
-        assert "WARNING backup failed" not in out, (status, out)
+        assert status == 1 and "no backup" not in out, (status, out)
         owner = box.succeed("stat -c %U /var/lib/apps/other/backups/other-*.db").strip()
         assert owner == "apps", owner
 

@@ -1,8 +1,8 @@
-// keisi-hub approve page: "Download and check the binary" asks the hub to
-// prepare the approval (POST .../prepare) and reloads, so the page shows
-// what will be signed; "Approve with security key" signs the challenge the
-// page shows and posts the assertion (POST .../approve). Any refusal goes to
-// the review page, where the reason is shown. textContent only.
+// keisi-hub approve page. Without a prepared approval it asks the hub to make
+// one (POST .../prepare) by itself and reloads, so the page shows what will be
+// signed; then one button signs the challenge the page shows and posts the
+// assertion (POST .../approve). Any refusal goes to the review page, where the
+// reason is shown. textContent only.
 'use strict';
 (function () {
   var msg = document.getElementById('msg');
@@ -33,16 +33,22 @@
   }
 
   var prep = document.getElementById('prepare');
+  function prepare() {
+    prep.disabled = true;
+    prep.textContent = 'Checking the build';
+    say('');
+    post('/prepare', {}).then(function (d) {
+      // "?ready" says an approval was just made: if the page that comes back
+      // has none all the same, it waits for a tap instead of going round.
+      if (d && d.ok === true) { location.replace(reviewURL + '/approve?ready'); return; }
+      say('Refused. Opening the reason.');
+      location.replace(reviewURL);
+    }).catch(function () { again('The hub cannot be reached.'); });
+  }
+  function again(t) { prep.disabled = false; prep.textContent = 'Check again'; say(t); }
   if (prep) {
-    prep.addEventListener('click', function () {
-      prep.disabled = true;
-      say('Checking the tag and the server, then downloading the build. This can take a minute.');
-      post('/prepare', {}).then(function (d) {
-        if (d && d.ok === true) { location.reload(); return; }
-        say('Refused. Opening the reason.');
-        location.assign(reviewURL);
-      }).catch(function () { prep.disabled = false; say('The hub cannot be reached. Try again.'); });
-    });
+    prep.addEventListener('click', prepare);
+    if (location.search === '') { prepare(); } else { again('Nothing is prepared any more.'); }
   }
 
   var btn = document.getElementById('approve');
@@ -50,9 +56,10 @@
   if (!btn || !key) return;
   var notAfter = parseInt(key.dataset.notafter, 10);
   var cd = document.getElementById('countdown');
+  var expired = false;
   function tick() {
     var left = notAfter - Math.floor(Date.now() / 1000);
-    if (left <= 0) { cd.textContent = 'This approval has expired. Reload the page and download the binary again.'; btn.disabled = true; return; }
+    if (left <= 0) { expired = true; cd.textContent = 'This took too long and has expired.'; btn.disabled = false; btn.textContent = 'Check again'; return; }
     cd.textContent = 'Valid for ' + Math.floor(left / 60) + ' min ' + (left % 60) + ' s more.';
     setTimeout(tick, 1000);
   }
@@ -62,6 +69,7 @@
     return { type: 'public-key', id: fromB64u(s.dataset.cred) };
   });
   btn.addEventListener('click', function () {
+    if (expired) { location.replace(reviewURL + '/approve'); return; }
     btn.disabled = true;
     say('Hold your key to the phone, or touch it.' + (key.dataset.uv === 'required' ? ' Then enter its PIN when the browser asks.' : ''));
     // Straight from the tap: Safari needs a user gesture for WebAuthn.

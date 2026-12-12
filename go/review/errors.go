@@ -48,6 +48,15 @@ const (
 	CodeArtifactNotELF   Code = "artifact-not-elf"   // 1308-1309
 	CodeArtifactTooLarge Code = "artifact-too-large" // hub only: keisi-ship has no size cap
 	CodeReviewBad        Code = "review-bad"         // hub only: a stored Review that does not check
+
+	// Default-branch builds (branch.go): hub only, all of them.
+	CodeNoBranch           Code = "no-branch"           // none configured for the app, or a bad name
+	CodeBranchUnresolvable Code = "branch-unresolvable" // the ref cannot be read, is another ref, or is no commit
+	CodeBranchMoved        Code = "branch-moved"        // the commit is not the head, or not on the branch
+	CodeBuildNotStarted    Code = "build-not-started"   // no run of release.yml for it (yet)
+	CodeBuildRunning       Code = "build-running"       // a run, not finished
+	CodeBuildFailed        Code = "build-failed"        // finished, and not a success
+	CodeFilesFailed        Code = "files-failed"        // a changed file's content cannot be read
 )
 
 // Refusal is a refusal: Msg says what keisi-ship would say (and, for what

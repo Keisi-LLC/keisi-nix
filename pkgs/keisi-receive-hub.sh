@@ -10,6 +10,16 @@
 #
 #   live <app>     answered here, as shiphub, without sudo and without
 #                  reading stdin: one line, "keisi-live <app> <state>"
+#   build <app>    answered the same way: "keisi-build <app> none",
+#                  "keisi-build <app> unknown" or
+#                  "keisi-build <app> <commit> <tag> <when> <sha256>": the
+#                  same state as live, and the SHA-256 of the binary that is
+#                  installed
+#   backup <app>   answered the same way: is the app's off-site backup proven
+#                  (services.keisi.backupCheck)? "keisi-backup <app> off" (not
+#                  checked here), "keisi-backup <app> ok <when>" (proven then,
+#                  recently enough), "keisi-backup <app> bad <when>" (too long
+#                  ago) or "keisi-backup <app> bad never"
 #   nonce <app>    answered here, as shiphub, without sudo and without
 #                  reading stdin: one line, "keisi-nonce <app> <nonce>"
 #   approved <app> <sha256> <commit> <tag> <expect> <notafter> <nonce> <credid> <authdata> <clientdata> <sig>
@@ -34,21 +44,37 @@
 # rule, with stdin untouched; it checks everything again, verifies the
 # approval, consumes the nonce, and only then lets keisi-ship-deploy read
 # the binary. Anything else is refused (exit 2), with nothing read and
-# nothing run. `live` is computed by keisi-ship-state.sh, the code
-# keisi-receive (the `ship` user) and keisi-ship-deploy use.
+# nothing run. `live` and `build` are computed by keisi-ship-state.sh, the
+# code keisi-receive (the `ship` user) and keisi-ship-deploy use; `backup` by
+# keisi-backup-state.sh, the code keisi-deploy refuses a deploy with. It only
+# reads the time of the last proof: shiphub cannot start a check.
 #
+#auto# #
+#auto# # This box has keisi.shipHub.automatic on, so one more request is accepted:
+#auto# #
+#auto# #   auto <app> <sha256> <commit> <tag> <expect>
+#auto# #                  a deploy nobody approved; the fields as above
+#auto# #
+#auto# # It is passed on, with stdin untouched, to keisi-hub-auto-deploy, as root
+#auto# # through a sudoers rule of its own; that checks everything again and refuses
+#auto# # (79) while a production copy is on the box.
+#auto# #
 # The values below are filled in by keisi-receive-hub.nix.
 apps=(@apps@)
 hub_deploy=@hubDeploy@
 sudo=@sudo@
+#auto# auto_deploy=@autoDeploy@
 nonce_dir=@nonceDir@
 nonce_ttl=900
 max_nonces=64
 
 @shipState@
 
+@backupState@
+
 refuse() {
-  printf 'keisi-receive-hub: refused: %s (expected "live <app>", "nonce <app>" or "approved <app> <sha256> <commit> <tag> <expect> <notafter> <nonce> <credid> <authdata> <clientdata> <sig>")\n' "$1" >&2
+  printf 'keisi-receive-hub: refused: %s (expected "live <app>", "build <app>", "backup <app>", "nonce <app>" or "approved <app> <sha256> <commit> <tag> <expect> <notafter> <nonce> <credid> <authdata> <clientdata> <sig>")\n' "$1" >&2
+#auto#   printf 'keisi-receive-hub: this box also takes "auto <app> <sha256> <commit> <tag> <expect>"\n' >&2
   exit 2
 }
 
@@ -99,6 +125,8 @@ req=${SSH_ORIGINAL_COMMAND-}
 [ "${#req}" -le 4096 ] || refuse "command too long"
 
 live_req="^live ($app_re)\$"
+build_req="^build ($app_re)\$"
+backup_req="^backup ($app_re)\$"
 nonce_req="^nonce ($app_re)\$"
 # BASH_REMATCH: 1 app, 2 sha256, 3 commit, 4 tag, 5 (tag's suffix), 6 expect,
 # 7 notafter, 8 nonce, 9 credid, 10 authdata, 11 clientdata, 12 sig. The
@@ -108,12 +136,32 @@ b64='([A-Za-z0-9_-]+)'
 approved_req="^approved ($app_re) ($sha_re) ($commit_re) ($tag_re) ($commit_re) ([1-9][0-9]{9}) ([0-9a-f]{32}) $b64 $b64 $b64 $b64\$"
 # The same, with expect none or unknown: refused, with a reason.
 terminal_req="^approved ($app_re) ($sha_re) ($commit_re) ($tag_re) (none|unknown) "
+#auto# # BASH_REMATCH: 1 app, 2 sha256, 3 commit, 4 tag, 5 (tag's suffix), 6 expect.
+#auto# auto_req="^auto ($app_re) ($sha_re) ($commit_re) ($tag_re) ($commit_re)\$"
+#auto# auto_terminal_req="^auto ($app_re) ($sha_re) ($commit_re) ($tag_re) (none|unknown)\$"
 
 if [[ $req =~ $live_req ]]; then
   app=${BASH_REMATCH[1]}
   is_app "$app" || refuse "$app is not an app on this box"
   ship_state "$app"
   printf 'keisi-live %s %s\n' "$app" "$state_line"
+  exit 0
+elif [[ $req =~ $build_req ]]; then
+  app=${BASH_REMATCH[1]}
+  is_app "$app" || refuse "$app is not an app on this box"
+  ship_state "$app"
+  case $state in
+    none | unknown) printf 'keisi-build %s %s\n' "$app" "$state" ;;
+    # rel_sha: what ship_state just hashed the installed binary to, and
+    # compared with the record.
+    *) printf 'keisi-build %s %s %s\n' "$app" "$state_line" "$rel_sha" ;;
+  esac
+  exit 0
+elif [[ $req =~ $backup_req ]]; then
+  app=${BASH_REMATCH[1]}
+  is_app "$app" || refuse "$app is not an app on this box"
+  backup_state "$app"
+  printf 'keisi-backup %s %s\n' "$app" "$backup${backup_when:+ $backup_when}"
   exit 0
 elif [[ $req =~ $nonce_req ]]; then
   app=${BASH_REMATCH[1]}
@@ -131,6 +179,13 @@ elif [[ $req =~ $approved_req ]]; then
   # fields[4] is the tag's optional suffix group.
   exec "$sudo" -n -- "$hub_deploy" "${fields[0]}" "${fields[1]}" "${fields[2]}" "${fields[3]}" \
     "${fields[5]}" "${fields[6]}" "${fields[7]}" "${fields[8]}" "${fields[9]}" "${fields[10]}" "${fields[11]}"
+#auto# elif [[ $req =~ $auto_req ]]; then
+#auto#   fields=("${BASH_REMATCH[@]:1}")
+#auto#   is_app "${fields[0]}" || refuse "${fields[0]} is not an app on this box"
+#auto#   # fields[4] is the tag's optional suffix group.
+#auto#   exec "$sudo" -n -- "$auto_deploy" "${fields[0]}" "${fields[1]}" "${fields[2]}" "${fields[3]}" "${fields[5]}"
+#auto# elif [[ $req =~ $auto_terminal_req ]]; then
+#auto#   refuse "expect ${BASH_REMATCH[6]}: a first release or an unknown base is shipped from the terminal (keisi-ship), not the hub"
 elif [[ $req =~ $terminal_req ]]; then
   refuse "expect ${BASH_REMATCH[6]}: a first release or an unknown base is shipped from the terminal (keisi-ship), not the hub"
 fi

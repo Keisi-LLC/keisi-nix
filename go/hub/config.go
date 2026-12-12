@@ -13,7 +13,9 @@ import (
 	"regexp"
 	"strings"
 
+	"keisi.dev/keisi-nix/go/aireview/client"
 	"keisi.dev/keisi-nix/go/approve"
+	"keisi.dev/keisi-nix/go/checks"
 	"keisi.dev/keisi-nix/go/hub/safe"
 	"keisi.dev/keisi-nix/go/review"
 )
@@ -43,9 +45,22 @@ type Config struct {
 	EnrolledKeysFile string `json:"enrolledKeysFile"`
 
 	// PollSeconds: how often each server is asked `live`; GitHubPollSeconds:
-	// how often each repo's tags and builds are looked at.
-	PollSeconds       int `json:"pollSeconds"`
-	GitHubPollSeconds int `json:"githubPollSeconds"`
+	// how often the tags and builds of each app that ships tags are looked
+	// at; AutomaticPollSeconds: how often the default branch of each
+	// automatic app is.
+	PollSeconds          int `json:"pollSeconds"`
+	GitHubPollSeconds    int `json:"githubPollSeconds"`
+	AutomaticPollSeconds int `json:"automaticPollSeconds"`
+
+	// ReviewSocket is keisi-hub-review's unix socket (modules/hub-review.nix),
+	// or "": no AI reviewers. ReviewInputLimit is that service's input limit:
+	// the hub leaves files out of a request, and says which, to stay under it.
+	ReviewSocket     string `json:"reviewSocket"`
+	ReviewInputLimit int    `json:"reviewInputLimit"`
+	// ReviewExpected are the names of the reviewers every review should have.
+	// One that keisi-hub-review does not have is listed all the same, as
+	// missing: its key was never set up.
+	ReviewExpected []string `json:"reviewExpected"`
 
 	// AllowLarge is keisi-ship's --allow-large for every review (default
 	// false): a review GitHub truncated is shown, with what was not shown,
@@ -80,6 +95,24 @@ type AppConfig struct {
 	Repo        string        `json:"repo"`
 	Targets     []string      `json:"targets"`
 	GoModGuards []GoModConfig `json:"goModGuards"`
+	// Automatic, if set, makes the app ship its default branch: every build
+	// of it goes to Automatic.Target by itself, and the other targets are
+	// offered what is live there. nil: the app ships tags, each approved.
+	Automatic *AutomaticConfig `json:"automatic"`
+	// Checks are the app's own additions to the fixed checks.
+	Checks ChecksConfig `json:"checks"`
+}
+
+// AutomaticConfig says which branch deploys where without an approval.
+type AutomaticConfig struct {
+	Branch string `json:"branch"`
+	Target string `json:"target"`
+}
+
+// ChecksConfig is checks.CompilePatterns' input.
+type ChecksConfig struct {
+	Paths []string `json:"paths"`
+	Words []string `json:"words"`
 }
 
 // GoModConfig is a review.GoModGuard.
@@ -144,8 +177,8 @@ func requireFields(data []byte) error {
 		return fmt.Errorf("config: %w", err)
 	}
 	for _, k := range []string{"listen", "origin", "rpId", "requireUserVerification", "stateDir", "apps", "targets",
-		"ssh", "sshKeyFile", "githubTokenFiles", "enrolledKeysFile", "pollSeconds", "githubPollSeconds", "allowLarge",
-		"testGitHubBaseURL", "links"} {
+		"ssh", "sshKeyFile", "githubTokenFiles", "enrolledKeysFile", "pollSeconds", "githubPollSeconds",
+		"automaticPollSeconds", "reviewSocket", "reviewInputLimit", "reviewExpected", "allowLarge", "testGitHubBaseURL", "links"} {
 		if _, ok := m[k]; !ok {
 			return fmt.Errorf("config: %q is missing", k)
 		}
@@ -183,8 +216,21 @@ func (c *Config) Validate() error {
 			return bad("ssh and sshKeyFile must be absolute, clean paths")
 		}
 	}
-	if c.PollSeconds < 30 || c.PollSeconds > 86400 || c.GitHubPollSeconds < 30 || c.GitHubPollSeconds > 86400 {
-		return bad("pollSeconds and githubPollSeconds must be 30 to 86400")
+	for _, n := range []int{c.PollSeconds, c.GitHubPollSeconds, c.AutomaticPollSeconds} {
+		if n < 30 || n > 86400 {
+			return bad("pollSeconds, githubPollSeconds and automaticPollSeconds must be 30 to 86400")
+		}
+	}
+	if c.ReviewSocket != "" && !absClean(c.ReviewSocket) {
+		return bad("reviewSocket must be \"\" (no AI reviewers) or an absolute, clean path")
+	}
+	if (c.ReviewSocket == "") != (c.ReviewInputLimit == 0) || c.ReviewInputLimit < 0 || c.ReviewInputLimit > client.HardInputLimit {
+		return bad("reviewInputLimit must be 1 to %d with a reviewSocket, and 0 without one", client.HardInputLimit)
+	}
+	for i, n := range c.ReviewExpected {
+		if !client.ValidName(n) || contains(c.ReviewExpected[:i], n) {
+			return bad("reviewExpected: %q is not a reviewer's name, or is there twice", n)
+		}
 	}
 	if len(c.Targets) == 0 {
 		return bad("no targets")
@@ -223,6 +269,17 @@ func (c *Config) Validate() error {
 			if _, ok := c.Targets[t]; !ok {
 				return bad("app %s: target %s is not in targets", name, t)
 			}
+		}
+		if a.Automatic != nil {
+			if a.Automatic.Branch == "" {
+				return bad("app %s: automatic needs a branch", name)
+			}
+			if !contains(a.Targets, a.Automatic.Target) {
+				return bad("app %s: automatic.target %s is not one of its targets", name, a.Automatic.Target)
+			}
+		}
+		if _, err := checks.CompilePatterns(a.Checks.Paths, a.Checks.Words); err != nil {
+			return bad("app %s: %v", name, err)
 		}
 	}
 	if len(c.Links) > maxLinks {
@@ -274,9 +331,24 @@ func (c *Config) reviewConfig() (review.Config, error) {
 		for _, g := range a.GoModGuards {
 			ra.GoModGuards = append(ra.GoModGuards, review.GoModGuard{Target: g.Target, Contains: g.Contains, Reason: g.Reason})
 		}
+		if a.Automatic != nil {
+			ra.Branch = a.Automatic.Branch
+		}
 		rc.Apps[name] = ra
 	}
 	return rc, rc.Validate()
+}
+
+// AutomaticTargets is, for each automatic app, the one server it may be
+// deployed to without an approval.
+func (c *Config) AutomaticTargets() map[string]string {
+	m := map[string]string{}
+	for name, a := range c.Apps {
+		if a.Automatic != nil {
+			m[name] = a.Automatic.Target
+		}
+	}
+	return m
 }
 
 // decodeStrict decodes exactly one JSON value into v: unknown fields and

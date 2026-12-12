@@ -1,7 +1,12 @@
 // keisi-hub is the operator's web service for reviewing and approving
-// releases from a phone (package hub).
+// releases from a phone, and for the automatic deploys to a staging server
+// (package hub).
 //
 //	keisi-hub <config.json>
+//	keisi-hub check-config <config.json>
+//
+// check-config only says whether the configuration is valid; it reads nothing
+// else (modules/hub.nix runs it when the system is built).
 //
 // It reads the configuration (strictly: an unknown or missing field stops
 // it), the GitHub tokens and checks the ssh key file, then listens on the
@@ -19,6 +24,7 @@ import (
 	"strings"
 	"syscall"
 
+	"keisi.dev/keisi-nix/go/aireview/client"
 	"keisi.dev/keisi-nix/go/github"
 	"keisi.dev/keisi-nix/go/hub"
 )
@@ -29,8 +35,14 @@ func die(format string, a ...any) {
 }
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "check-config" {
+		if _, err := hub.LoadConfig(os.Args[2]); err != nil {
+			die("%v", err)
+		}
+		return
+	}
 	if len(os.Args) != 2 {
-		die("usage: keisi-hub <config.json>")
+		die("usage: keisi-hub [check-config] <config.json>")
 	}
 	cfg, err := hub.LoadConfig(os.Args[1])
 	if err != nil {
@@ -54,10 +66,14 @@ func main() {
 	if cfg.TestGitHubBaseURL != "" {
 		fmt.Fprintf(os.Stderr, "keisi-hub: WARNING: testGitHubBaseURL is set (%s): this is a test configuration\n", cfg.TestGitHubBaseURL)
 	}
-	s, err := hub.New(cfg, hub.Deps{
+	deps := hub.Deps{
 		GitHub: gh,
-		Remote: &hub.SSHRemote{SSH: cfg.SSH, KeyFile: cfg.SSHKeyFile, Targets: cfg.Targets},
-	})
+		Remote: &hub.SSHRemote{SSH: cfg.SSH, KeyFile: cfg.SSHKeyFile, Targets: cfg.Targets, Automatic: cfg.AutomaticTargets()},
+	}
+	if cfg.ReviewSocket != "" {
+		deps.Reviewers = client.New(cfg.ReviewSocket)
+	}
+	s, err := hub.New(cfg, deps)
 	if err != nil {
 		die("%v", err)
 	}

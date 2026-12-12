@@ -1,18 +1,26 @@
 { config, lib, pkgs, ... }:
 
 # keisi-hub (services.keisi-hub): the web app the operator uses from a
-# phone to review a tagged build and approve its deploy with a security key.
+# phone to look at a new build and approve its deploy with a security key.
 # It runs as its own user behind Caddy, on the tailnet only:
 #
 #   phone ──https (tailnet)──▶ Caddy (Tailscale certificate)
 #         ──unix socket──▶ keisi-hub ──ssh──▶ shiphub@<server> (keisi.shipHub)
 #                                     └─https─▶ api.github.com (read-only token)
 #
-# The hub holds no power to deploy on its own: each server's
+# With `apps.<name>.automatic`, every commit on the app's default branch goes
+# to one staging server by itself once its build has succeeded, and the hub
+# then prepares a review of shipping that same build to the app's other
+# servers: what fixed checks and the AI reviewers (services.keisi-hub.review)
+# say about it. The operator reads that, taps Ship and touches the key.
+# Without `automatic` an app ships git tags, each approved for each server.
+#
+# The hub holds no power to deploy to production on its own: each server's
 # keisi-hub-deploy verifies the security key's signature over the exact
-# binary before anything is deployed (modules/ship.nix). What the hub holds
-# is an ssh key that reaches `shiphub` (read live state, hand over approved
-# deploys), read-only GitHub tokens, and its sessions.
+# binary before anything is deployed (modules/ship.nix). Only a server that
+# says so itself (keisi.shipHub.automatic, staging servers only) takes a build
+# without one. What the hub holds is an ssh key that reaches `shiphub` (read
+# live state, hand over deploys), read-only GitHub tokens, and its sessions.
 #
 # Import it on the hub host only (it does not need the apps baseline):
 #
@@ -20,7 +28,12 @@
 #   services.keisi-hub = {
 #     enable = true;
 #     hostName = "keisi-hub.taila70b3f.ts.net";
-#     apps.waitlist = { repo = "Keisi-LLC/waitlist"; targets = [ "lcbuild" ]; };
+#     apps.waitlist = {
+#       repo = "Keisi-LLC/waitlist";
+#       targets = [ "keisi-home" "lcbuild" ];
+#       automatic = { branch = "main"; target = "keisi-home"; };
+#     };
+#     targets.keisi-home = { host = "keisi-home"; hostKey = "ssh-ed25519 AAAA..."; };
 #     targets.lcbuild = { host = "lcbuild"; hostKey = "ssh-ed25519 AAAA..."; };
 #     approvalKeys = [ { name = "yubikey-a"; credentialId = "..."; publicKey = "B..."; } ];
 #     githubTokenFiles."Keisi-LLC" = config.sops.secrets."keisi-hub/github".path;
@@ -28,7 +41,8 @@
 #   };
 #
 # Each server then needs keisi.shipHub with the hub's public ssh key, the
-# same approvalKeys, rpId = hostName and origin = "https://${hostName}".
+# same approvalKeys, rpId = hostName and origin = "https://${hostName}"; and
+# the automatic one keisi.shipHub.automatic = true.
 #
 # First install (no key exists yet; a key can only be enrolled on a page at
 # the hub's own origin): install with approvalKeys = [ ]; open
@@ -59,14 +73,26 @@ let
 
   knownHosts = name: t: pkgs.writeText "keisi-hub-known-hosts-${name}" "${t.host} ${t.hostKey}\n";
 
-  configFile = pkgs.writeText "keisi-hub.json" (builtins.toJSON {
+  # Checked when the system is built, by the program that will read it: a bad
+  # pattern in `checks`, say, fails the build and not the hub.
+  configFile = pkgs.runCommand "keisi-hub.json" { } ''
+    cp ${configUnchecked} $out
+    ${package}/bin/keisi-hub check-config $out
+  '';
+
+  configUnchecked = pkgs.writeText "keisi-hub-unchecked.json" (builtins.toJSON {
     listen = "unix:${socket}";
     origin = "https://${cfg.hostName}";
     rpId = cfg.hostName;
     inherit (cfg) requireUserVerification allowLarge pollSeconds;
     githubPollSeconds = cfg.gitHubPollSeconds;
+    inherit (cfg) automaticPollSeconds;
     inherit stateDir;
-    apps = lib.mapAttrs (_: a: { inherit (a) repo targets goModGuards; }) cfg.apps;
+    apps = lib.mapAttrs (_: a: { inherit (a) repo targets goModGuards automatic checks; }) cfg.apps;
+    # "" without reviewers: every page then says that none are set up.
+    reviewSocket = if cfg.review.socket == null then "" else cfg.review.socket;
+    reviewInputLimit = if cfg.review.socket == null then 0 else cfg.review.inputLimit;
+    reviewExpected = cfg.review.expected;
     targets = lib.mapAttrs (n: t: { inherit (t) host; knownHostsFile = "${knownHosts n t}"; }) cfg.targets;
     ssh = "${pkgs.openssh}/bin/ssh";
     sshKeyFile = "${credDir}/ssh-key";
@@ -82,6 +108,10 @@ let
   owners = lib.unique (map (a: builtins.head (lib.splitString "/" a.repo)) (lib.attrValues cfg.apps));
 in
 {
+  # services.keisi-hub.review: AI models' second opinion, off by default.
+  # (Its `expected` is the hub's own: it counts without any reviewer too.)
+  imports = [ ./hub-review.nix ];
+
   options.services.keisi-hub = {
     enable = mkEnableOption "keisi-hub, the phone web app that reviews and approves ships";
 
@@ -126,6 +156,64 @@ in
             });
             default = [ ];
             description = "keisi-ship's go.mod guards for this app (keisi-ship's targets.yml goModGuards).";
+          };
+          automatic = mkOption {
+            type = types.nullOr (types.submodule {
+              options = {
+                branch = mkOption {
+                  type = types.str;
+                  default = "main";
+                  description = "The repository's default branch, which release.yml builds on every push.";
+                };
+                target = mkOption {
+                  type = types.str;
+                  example = "keisi-home";
+                  description = "The staging server: one of the app's targets, with keisi.shipHub.automatic = true.";
+                };
+              };
+            });
+            default = null;
+            example = { branch = "main"; target = "keisi-home"; };
+            description = ''
+              Deploy every commit that becomes the branch's head to the target
+              once its build has succeeded, without an approval. Each commit
+              is deployed once: after a rollback by hand, or a failed deploy,
+              the target is left alone until the next merge (or "Try again" on
+              the dashboard). The app's other targets are then offered exactly
+              what is live on that one, for an approval with the key, and
+              going back to what was live on them before; tags play no part.
+
+              The target refuses while it holds a copy of production data
+              (keisi-stage); the hub waits. The first release of an app on a
+              server is shipped with keisi-ship.
+
+              null: the app ships git tags, each approved for each target.
+            '';
+          };
+          checks = mkOption {
+            type = types.submodule {
+              options = {
+                paths = mkOption {
+                  type = types.listOf types.str;
+                  default = [ ];
+                  example = [ "^internal/session/" ];
+                  description = "Regular expressions (Go's) for paths whose change is worth a look.";
+                };
+                words = mkOption {
+                  type = types.listOf types.str;
+                  default = [ ];
+                  example = [ "IsOwner" ];
+                  description = "Regular expressions (Go's) for changed lines that are worth a look.";
+                };
+              };
+            };
+            default = { };
+            description = ''
+              What in this app decides who may do what (sign-in, sessions,
+              permissions), on top of what the fixed checks look for in every
+              app. They only add flags to the review page. Checked when the
+              system is built.
+            '';
           };
         };
       });
@@ -255,7 +343,19 @@ in
     gitHubPollSeconds = mkOption {
       type = types.ints.between 30 86400;
       default = 300;
-      description = "How often each repository's newest tags and builds are looked at (and push notifications sent).";
+      description = "How often each repository's newest tags and builds are looked at (apps without `automatic`).";
+    };
+
+    automaticPollSeconds = mkOption {
+      type = types.ints.between 30 86400;
+      default = 60;
+      description = ''
+        How often each automatic app's branch is looked at. That is one
+        GitHub request when nothing is new and four while a build runs, so
+        seven apps at 60 seconds make 420 requests an hour, and 1,680 in an
+        hour in which all seven build all the time; a token may make 5,000.
+        (A new review adds about ten, and up to one per changed file.)
+      '';
     };
 
     caddy = mkOption {
@@ -328,6 +428,10 @@ in
         message = "services.keisi-hub.apps.<name>.targets: at least one, each defined in services.keisi-hub.targets.";
       }
       {
+        assertion = lib.all (a: a.automatic == null || lib.elem a.automatic.target a.targets) (lib.attrValues cfg.apps);
+        message = "services.keisi-hub.apps.<name>.automatic.target must be one of the app's targets.";
+      }
+      {
         assertion = lib.all (n: builtins.match nameRe n != null) (lib.attrNames cfg.targets)
           && lib.all (t: builtins.match hostRe t.host != null) (lib.attrValues cfg.targets);
         message = "services.keisi-hub.targets: names as networking.hostName (lower case), hosts lower-case DNS names.";
@@ -344,6 +448,10 @@ in
       {
         assertion = lib.all (o: builtins.match "[A-Za-z0-9-]+" o != null) (lib.attrNames cfg.githubTokenFiles);
         message = "services.keisi-hub.githubTokenFiles: keys are GitHub owner names.";
+      }
+      {
+        assertion = lib.length cfg.review.expected <= 8 && lib.allUnique cfg.review.expected;
+        message = "services.keisi-hub.review.expected: at most 8 names, each once.";
       }
       {
         assertion = test.testGitHubBaseURL == null || lib.hasPrefix "https://" test.testGitHubBaseURL;
@@ -399,9 +507,12 @@ in
         # at most 128 MiB of JSON, which each review page reads and decodes
         # (roughly 300 MiB at the worst for one request). 1 GiB is three such
         # requests at once and the rest of the hub; past it the kernel kills
-        # the hub, which restarts. GOMEMLIMIT makes Go collect garbage harder
-        # well before that. Tasks: Go's threads, plus one ssh per server
-        # being asked something (the poller, a prepare, a deploy).
+        # the hub, which restarts. What the hub does by itself (making
+        # reviews, checking them) holds one review at a time; what waits for
+        # an AI reviewer is its input only (review.inputLimit). GOMEMLIMIT
+        # makes Go collect garbage harder well before the limit. Tasks: Go's
+        # threads, plus one ssh per server being asked something (the poller,
+        # a prepare, a deploy).
         MemoryMax = "1G";
         Environment = [ "GOMEMLIMIT=768MiB" ];
         TasksMax = 128;

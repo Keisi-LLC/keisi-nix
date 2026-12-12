@@ -34,6 +34,15 @@ type cellState struct {
 	Tag     string    `json:"tag"`
 	When    string    `json:"when"`
 	Err     int       `json:"err"` // cellErr
+
+	// Backups (backups.go): the last answer to `backup`, "ok", "bad" or ""
+	// (none, or not checked there), since when ("": never proven), when it
+	// came, and when the operator was last told that something is wrong
+	// (zero: nothing to take back).
+	Backup      string    `json:"backup,omitempty"`
+	BackupWhen  string    `json:"backupWhen,omitempty"`
+	BackupAsked time.Time `json:"backupAsked,omitzero"`
+	BackupTold  time.Time `json:"backupTold,omitzero"`
 }
 
 type tagState struct {
@@ -86,7 +95,7 @@ func newDashboard(s *Server) *dashboard {
 
 func (f *dashFile) valid() bool {
 	for _, c := range f.Cells {
-		if c == nil || !approve.ValidTarget(c.Target) || c.Kind < 0 || c.Kind > 3 || c.Err < 0 || c.Err > 2 {
+		if c == nil || !approve.ValidTarget(c.Target) || c.Kind < 0 || c.Kind > 3 || c.Err < 0 || c.Err > 2 || !c.backupValid() {
 			return false
 		}
 		if _, err := ParseAppName(c.App); err != nil {
@@ -123,6 +132,20 @@ func (d *dashboard) cellLocked(app, target string) *cellState {
 	c := &cellState{App: app, Target: target}
 	d.f.Cells = append(d.f.Cells, c)
 	return c
+}
+
+// freshCell is what target last said is live for app, if that is a commit
+// and not old.
+func (d *dashboard) freshCell(app, target string) (cellState, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	c := *d.cellLocked(app, target)
+	return c, c.Err == int(cellOK) && c.Kind == int(liveCommit) && d.s.now().Sub(c.Checked) <= d.s.staleLive()
+}
+
+// staleLive is how old an answer to `live` may be and still count.
+func (s *Server) staleLive() time.Duration {
+	return time.Duration(2*s.cfg.PollSeconds+60) * time.Second
 }
 
 func (d *dashboard) tagLocked(app string) *tagState {
@@ -184,6 +207,7 @@ func (d *dashboard) pollLive(ctx context.Context) {
 	d.f.Polled = d.s.now().UTC()
 	d.saveLocked()
 	d.mu.Unlock()
+	d.s.kickCandidates()
 }
 
 // tagOrder compares two valid tags: date, then the .N suffix (none first).
@@ -231,6 +255,9 @@ func (d *dashboard) newestTags(ctx context.Context, repo string) ([]string, erro
 func (d *dashboard) pollTags(ctx context.Context) {
 	now := d.s.now()
 	for app, a := range d.s.cfg.Apps {
+		if a.Automatic != nil {
+			continue // ships its default branch (automatic.go)
+		}
 		d.mu.Lock()
 		skip := now.Before(d.nextGH[app])
 		d.mu.Unlock()
@@ -297,16 +324,17 @@ func (d *dashboard) pollTags(ctx context.Context) {
 	}
 }
 
-// loop polls until ctx ends: servers every PollSeconds, GitHub every
-// GitHubPollSeconds, or at once when kicked.
+// loop polls until ctx ends: servers every PollSeconds (their backups every
+// hour), GitHub every GitHubPollSeconds, or at once when kicked.
 func (d *dashboard) loop(ctx context.Context) {
 	live := time.NewTicker(time.Duration(d.s.cfg.PollSeconds) * time.Second)
 	gh := time.NewTicker(time.Duration(d.s.cfg.GitHubPollSeconds) * time.Second)
-	clean := time.NewTicker(time.Hour)
+	hourly := time.NewTicker(backupEvery)
 	defer live.Stop()
 	defer gh.Stop()
-	defer clean.Stop()
+	defer hourly.Stop()
 	d.pollLive(ctx)
+	d.pollBackups(ctx)
 	d.pollTags(ctx)
 	d.notify(ctx)
 	for {
@@ -323,8 +351,9 @@ func (d *dashboard) loop(ctx context.Context) {
 			d.pollLive(ctx)
 			d.pollTags(ctx)
 			d.notify(ctx)
-		case <-clean.C:
+		case <-hourly.C:
 			d.s.cleanup()
+			d.pollBackups(ctx)
 		}
 	}
 }
@@ -338,9 +367,16 @@ func (d *dashboard) refresh(ctx context.Context) {
 		delete(d.nextGH, app) // a deliberate refresh tries GitHub again
 	}
 	d.mu.Unlock()
+	for _, a := range d.s.auto {
+		a.mu.Lock()
+		a.ghNext = time.Time{}
+		a.mu.Unlock()
+		a.wake()
+	}
 	d.pollLive(ctx)
 	d.pollTags(ctx)
 	d.notify(ctx)
+	d.pollBackups(ctx)
 }
 
 // ---- Web Push ------------------------------------------------------------------------
@@ -421,7 +457,7 @@ func (d *dashboard) notify(ctx context.Context) {
 	p := d.subs
 	p.mu.Lock()
 	for _, t := range d.f.Tags {
-		if t.Built == "" || t.Err != int(ghOK) {
+		if t.Built == "" || t.Err != int(ghOK) || d.s.cfg.Apps[t.App].Automatic != nil {
 			continue
 		}
 		key := t.App + " " + t.Built
@@ -444,24 +480,37 @@ func (d *dashboard) notify(ctx context.Context) {
 	}
 	p.seeded = true
 	p.saveNotifiedLocked()
-	subs := append([]webpush.Subscription(nil), p.Subs...)
 	p.mu.Unlock()
 	d.mu.Unlock()
 	for _, m := range send {
-		// Only the app name and tag: validated words.
-		payload, _ := json.Marshal(map[string]string{"title": m.app + " " + m.tag + " is built", "body": "Ready to review in keisi-hub.", "url": "/"})
-		for _, sub := range subs {
-			err := d.s.push.Send(ctx, sub, payload, 24*3600)
-			switch {
-			case errors.Is(err, webpush.ErrGone):
-				d.s.logf("keisi-hub: push subscription gone; dropped")
-				p.remove(sub.Endpoint)
-			case err != nil:
-				d.s.logf("keisi-hub: push failed: %v", err)
-			}
-		}
-		d.s.logf("keisi-hub: notified %d subscriptions: %s %s is built", len(subs), m.app, m.tag)
+		d.s.pushAll(ctx, m.app+" "+m.tag+" is built", "Ready to review in keisi-hub.", "/")
 	}
+}
+
+// pushAll sends a notification to every subscribed device. title and body
+// are fixed words, counts, and app, target and tag names, all validated:
+// never text from a repo, a server or a model. url is a path on the hub that
+// sw.js opens if it knows its form.
+func (s *Server) pushAll(ctx context.Context, title, body, url string) {
+	// A hub that is stopping still says what it came to know.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+	p := s.dash.subs
+	p.mu.Lock()
+	subs := append([]webpush.Subscription(nil), p.Subs...)
+	p.mu.Unlock()
+	payload, _ := json.Marshal(map[string]string{"title": title, "body": body, "url": url})
+	for _, sub := range subs {
+		err := s.push.Send(ctx, sub, payload, 24*3600)
+		switch {
+		case errors.Is(err, webpush.ErrGone):
+			s.logf("keisi-hub: push subscription gone; dropped")
+			p.remove(sub.Endpoint)
+		case err != nil:
+			s.logf("keisi-hub: push failed: %v", err)
+		}
+	}
+	s.logf("keisi-hub: notified %d subscriptions: %s | %s | %s", len(subs), title, body, url)
 }
 
 func (p *pushStore) remove(endpoint string) bool {
@@ -577,6 +626,7 @@ func (s *Server) getDashboard(w http.ResponseWriter, r *http.Request, sess *sess
 	v.VAPIDKey, _ = safe.ParseB64(approve.EncodeB64(s.vapid.Public()))
 
 	v.Polled, v.Apps = s.dashApps(now)
+	s.addOffers(v.Apps)
 	rows, _, _ := s.readHistory()
 	for i, h := range rows {
 		if i == 5 {
@@ -588,6 +638,7 @@ func (s *Server) getDashboard(w http.ResponseWriter, r *http.Request, sess *sess
 		hv.Tag, _ = safe.ParseTag(h.Tag)
 		hv.Commit, _ = safe.ParseCommit(h.Commit)
 		hv.Signer, _ = safe.ParseKeyName(h.Signer)
+		hv.Automatic, hv.Rollback = h.Kind == kindAutomatic, h.Rollback
 		hv.Job, _ = safe.ParseID(h.Job)
 		v.History = append(v.History, hv)
 	}
@@ -598,7 +649,7 @@ func (s *Server) getDashboard(w http.ResponseWriter, r *http.Request, sess *sess
 // read under the dashboard's lock.
 func (s *Server) dashApps(now time.Time) (safe.Time, []dashAppView) {
 	d := s.dash
-	staleLive := time.Duration(2*s.cfg.PollSeconds+60) * time.Second
+	staleLive := s.staleLive()
 	staleGH := time.Duration(2*s.cfg.GitHubPollSeconds+60) * time.Second
 	apps := make([]string, 0, len(s.cfg.Apps))
 	for a := range s.cfg.Apps {
@@ -615,6 +666,10 @@ func (s *Server) dashApps(now time.Time) (safe.Time, []dashAppView) {
 	for _, app := range apps {
 		av := dashAppView{}
 		av.App, _ = safe.ParseApp(app)
+		if a := s.auto[app]; a != nil {
+			av.Automatic, av.Auto = true, s.autoView(a)
+		}
+		auto := s.automatic(app)
 		t := d.tagLocked(app)
 		if !t.Checked.IsZero() {
 			av.TagsChecked = safe.At(t.Checked)
@@ -626,7 +681,13 @@ func (s *Server) dashApps(now time.Time) (safe.Time, []dashAppView) {
 		av.Built, _ = safe.ParseTag(t.Built)
 		av.BuiltCommit, _ = safe.ParseCommit(t.BuiltCommit)
 		targets := append([]string(nil), s.cfg.Apps[app].Targets...)
-		sort.Strings(targets)
+		sort.Slice(targets, func(i, k int) bool {
+			// The automatic one first: what runs there is what the others get.
+			if auto != nil && (targets[i] == auto.Target) != (targets[k] == auto.Target) {
+				return targets[i] == auto.Target
+			}
+			return targets[i] < targets[k]
+		})
 		for _, tg := range targets {
 			c := d.cellLocked(app, tg)
 			cv := dashCellView{State: liveKind(c.Kind), Err: cellErr(c.Err)}
@@ -641,19 +702,113 @@ func (s *Server) dashApps(now time.Time) (safe.Time, []dashAppView) {
 				if when, err := time.Parse(time.RFC3339, c.When); err == nil {
 					cv.When = safe.At(when)
 				}
-				if t.Built != "" && c.Err == int(cellOK) {
+				if auto == nil && t.Built != "" && c.Err == int(cellOK) {
 					cv.UpToDate = c.Commit == t.BuiltCommit
 					cv.CanReview = !cv.UpToDate && tagLess(c.Tag, t.Built)
 					cv.LiveNewer = !cv.UpToDate && !cv.CanReview
 				}
 			}
+			cv.Backup, cv.BackupWhen, cv.BackupAsked = c.backups(now), c.provenAt(), safe.At(c.BackupAsked)
+			cv.BackupAgo = safe.Ago(cv.BackupWhen, now)
 			if j, busy := s.appTargetBusy(app, tg); busy {
 				cv.HasJob = true
 				cv.Job, _ = safe.ParseID(j)
+			}
+			if auto != nil {
+				cv.Home, cv.Only = tg == auto.Target, len(targets) == 2
 			}
 			av.Cells = append(av.Cells, cv)
 		}
 		out = append(out, av)
 	}
 	return polled, out
+}
+
+// autoView words an automatic app's state.
+func (s *Server) autoView(a *autoApp) autoView {
+	st := a.get()
+	a.mu.Lock()
+	v := autoView{GitHub: a.ghErr}
+	a.mu.Unlock()
+	v.Label, _ = safe.ParseTag(st.Label)
+	v.Commit, _ = safe.ParseCommit(st.Commit)
+	if !st.Changed.IsZero() {
+		v.Since = safe.At(st.Changed)
+	}
+	waits := map[string]autoWord{whyNone: wordSoon, whyUnreachable: wordUnreachable, whyBadReply: wordBadReply, whyBusy: wordBusy,
+		whyMoved: wordSoon, whyCopy: wordCopy, whyLost: wordLost, whyDownload: wordDownload}
+	fails := map[string]autoWord{whyUnusable: wordBuildUnusable, whyRefused: wordFailedRefused, whyDamaged: wordFailedDamaged,
+		whyHealth: wordFailedHealth, whyBackup: wordFailedBackup, whyDiffers: wordFailedDiffers, whyUnknown: wordFailedUnknown, whyTries: wordFailedTries, whyState: wordState}
+	switch st.Phase {
+	case autoWaiting:
+		v.Word = wordBuilding
+	case autoBuildFailed:
+		v.Word, v.Bad, v.CanRetry = wordBuildFailed, true, true
+		if st.Reason == whyExpired {
+			v.Word = wordBuildExpired
+		} else if st.Reason == whyUnusable {
+			v.Word = wordBuildUnusable
+		}
+	case autoReady:
+		v.Word = waits[st.Reason]
+		v.Wait = st.Reason != whyNone
+		v.CanRetry = v.Wait
+	case autoFirst:
+		v.Word, v.Wait = wordFirst, true
+	case autoSending:
+		v.Word = wordDeploying
+	case autoUnsure:
+		v.Word, v.Wait = wordChecking, true
+	case autoFailed:
+		v.Word, v.Bad, v.CanRetry = fails[st.Reason], true, true
+	}
+	if st.Phase != autoLive && st.Job != "" {
+		if _, err := os.Stat(s.jobDir(st.Job)); err == nil {
+			v.Job, err = safe.ParseID(st.Job)
+			v.HasJob = err == nil
+		}
+	}
+	return v
+}
+
+// addOffers says what each automatic app's other targets can be shipped.
+func (s *Server) addOffers(apps []dashAppView) {
+	for i := range apps {
+		app := apps[i].App.String()
+		auto := s.automatic(app)
+		if auto == nil {
+			continue
+		}
+		home, ok1 := s.dash.freshCell(app, auto.Target)
+		for k := range apps[i].Cells {
+			cv := &apps[i].Cells[k]
+			if cv.Home {
+				continue
+			}
+			prod, ok2 := s.dash.freshCell(app, cv.Target.String())
+			c := s.cands.get(app, cv.Target.String())
+			switch {
+			case !ok1 || !ok2:
+			case home.Commit == prod.Commit:
+				cv.Offer = offerUpToDate
+			case c.Commit != home.Commit || c.Base != prod.Commit || c.Making || c.Review == "" && c.Code == "":
+				cv.Offer = offerMaking
+			case c.Review != "":
+				m, err := s.loadMeta(c.Review)
+				if err != nil {
+					cv.Offer = offerMaking
+					continue
+				}
+				vd := s.verdictOf(m)
+				cv.Offer, cv.Flags, cv.Missing = offerReady, len(vd.Flags), len(vd.Missing)
+				if vd.Running {
+					cv.Offer = offerReviewing
+				}
+				cv.Review, err = safe.ParseID(c.Review)
+				cv.HasReview = err == nil
+			default:
+				cv.Offer = offerNone
+			}
+		}
+	}
 }

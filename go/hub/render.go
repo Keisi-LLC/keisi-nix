@@ -40,6 +40,7 @@ const (
 
 const (
 	pageReview   textPage = "review"
+	pageDiff     textPage = "diff"
 	pageItem     textPage = "item"
 	pageJob      textPage = "job"
 	pageHistory  textPage = "history"
@@ -56,7 +57,7 @@ var scriptViews = map[scriptPage]scriptView{
 	pageApprove:   approveView{},
 }
 
-var textPages = []textPage{pageReview, pageItem, pageJob, pageHistory, pageRefused, pageProblems, pageError}
+var textPages = []textPage{pageReview, pageDiff, pageItem, pageJob, pageHistory, pageRefused, pageProblems, pageError}
 
 // Content-Security-Policies.
 const (

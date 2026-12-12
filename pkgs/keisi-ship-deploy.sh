@@ -27,11 +27,21 @@
 #   exit 76   the app's state is not <expect>; nothing read, nothing deployed
 #   exit 75   a deploy of this app is already under way, or the deploy could
 #             not be prepared; nothing deployed
+#   exit 74   keisi-deploy refused: there is no backup of the app's data to go
+#             back to; nothing deployed, the old version never stopped
 #   exit 2    bad arguments; nothing read, nothing deployed
 #   other     keisi-deploy's own status (0: live), except that 2, 75, 76, 97
 #             and 255 become 1, so those always mean "nothing deployed" (or,
 #             for 255, a lost connection) to keisi-ship
 #
+#auto# # This is the build keisi-hub-auto-deploy runs (keisi.shipHub.automatic), for
+#auto# # deploys nobody approved; `ship` and approved deploys have their own. It also
+#auto# # refuses while a production copy is on the box (keisi-prodcopy.sh):
+#auto# #   exit 79   a production copy is loaded or loading, or that could not be
+#auto# #             determined; nothing deployed. Checked with the app's lock held
+#auto# #             before anything is read, and again once the upload is verified.
+#auto# #             (keisi-deploy's own 79 becomes 1, as above.)
+#auto# #
 # keisi-deploy runs in its own transient unit, keisi-deploy-<app>, so a
 # dropped connection cannot stop a deploy or a rollback halfway, and a second
 # deploy of the same app is refused while one runs. Its output comes back
@@ -93,6 +103,12 @@ not_now() {
 exec 9>"$state_dir/$app.lock" || not_now "cannot open the deploy lock for $app"
 flock -n 9 || not_now "a deploy of $app is already under way on this box"
 
+#auto# @prodcopy@
+#auto#
+#auto# # keisi-stage-load holds this same lock while it loads a copy into this app,
+#auto# # so none can start for it from here on.
+#auto# no_prodcopy
+#auto#
 # Not one byte of stdin is read unless the record is what the caller expects.
 if [ -n "$commit" ]; then
   ship_state "$app"
@@ -176,6 +192,9 @@ write_record() {
   printf 'keisi-ship: recorded %s %s as live for %s\n' "$commit" "$tag" "$app" >&2 || true
 }
 
+#auto# # Again: the upload can take 15 minutes, and another app's copy needs only
+#auto# # that app's lock.
+#auto# no_prodcopy
 echo 'keisi-ship: upload verified; deploying' >&2
 rc=0
 systemd-run --wait --pipe --collect --service-type=exec --unit="keisi-deploy-$app" \
@@ -184,4 +203,5 @@ if [ "$rc" -eq 0 ] && [ -n "$commit" ]; then
   write_record || true
 fi
 case $rc in 2 | 75 | 76 | 97 | 255) rc=1 ;; esac
+#auto# case $rc in 79) rc=1 ;; esac
 exit "$rc"

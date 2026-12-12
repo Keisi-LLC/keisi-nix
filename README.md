@@ -21,21 +21,27 @@ can pin it. Lives here only as the authoring home.
 | Output | What it is |
 |---|---|
 | `nixosModules.base` | box baseline: ssh hardening, firewall, `deploy` sudoer, gc, sops age identity; `keisi.tailnetOnly` (`modules/tailnet.nix`) and `keisi.healthcheck` (`modules/healthcheck.nix`) |
-| `nixosModules.apps` | `services.keisi` — the templated `app@` unit + Caddy routing + `keisi-deploy`, opt-in PostgreSQL with backups (`services.keisi.postgres`, `modules/postgres.nix`, `modules/postgres-backup.nix`), keisi-ship's `ship` user and keisi-hub's `shiphub` user (`modules/ship.nix`), `restrictedClients`, Mailpit (`modules/mailpit.nix`), `keisi.stagingCopy` for a staging box (`modules/staging-copy.nix`), an app's second listener (`services.keisi.listeners`), and RustFS object storage for a dev server (`services.keisi.rustfs`, `modules/rustfs.nix`) |
+| `nixosModules.apps` | `services.keisi` — the templated `app@` unit + Caddy routing + `keisi-deploy`, opt-in PostgreSQL with backups (`services.keisi.postgres`, `modules/postgres.nix`, `modules/postgres-backup.nix`), keisi-ship's `ship` user and keisi-hub's `shiphub` user (`modules/ship.nix`), `restrictedClients`, Mailpit (`modules/mailpit.nix`), `keisi.stagingCopy` for a staging box (`modules/staging-copy.nix`), an app's second listener (`services.keisi.listeners`), RustFS object storage for a dev server (`services.keisi.rustfs`, `modules/rustfs.nix`), and the proof that a SQLite app's off-site copy is good (`services.keisi.backupCheck`, `modules/backup-check.nix`) |
 | `lib.mkHost { system; hostName; modules; }` | a `nixosSystem` = base + apps + sops |
 | `packages.<sys>.keisi-deploy` | the on-box deploy tool |
 | `checks.<sys>.keisi-ship` | NixOS VM test of the `ship` user (`nix flake check`; needs KVM) |
 | `checks.<sys>.keisi-ship-hub` | NixOS VM test of the `shiphub` user: nonces, approved deploys, replays, every refusal, and the `ship` user beside it (needs KVM) |
-| `checks.<sys>.keisi-ship-hub-guard` | `keisi.shipHub` refuses bad configurations (evaluation, and `check-keys` on a point off the curve) |
-| `nixosModules.hub` | `services.keisi-hub` (`modules/hub.nix`) — keisi-hub itself, on its own host: the phone web app that reviews a build and approves its deploy with a security key; behind Caddy with a Tailscale certificate |
+| `checks.<sys>.keisi-ship-hub-auto` | NixOS VM test of `keisi.shipHub.automatic`: deploys without an approval on a staging box, their refusals, and none while a production copy is on the box (needs KVM) |
+| `checks.<sys>.keisi-ship-hub-guard` | `keisi.shipHub` refuses bad configurations, and `keisi.shipHub.automatic` a production box (evaluation, and `check-keys` on a point off the curve) |
+| `nixosModules.hub` | `services.keisi-hub` (`modules/hub.nix`) — keisi-hub itself, on its own host: the phone web app that deploys each merge to the staging box, reviews the build and approves its deploy to production with a security key; behind Caddy with a Tailscale certificate |
 | `packages.<sys>.keisi-hub` | the hub (`go/hub`, `go/cmd/keisi-hub`); its build runs the unit tests of every package it is made from |
-| `checks.<sys>.keisi-hub` | NixOS VM test of keisi-hub end to end: sign-in, review, marks, approval and a real `shiphub` deploy over ssh, with a fake GitHub over TLS (needs KVM) |
+| `checks.<sys>.keisi-hub` | NixOS VM test of keisi-hub end to end, with real `shiphub` users over ssh, a fake GitHub over TLS and fake AI reviewers: sign-in, a tag's review and approval; a merge that goes to a staging box by itself, its review, the approval for production with one touch, going back, and what happens when a build or a deploy fails (needs KVM) |
+| `services.keisi-hub.review` (in `nixosModules.hub`) | keisi-hub-review (`modules/hub-review.nix`, `go/aireview`): AI models' security review and summary of a release, in a service of its own that holds the AI credentials; off by default |
+| `packages.<sys>.keisi-hub-review` | that service; its build runs `go/aireview`'s unit tests |
+| `checks.<sys>.keisi-hub-review` | NixOS VM test of it against a fake provider: who can use the socket and read the credentials, what the unit and its proxy reach, every kind of bad answer, the Claude Code sandbox, restarts, the daily limit (needs KVM) |
+| `checks.<sys>.keisi-hub-review-guard` | `services.keisi-hub.review` refuses bad configurations, and a hub without reviewers has nothing of it (evaluation only) |
 | `packages.<sys>.keisi-approve-verify` | checks a keisi-hub approval on a box (`go/approve`); `keisi-approve-testsign` is its test-only signer |
 | `checks.<sys>.staging-access` | NixOS VM test of a tailnet-only staging box: firewall, `restrictedClients` and the prodcopy flags, Mailpit's password and relay |
 | `checks.<sys>.keisi-stage` | NixOS VM test of `keisi.stagingCopy` (needs KVM) |
 | `checks.<sys>.keisi-stage-guard` | `keisi.stagingCopy` refuses to evaluate on a production box (evaluation only) |
 | `checks.<sys>.rustfs` | NixOS VM test of `services.keisi.rustfs` and `services.keisi.listeners`: RustFS on loopback with keys made on the box, each app's bucket, bucket-scoped user and env file, a real `app@` start reading it, S3 and STS through Caddy (the user's and the session policy enforced, no anonymous access, no admin API), a dropped app disabled, RustFS down and a reboot, the second listener refused to restricted clients (IPv4, IPv6, uppercase Host), and apps using neither left on the plain template (needs KVM) |
 | `checks.<sys>.postgres` | NixOS VM test of `services.keisi.postgres` beside a SQLite app, `keisi-deploy`'s pre-swap `pg_dump`, and the backups against a MinIO node: first-boot stanza, full backup and dump, encrypted WAL archiving, and the check passing when healthy and failing on a down bucket or a stale backup (needs KVM) |
+| `checks.<sys>.backup-check` | NixOS VM test of no deploy without a backup: `services.keisi.backupCheck` with a real Litestream and S3 bucket (proven, stopped, bucket down, stamps that prove nothing), `keisi-deploy`'s refusals (74) with the old version still running, `keisi-deploy-without-backup` for one deploy, and `build`/`backup` as `shiphub`; `….backup-check-per-app-users` is the same with `perAppUsers` (needs KVM) |
 | `checks.<sys>.per-app-users` | NixOS VM test of `services.keisi.perAppUsers` and `dataWriters`: a box switched on and back off with data and a running Litestream, each app kept from the other's files, processes, environment and socket, keisi-deploy's backup, rollback and refusals as the app's user (needs KVM) |
 | `checks.<sys>.keisi-stage-per-app-users`, `….postgres-per-app-users`, `….egress-per-app-users`, `….rustfs-per-app-users` | the `keisi-stage`, `postgres`, `egress` and `rustfs` tests with `perAppUsers` on; the others run with it off (needs KVM) |
 | `checks.<sys>.per-app-users-guard` | `perAppUsers` and `dataWriters` refuse bad configurations, each with its message; a box without the option keeps `apps` and the plain template; the env-file lock step skips a file that vanished and fails on any other error (evaluation, and the step run against a directory of its own) |
@@ -52,11 +58,33 @@ can pin it. Lives here only as the authoring home.
 ```
 app repo: git push main ─► CI builds CGO-free binary ─► scp to box:/tmp
                                                           └─ ssh: sudo keisi-deploy <app> /tmp/<app>.bin
-keisi-deploy on the box:  timestamped release ─► pre-swap sqlite .backup (or pg_dump) ─► flip `current`
-                       symlink ─► restart app@<app> ─► poll /healthz over the socket
+keisi-deploy on the box:  timestamped release ─► pre-swap sqlite .backup (or pg_dump); none, no deploy (74)
+                       ─► flip `current` symlink ─► restart app@<app> ─► poll /healthz over the socket
                        ─► auto-rollback on failure ─► prune
 Caddy:  *.keisi.co ─► reverse_proxy unix//run/apps/{subdomain}/app.sock   (no per-app config)
 ```
+
+### No deploy without a backup
+
+`keisi-deploy` refuses, with exit status **74**, when it cannot make the
+pre-swap snapshot: SQLite's `.backup` or `pg_dump` fails, PostgreSQL does not
+answer (so whether the app has a database is unknown; not when its SQLite
+database was just copied), or the app's user cannot open the data directory.
+Nothing is deployed then, the old version never stops, and the new release is
+removed. An app that has no database yet deploys. With
+[`services.keisi.backupCheck`](#is-the-off-site-backup-good-serviceskeisibackupcheck)
+an app's off-site copy can be required as well. The refusal says what to do
+about it; when the deploy is itself the repair:
+
+```
+sudo keisi-deploy-without-backup <app>
+```
+
+lets **one** deploy of that app go ahead, within the hour, however it
+arrives. That deploy uses it up whether it needed it or not, still takes its
+snapshot if it can, and says loudly (there and in `journalctl -t
+keisi-deploy`) that it went ahead. Only root can run it: neither the `ship`
+nor the `shiphub` key can.
 
 ### keisi-ship's `ship` user
 
@@ -94,7 +122,8 @@ time. A deploy names the state it expects (`<commit>`, `none` or
 `unknown`), so a second Mac's stale view is refused instead of overwritten. `commit` is 40 lowercase
 hex, `tag` is `vYYYY.MM.DD` or `vYYYY.MM.DD.N`. Exit statuses: 0 live and
 recorded (a failed record write is said loudly but stays 0), 2 refused, 75
-busy, 76 the state is not `<expect>`, 97 upload damaged, anything else
+busy, 74 refused because there is no backup (nothing deployed, above), 76 the
+state is not `<expect>`, 97 upload damaged, anything else
 keisi-deploy's failure (its own 2, 75, 76, 97 and 255 become 1). Writes and
 refusals are in `journalctl -t keisi-ship`.
 
@@ -119,10 +148,15 @@ second non-wheel user, and that user alone cannot deploy anything. A deploy
 needs an approval: a WebAuthn assertion, made with an enrolled security key
 (a touch, and by default its PIN), over a statement that names this box,
 the app, the binary and a nonce the box issued. The box checks the approval
-itself, before it reads the binary.
+itself, before it reads the binary. (A staging box can also take deploys
+without one: [below](#automatic-deploys-on-a-staging-box-keisishiphubautomatic).)
 
 ```
 ssh shiphub@box 'live <app>'                   as shiphub, no sudo, stdin not read: the same line as for ship
+ssh shiphub@box 'build <app>'                  the same way: "keisi-build <app> <commit> <tag> <when> <sha256>",
+                                               "… none" or "… unknown"; <sha256> is the installed binary's
+ssh shiphub@box 'backup <app>'                 the same way: is its off-site backup proven? "keisi-backup <app> off",
+                                               "… ok <when>", "… bad <when>" or "… bad never"
 ssh shiphub@box 'nonce <app>'                  as shiphub, no sudo, stdin not read: "keisi-nonce <app> <nonce>"
 ssh shiphub@box 'approved <app> <sha256> <commit> <tag> <expect> <notafter> <nonce> <credid> <authdata> <clientdata> <sig>' < <app>.bin
   sshd ─ forced command ─► keisi-receive-hub     as shiphub: checks the request's syntax, <app> in services.keisi.apps
@@ -132,6 +166,13 @@ ssh shiphub@box 'approved <app> <sha256> <commit> <tag> <expect> <notafter> <non
                                                  then consumes the nonce
        ─ exec ───────────► keisi-ship-deploy     the ship user's deploy: lock, <expect>, SHA-256, deploy, record
 ```
+
+`build` is the same state as `live`, computed by the same code, with the hash
+it has just checked. `backup` is `off` where no check is set up for the app
+([below](#is-the-off-site-backup-good-serviceskeisibackupcheck)); otherwise
+`<when>` is the last proof and the box says whether that is recent enough, by
+the same code that `keisi-deploy` refuses with. It cannot start a check. A box
+from before these two refuses them like anything else (2, nothing on stdout).
 
 The request is one line of ASCII, single spaces, at most 4096 bytes.
 `<expect>` is the live commit the deploy replaces; it must be a commit
@@ -187,7 +228,8 @@ Exit statuses: 0 live and recorded; 2 malformed (nothing read); 77 the
 approval is not valid, not current, or its nonce is unknown, expired or
 used (nothing read); 78 the approval could not be checked, which is the
 box's configuration (nothing read); 75 from `nonce`: too many unexpired
-nonces; otherwise keisi-ship-deploy's own: 76 the state is not `<expect>`,
+nonces; otherwise keisi-ship-deploy's own: 74 refused because there is no
+backup, 76 the state is not `<expect>`,
 97 the upload does not match `<sha256>`, 75 busy. Approvals (with the key's
 name and the nonce) and refusals are in `journalctl -t keisi-hub`; the
 deploy itself in `journalctl -t keisi-ship`.
@@ -197,11 +239,12 @@ then allows up to 900 seconds for the binary to arrive, holding the app's
 lock. So a deploy can complete up to 15 minutes after its approval was
 accepted.
 
-**What this guarantees, and what it does not.** No deploy goes through
-`shiphub` without a fresh touch of an enrolled key. Each touch is good for
+**What this guarantees, and what it does not.** Unless the box has
+`keisi.shipHub.automatic` (below), no deploy goes through `shiphub` without
+a fresh touch of an enrolled key. Each touch is good for
 one statement, once, within 15 minutes of the box issuing its nonce, and
 only on top of the live commit it names. A stolen hub key alone can ask
-`live` and `nonce`, and nothing more. A stolen hub key plus a captured,
+`live`, `build`, `backup` and `nonce`, and nothing more. A stolen hub key plus a captured,
 unused approval gives exactly the deploy that was approved, within its 15
 minutes, and nothing else.
 
@@ -249,14 +292,85 @@ keisi.shipHub = {
   rpId = "keisi-hub.taila70b3f.ts.net";
   origin = "https://keisi-hub.taila70b3f.ts.net";
   # requireUserVerification = true;  (the default: the key's PIN as well as a touch)
+  # automatic = true;  (off by default; a tailnet-only staging box only: see below)
 };
 ```
+
+With `requireUserVerification = false` a touch is enough. Such a box still
+accepts an approval made with the PIN, so when dropping the PIN, rebuild the
+boxes first and the hub, which then stops asking for it, last.
 
 `shipHub` works with or without `keisi.shipKeys`; the upload directory,
 the locks and the live records are shared and exist when either is set.
 With `keys = [ ]` (the default) nothing changes on the box. A box with only
 the hub cannot make a first release: someone has to ship it from the
 terminal (or write its record as root) before the hub can deploy on it.
+
+### Automatic deploys on a staging box (`keisi.shipHub.automatic`)
+
+On keisi-home the hub deploys every merge, with no approval. The box has to
+allow that (off by default):
+
+```nix
+keisi.shipHub.automatic = true;
+```
+
+`shiphub` then takes one more request:
+
+```
+ssh shiphub@box 'auto <app> <sha256> <commit> <tag> <expect>' < <app>.bin
+  sshd ─ forced command ─► keisi-receive-hub        as shiphub: checks the request's syntax
+       ─ sudo (a rule of its own) ─► keisi-hub-auto-deploy
+                                                    as root, stdin untouched: checks the fields again,
+                                                    refuses (79) while a production copy is on the box
+       ─ exec ───────────► keisi-ship-deploy        as for an approved deploy: lock, <expect>, SHA-256,
+                                                    deploy (backup, health check, rollback), record
+```
+
+The fields are as above, and `<expect>` must be a commit: a first release,
+or an app whose state is unknown, is shipped from the terminal. Exit
+statuses: 2 malformed, or not allowed on this box (nothing read); 79 a
+production copy is on the box, or that could not be determined; otherwise
+keisi-ship-deploy's own (76, 75, 97, keisi-deploy's, 0). Each one is in
+`journalctl -t keisi-hub` as `automatic deploy of …`.
+
+**What it gives away.** On such a box the hub's key alone is enough to run
+any binary as any of the box's apps. Whoever has that key, or the hub, or
+can get code merged that the hub then deploys, has what
+[a leaked ship key](#keisi-ships-ship-user) has: the app's data and keys
+(every app's, without `services.keisi.perAppUsers`, which this option does
+not require) and the network. So it is for a box whose data is test data.
+It gives nothing on any other box: approvals there are checked as before.
+
+**Where it cannot be on.** The configuration does not evaluate:
+
+- without `keisi.shipHub.keys`;
+- together with `keisi.stagingCopy`: code nobody approved must not run where
+  production data can be loaded;
+- on a box that looks like it runs production apps, with the checks
+  `keisi.stagingCopy` makes: `keisi.tailnetOnly` off, `services.keisi.domains`
+  set, or HTTP or HTTPS open beyond the tailnet (`lib/serves-publicly.nix`).
+  Like those, they read the NixOS options, not hand-written firewall rules.
+  Litestream is allowed here.
+
+A box without the option has no sudo rule for it, and its scripts are built
+without a line of it (`pkgs/automatic-lines.nix`): `auto` is a malformed
+request there.
+
+**Production copies.** As a backstop, for a copy loaded before the box was
+switched over, an automatic deploy is refused (79) while any
+`/var/lib/keisi-staging/prodcopy-*` exists, for any app and whatever it is
+(a dangling symlink counts), while `keisi-stage-load` still holds one of its
+locks in `/var/lib/keisi-stage` (its marker is yet to come), and when either
+directory cannot be read. A directory that does not exist is fine. This is
+checked before anything is read; again with the app's lock held, which
+`keisi-stage-load` takes too; and again when the upload is complete, just
+before the deploy (then 79 means nothing deployed, though the upload was
+read). Reset a loaded copy (`keisi-stage-reset <app>`) **before** turning
+`keisi.stagingCopy` off: the command, and the timer that resets expired
+copies, go with the option. (If it was forgotten, switch back to
+`stagingCopy`, reset, and switch again.) Approved deploys and `ship` are not
+affected by a copy.
 
 ### keisi-hub itself (`services.keisi-hub`)
 
@@ -275,38 +389,103 @@ The hub runs on its own small host on the tailnet (import
    client address (`/login/finish` is not charged: it needs a challenge
    from `/login/begin`, which is).
 2. **Dashboard**: for each app and server, what the server's record says is
-   live (`live <app>` over ssh) and the newest tag with a finished build
-   (GitHub). A push notification (Web Push; on an iPhone, add the page to
-   the Home Screen first) when a new build is ready. `links` adds plain
-   links to other tailnet tools (AppShelf, for iPhone and Mac builds); the
-   hub never contacts them.
-3. **Review**: keisi-ship's review (`go/review`): the release commit, the
-   commits, sensitive files in full, then every file, each with a
-   *Reviewed* mark bound to that file's content digest. Repo text is shown
-   only on pages that run no script (a CSP with no `script-src`). A diff
-   of more than 200000 lines, one with lines before its first file, or one
-   whose files are not the files GitHub's comparison lists is refused: use
-   keisi-ship for it.
-4. **Approve**: with every item marked, the hub checks again that the tag
-   has not moved and the server still runs the reviewed base, downloads the
-   build and hashes it, and only then asks the server for a nonce
-   (`nonce <app>`), so a refusal before that uses none up. It shows the
-   exact statement the key will sign, nonce included. The tap on *Approve*
-   asks the key (and its PIN); the hub sends the request line (as one
+   live (`live <app>` over ssh), and what there is to ship. `links` adds
+   plain links to other tailnet tools (AppShelf, for iPhone and Mac builds);
+   the hub never contacts them. Every hour each server is also asked whether
+   the app's off-site backups were proven to be good lately (`backup <app>`),
+   if it checks them: "Backups checked 2 h ago", or in red since when they
+   are not. A server that has answered before and can't be asked for a day
+   counts as a problem too.
+3. **Look**: the review page says what changed (an AI's summary), every flag
+   that the fixed checks (`go/checks`) or the [AI reviewers](#ai-reviewers-serviceskeisi-hubreview)
+   raised and who raised it, and what each of them said: *No concerns*, *2
+   concerns*, or *Not reviewed* and why. The full diff is one tap away: the
+   sensitive files first, then every file. Nothing here stops a ship; the
+   button says what you look past ("Ship with 2 flags, without GPT's
+   review"). What a repo or a model wrote is shown only on pages that run no
+   script (a CSP with no `script-src`). A diff of more than 200000 lines, one
+   with lines before its first file, or one whose files are not the files
+   GitHub's comparison lists is refused: use keisi-ship for it.
+4. **Ship**: the approve page checks by itself that the build is still the
+   right one and the server still runs what the review compares with,
+   downloads the build and hashes it, and only then asks the server for a
+   nonce (`nonce <app>`), so a refusal before that uses none up. It shows
+   the facts, the number of flags, and (folded) the exact statement the key
+   will sign. One tap, then the key. The hub sends the request line (as one
    argument after `--`) and the binary to `shiphub`, whose keisi-hub-deploy
    checks the signature and consumes the nonce itself. The job page shows
-   the server's output and the outcome in keisi-ship's words; it says
-   "live" only when the server's record, asked afterwards, names the
-   commit. Changing a mark after prepare cancels the prepared approval. The
-   server accepts each nonce once, whether or not the deploy works: after
-   any attempt, prepare again (a new nonce, a new touch).
+   the server's output and the outcome in keisi-ship's words; it says "live"
+   only when the server's record, asked afterwards, names the commit. The
+   server accepts each nonce once, whether or not the deploy works: another
+   try needs another touch.
+
+**The normal way: every merge** (`apps.<name>.automatic`). The hub looks at
+the app's default branch every minute. When `release.yml` has built its
+newest commit, the hub sends that build to the automatic target (the staging
+box, with [`keisi.shipHub.automatic`](#automatic-deploys-on-a-staging-box-keisishiphubautomatic))
+and asks what is live afterwards. A merge is on the staging box a minute or
+two after its build has finished.
+
+- Each commit is deployed **once**, and that is written down before anything
+  is sent. Roll the staging box back by hand and it stays there until the
+  next merge. A deploy that failed (health check, damaged upload, refused)
+  is not tried again by itself: the dashboard offers *Try again*. Nor is one
+  that the server refused because there is no good backup (exit 74): the old
+  version keeps running, the job page says what to do, and *Try again* is
+  enough once the backup is good again. A server
+  that is busy, unreachable or holds a production copy ("Paused") is waited
+  for. After a stop in the middle of a deploy, the hub asks the server what
+  is live before it does anything else.
+- **Production is offered exactly one thing**: the build that is live on the
+  staging box now, if production runs something older. The server side of the
+  hub decides that; the browser only names the app and the server. Before an
+  approval the staging box is asked for the SHA-256 of the binary it runs
+  (`build <app>`), and GitHub's build must be that very binary, or nothing is
+  prepared: the same commit can be built twice, and only one of the two was
+  tried. What the hub knows it sent there must agree too, and the box is
+  asked once more after the touch. So a box that can't be reached, can't say
+  what it runs, or is from before that request ships nothing to production;
+  the page says which it is and what to do. It doesn't matter who shipped
+  the build to the staging box. As soon as the box gets a newer build, the
+  review is out of date and can't be approved.
+- The review is made in the background: its fixed checks, the AI reviewers,
+  and one notification when they are done, or after 20 minutes without them
+  ("waitlist is ready for production: 2 flags"; never a word of a repo or a
+  model). You can ship before that.
+- **Going back**: *History* offers each release that was confirmed live on a
+  production server. The hub compares it with what is live now, warns about
+  database changes since (they are not undone), and needs the key and the
+  same binary as then. Only as long as GitHub still has that build
+  (`retention-days` in release.yml).
+- The first release of an app on a server is keisi-ship's. The dashboard
+  says so.
+- Notifications (Web Push; on an iPhone, add the page to the Home Screen
+  first): ready for production, build failed, deploy failed, nothing for two
+  hours, each once; and an app's backups: when they are no longer proven, once
+  a day while that lasts, and when they are good again.
+- GitHub requests: one a minute per app when nothing is new, four while its
+  build runs (seven apps: 420 an hour, at the very worst 1,680; a token may
+  make 5,000), plus about ten and one per changed file for a new review.
+  `automaticPollSeconds` changes the pace.
+
+`apps.<name>.checks` adds the app's own patterns for what decides who may do
+what to the fixed checks. They are checked when the system is built, with the
+rest of the hub's configuration (`keisi-hub check-config`).
+
+**Without `automatic`** an app ships git tags, as with keisi-ship: the
+dashboard shows the newest tag with a finished build, a button makes its
+review, and each server is approved for separately. Nothing is deployed by
+itself.
 
 The hub adds no guarantee of its own beyond the one above: it is trusted
 for what the operator is shown, and a compromised hub VM can show an
 honest-looking review and get the touch for its own binary. Its own
 checks (login and approval assertions domain-separated and single-use,
-repo text kept off pages that run scripts, marks bound to content) make an
-honest hub hard to misuse; they do not protect against a compromised one.
+repo and model text kept off pages that run scripts, what is reviewed and
+what is shipped bound to the same commit and binary) make an honest hub hard
+to misuse; they do not protect against a compromised one. Without a touch it
+can deploy only to a server that has `keisi.shipHub.automatic`, which no
+production server can have.
 
 What it does not do, by design:
 
@@ -324,7 +503,12 @@ services.tailscale.enable = true;
 services.keisi-hub = {
   enable = true;
   hostName = "keisi-hub.taila70b3f.ts.net";        # also the WebAuthn rpId
-  apps.waitlist = { repo = "Keisi-LLC/waitlist"; targets = [ "lcbuild" ]; };
+  apps.waitlist = {
+    repo = "Keisi-LLC/waitlist";
+    targets = [ "keisi-home" "lcbuild" ];
+    automatic = { branch = "main"; target = "keisi-home"; };   # leave out to ship tags
+  };
+  targets.keisi-home = { host = "keisi-home"; hostKey = "ssh-ed25519 AAAA..."; };
   targets.lcbuild = { host = "lcbuild"; hostKey = "ssh-ed25519 AAAA..."; };
   approvalKeys = [ { name = "yubikey-a"; credentialId = "..."; publicKey = "B..."; } ];
   githubTokenFiles."Keisi-LLC" = config.sops.secrets."keisi-hub/github".path;  # read-only token
@@ -349,10 +533,89 @@ set a PIN on it, then open `https://<hostName>/enroll` (no sign-in
 needed): it prints the `approvalKeys` entry to add to the configuration,
 and refuses a synced passkey (BE or BS set), which the servers would refuse
 at approval time; nothing at run time can add a key. State is in `/var/lib/keisi-hub` (0700): sessions (as
-hashes), reviews and marks, jobs and their output, `history.jsonl`, push
-subscriptions. The binary is deleted when its job ends. If the hub stops
+hashes), reviews and what was said about them, which commits were deployed
+by themselves (`automatic/`), jobs and their output, `history.jsonl`, push
+subscriptions. A binary is deleted when its job ends, or its commit is done
+with. If the hub stops
 during a deploy, the job is recorded as *outcome unknown: check the
 server*. Logs: `journalctl -u keisi-hub`.
+
+#### AI reviewers (`services.keisi-hub.review`)
+
+A second opinion on a release from one or more AI models: a list of
+security concerns from each, and a plain-language summary from one. It
+never approves anything. The diff and the changed files are sent to the
+providers named here, without commit messages or authors. What looks like a
+password or key is blanked out, and the code around it is sent. A file is
+left out if its name says it holds secrets (`.env`), or if it isn't certain
+where its secret starts and ends; so are the changes of generated files (templ's `_templ.go`)
+when the change is too large with them. The review page lists them, and they
+count as a missing review. This is a best effort, not a guarantee (see below). A change that is still over `inputLimit` is not
+sent at all ("Not reviewed: too large").
+
+Each review asks every reviewer once, and the summarizer once more: with two
+reviewers three of `dailyLimit`'s questions. What can pass (no connection, an
+answer cut short) is asked again twice, after 1 and 10 minutes; after a limit,
+every hour for as long as the release is on offer. "Ask the AI reviewers
+again" on the review page asks whoever did not answer, for instance after a
+key was replaced.
+
+```nix
+services.keisi-hub.review = {
+  reviewers = [
+    { id = "claude"; name = "Claude"; kind = "anthropic"; credentialFile = config.sops.secrets."keisi-hub-review/anthropic".path; }
+    { id = "gpt"; name = "GPT"; kind = "openai"; credentialFile = config.sops.secrets."keisi-hub-review/openai".path; }
+  ];
+  summarizer = "claude";
+};
+```
+
+`expected = [ "Claude" "GPT" ]` names the reviewers every review should have.
+One that isn't in `reviewers`, because its key was never set up, is then
+listed all the same ("Not reviewed: no key set up") and counts as a missing
+review on every page and in the notification, also when there is no reviewer
+at all. It is empty by default. A review keeps whom it was made with: a key
+set up later counts from the next one, or from "Ask the AI reviewers again"
+if nobody had answered.
+
+`kind = "claude-code"` runs the unmodified Claude Code program with your
+own Claude subscription, through a token from `claude setup-token`; it is
+unfree (`nixpkgs.config.allowUnfreePredicate`). The other options are
+`model` (null: the provider's recommended one), `dailyLimit`, `inputLimit`,
+`maxConcurrent` and `timeoutSeconds`.
+
+- **No answer is never "no concerns".** A review counts only when the
+  provider says the message is finished and the reply is exactly the JSON
+  document asked for, ending in the words that say the whole change was
+  reviewed. Cut short, refused, empty, malformed, over a limit or too large
+  to send whole is shown as *not reviewed* (`go/aireview/client`, whose zero
+  value is that).
+- **A hostile diff gets nowhere.** The models have no tools. The service has
+  its own user, holds only the AI credentials, and lives in a network
+  namespace whose one way out is a keisi-egress that connects to the
+  configured providers' API hosts and nothing else. Claude Code, which would
+  put the content of a file mentioned as `@/path` into the conversation, has
+  that turned off and runs under Landlock, which lets it read the Nix store
+  and its own empty directory. What a model writes is cut to printable ASCII
+  with its web addresses broken up, and a reply holding a piece of a
+  credential is thrown away.
+- **Secrets are filtered as well as a program can tell them.** Found are the
+  known forms of keys and tokens, logins in addresses, long random strings,
+  and what a setting called `password`, `token`, `apiKey` and the like is
+  given, unless that is clearly something else: a label, a name, a
+  placeholder, a path. Not found, for instance: a password under a name that
+  doesn't say so, in a sentence of a comment or document, shorter than six
+  characters, or one that reads like a name or a message (`my-secret`). A
+  password in the code can reach the providers, and everyone who reads the
+  repository has it anyway: keep them out of the code.
+- A model can still miss things, or be talked out of mentioning them by the
+  code it reads. It is a second opinion, not a check.
+
+The hub talks to it over `config.services.keisi-hub.review.socket`, which
+only the `keisi-hub` user can open. Logs (who was asked, about which
+commit, how it ended; never a diff or an answer): `journalctl -u
+keisi-hub-review -u keisi-hub-review-egress`. After replacing a credential,
+restart `keisi-hub-review`.
 
 ### Production copies on the staging box (`keisi.stagingCopy`)
 
@@ -461,6 +724,7 @@ Boxes themselves change rarely; when they do:
 /var/lib/apps/<app>/<app>.db       SQLite DB (+ backups/)
 PostgreSQL database <app>          instead, for apps in services.keisi.postgres.databases
 /var/lib/apps/<app>/backups/       pre-swap snapshots: <app>-<ts>.db or <app>-<ts>.dump
+/var/lib/keisi-backup-check/<app>  when its off-site copy was last proven (services.keisi.backupCheck)
 /run/apps/<app>/app.sock           the socket Caddy proxies to
 /etc/apps/<app>.env                optional secrets (EnvironmentFile)
 app@<app>.service                  the per-app unit (from one template)
@@ -527,8 +791,10 @@ services.keisi.dataWriters.purse = [ "litestream" ];   # only if something else 
   has no user, so it **stops at the switch** and is not started again
   (`journalctl -u keisi-apps-boot` names it): compare `ls /opt/apps` with
   `services.keisi.apps` before switching. A deploy before an app's first
-  start since the switch takes no pre-swap backup (its directory is not
-  the app's yet) and says so.
+  start since the switch is refused (74): its directory is not the app's
+  yet, so it could not be backed up. The refusal says what to do: start the
+  app (`sudo systemctl restart app@<app>`), or, for data put there before any
+  release, give it to the app's user by hand.
 - **Your own uses of `apps`.** Anything the host itself runs as `apps` (a
   Litestream or backup unit, a tmpfiles rule pre-making an app's directory
   as `apps`, an admin wrapper) must move in the same change. A tmpfiles
@@ -938,6 +1204,61 @@ reaching anyone who can read from an allowed destination:
 - If keisi-egress is down, apps in enforce mode reach nothing: they fail
   closed. The first connection starts it again.
 
+## Is the off-site backup good? (`services.keisi.backupCheck`)
+
+For apps on SQLite that Litestream replicates. Litestream can be stopped, or
+running and failing, for weeks without anyone noticing: the app works. With
+this on, the box proves the backup every 6 hours, by using it:
+
+```nix
+services.keisi.backupCheck.purse = {
+  maxAgeHours = 26;          # the default
+  requireForDeploy = true;   # off by default
+};
+# which needs what is there already:
+services.litestream.settings.dbs = [{ path = "/var/lib/apps/purse/purse.db"; replicas = [ … ]; }];
+```
+
+`keisi-backup-check-<app>` restores the off-site copy (`litestream restore
+-integrity-check full`, with the credentials in
+`services.litestream.environmentFile`) and compares everything it holds with a
+fresh copy of the live database, taken before and, if they differ, after. Only
+a match is a proof. It tries up to five times, ten seconds apart (the copy
+runs a second or so behind the app), and then the unit fails. A proof is recorded as
+its time in `/var/lib/keisi-backup-check/<app>`, which only root can write; a
+failure leaves the last one there.
+
+```
+$ sudo keisi-backup-check            # run every check now; or: sudo keisi-backup-check purse
+purse: ok, the off-site copy restores and matches
+```
+
+It exits non-zero if any of them failed, and says why.
+
+- **`maxAgeHours`**: a proof older than this counts for nothing. One failed
+  check changes nothing yet; a day of them does. So replication that stops is
+  in the failed unit within 7 hours, and in `backup <app>` and the deploys
+  after `maxAgeHours` at most.
+- **`requireForDeploy`**: `keisi-deploy` refuses the app (74) unless the last
+  proof is recent enough. When it is not, it runs the check once itself and
+  looks again (for at most five minutes), so an app is not held up only
+  because the box was off, or the option is new. An app that has no database
+  yet and was never proven deploys.
+- **keisi-hub** asks `backup <app>` and gets the same verdict. After turning
+  the option on, run `sudo keisi-backup-check` once: until the first check it
+  is `bad never`.
+- **Who reads what.** The live database is read as the app's own data user
+  (`apps`, or `app-<app>`), never as root and never written. The restore runs
+  as `keisi-backup-check`, a user of its own, because an app could look into a
+  process of its own user and find the bucket's credentials. Both copies are
+  on disk in directories only those users can open, and are removed whatever
+  happens; the check needs about twice the database's size in `/var/lib`.
+- **What it cannot do.** An app that writes several times a second without a
+  pause may never match. A `dir` entry of Litestream's is not enough, the
+  database needs a `path` of its own. PostgreSQL has its own check (below).
+
+A box that sets nothing here has none of this.
+
 ## PostgreSQL (opt-in, per app)
 
 SQLite stays the default. An app that has outgrown it is listed, and the box
@@ -982,8 +1303,8 @@ PostgreSQL apps can share a box.
 into `/var/lib/apps/<app>/backups/<app>-<ts>.dump` (owned by the app's user,
 0600, written as that user like the SQLite snapshot), pruned like the SQLite
 ones. It logs in as the app's own role through the peer map, not as the
-superuser. A failed dump is a loud warning, not a failed deploy — the same contract
-as the SQLite snapshot.
+superuser. Without a dump there is no deploy (74), as with the SQLite
+snapshot, nor when PostgreSQL does not answer.
 
 ### Backups (`services.keisi.postgres.backup`)
 
