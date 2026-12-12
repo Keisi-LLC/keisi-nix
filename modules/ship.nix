@@ -21,6 +21,8 @@
 #        ─ on exit 0 ──────► /var/lib/keisi-ship-live/<app>, written by root:
 #                            <commit> <tag> <when> <release> <sha256>
 #
+# keisi-deploy's refusal to deploy without a backup (74) comes back as it is.
+#
 # The live record is the base of the operator's code review, so only the ship
 # key (through keisi-ship-deploy) and root write it; its commit and tag come
 # from the ship request only, never from the binary, GitHub or the apps. Its
@@ -56,8 +58,10 @@
 # keisi-hub's way onto the box: the `shiphub` user (keisi.shipHub). The hub,
 # a web service the operator uses from a phone, has a key that reaches
 # `shiphub`, whose forced command keisi-receive-hub answers `live <app>`
-# (exactly as for ship) and `nonce <app>` (a single-use nonce, recorded in
-# /var/lib/keisi-ship-hub/nonces), and passes `approved ...` requests,
+# (exactly as for ship), `build <app>` (the same, and the installed binary's
+# SHA-256), `backup <app>` (is the app's off-site backup proven:
+# services.keisi.backupCheck) and `nonce <app>` (a single-use nonce, recorded
+# in /var/lib/keisi-ship-hub/nonces), and passes `approved ...` requests,
 # through one sudoers rule, to keisi-hub-deploy. That verifies (as the
 # unprivileged user shiphub-verify) and before reading the binary, a
 # WebAuthn assertion by an enrolled key (keisi.shipHub.approvalKeys) over
@@ -70,7 +74,7 @@
 # above (lock, <expect> check, SHA-256, deploy, record), with the same
 # keisi-deploy: the binary runs, and its backup is made, as `apps` or (with
 # services.keisi.perAppUsers) as app-<app>, just as for ship. The hub key alone
-# can only ask `live` and `nonce`. The upload directory, the locks and the
+# can only ask `live`, `build`, `backup` and `nonce`. The upload directory, the locks and the
 # live records are shared by both users and exist when either is on. Off
 # until keisi.shipHub.keys is set; with both lists empty this module changes
 # nothing.
@@ -143,6 +147,7 @@ let
     apps = keisiCfg.apps;
     inherit keisi-hub-deploy;
     keisi-hub-auto-deploy = if hub.automatic then keisi-hub-auto-deploy else null;
+    inherit (keisiCfg) backupCheck;
     sudo = "${config.security.wrapperDir}/sudo";
   };
   receiveHubBin = "${keisi-receive-hub}/bin/keisi-receive-hub";
@@ -189,7 +194,8 @@ in
         description = ''
           SSH public keys of keisi-hub, as the `shiphub` user. Each one can
           only run keisi-receive-hub: ask which commit is live
-          (`live <app>`), or deploy a binary for one of services.keisi.apps
+          (`live <app>`), that and the binary's SHA-256 (`build <app>`) or
+          whether the off-site backup is proven (`backup <app>`), or deploy a binary for one of services.keisi.apps
           together with a valid, unexpired WebAuthn assertion by one of
           approvalKeys over a statement naming this box, the app and the
           binary's SHA-256, with a nonce this box issued (`nonce <app>`),

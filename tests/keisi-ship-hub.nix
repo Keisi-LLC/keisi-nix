@@ -1,7 +1,8 @@
 { pkgs, self, sops-nix }:
 
 # NixOS VM test of the `shiphub` user (keisi.shipHub, modules/ship.nix):
-# keisi-hub's key can ask `live <app>` and `nonce <app>`, and deploy a binary
+# keisi-hub's key can ask `live <app>`, `build <app>`, `backup <app>` (off
+# here: tests/backup-check.nix has one on) and `nonce <app>`, and deploy a binary
 # only with a valid, current WebAuthn approval by an enrolled key over a
 # statement naming this box, the app, the binary's SHA-256, commit, tag, the
 # live commit it replaces and a nonce this box issued, used once; everything
@@ -197,6 +198,8 @@ pkgs.testers.runNixOSTest {
             words = live(app, m=m, user=user, key=key).split(" ")
             assert words[:4] == ["keisi-live", app, commit, tag] and len(words) == 5, (user, words)
         assert record(app, m) == f"{commit} {tag} {words[4]} {current(app, m)} {sha}\n", record(app, m)
+        status, out = ssh(f"build {app}", m=m)
+        assert (status, out) == (0, f"keisi-build {app} {commit} {tag} {words[4]} {sha}\n"), (status, out)
         assert m.succeed(f"sha256sum <{current(app, m)} | cut -d' ' -f1").strip() == sha
 
     def statement(target, app, sha, commit, tag, expect, notafter, nonce):
@@ -308,6 +311,20 @@ pkgs.testers.runNixOSTest {
         assert live("demo", user="ship", key="/root/ship_key") == "keisi-live demo none"
         for cmd in ["live", "live nope", "live Demo", "live  demo", "live demo ", "live demo\nid", "live ../demo", "LIVE demo"]:
             refused(cmd)
+
+    with subtest("build and backup as shiphub; ship cannot ask them"):
+        for cmd, answer in [("build demo", "keisi-build demo none"), ("backup demo", "keisi-backup demo off")]:
+            # no sudo, and nothing read (as for live, below)
+            out = box.succeed(
+                "setsid -w bash -c " + shlex.quote(
+                    "exec 3</root/good.bin; "
+                    f"SSH_ORIGINAL_COMMAND='{cmd}' setpriv --reuid=shiphub --regid=shiphub --init-groups --no-new-privs {receive_hub} <&3; "
+                    "echo rc=$? $(grep ^pos: /proc/$$/fdinfo/3)"))
+            assert out == f"{answer}\nrc=0 pos: 0\n", out
+            refused(cmd, prog="keisi-receive", user="ship", key="/root/ship_key")
+            word = cmd.split()[0]
+            for bad in [word, f"{word} nope", f"{word} demo x", f"{word}  demo", f"{word} demo\nid", f"{word} ../demo", cmd.upper()]:
+                refused(bad)
 
     with subtest("nonce: as shiphub, no sudo, no stdin; a fresh one each time"):
         n1, n2 = get_nonce("demo"), get_nonce("demo")
@@ -705,6 +722,7 @@ pkgs.testers.runNixOSTest {
         status, out = ssh(f"other {good_sha}", stdin="/root/good.bin", user="ship", key="/root/ship_key")
         assert status == 0 and "recorded" not in out, (status, out)
         assert live("other") == "keisi-live other unknown"
+        assert ssh("build other") == (0, "keisi-build other unknown\n"), ssh("build other")
 
     with subtest("hub only, user verification not required: no ship user, the hub deploys on a record"):
         hubonly.fail("id ship")
