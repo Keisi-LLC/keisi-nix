@@ -199,9 +199,10 @@ in
 {
   # keisi-ship's `ship` user (off until keisi.shipKeys is set), Mailpit,
   # production copies for a staging box (off until keisi.stagingCopy.enable),
-  # and PostgreSQL with its backups for apps listed in
-  # services.keisi.postgres.databases (inert until then).
-  imports = [ ./ship.nix ./mailpit.nix ./staging-copy.nix ./postgres.nix ./postgres-backup.nix ./rustfs.nix ./egress.nix ];
+  # PostgreSQL with its backups for apps listed in
+  # services.keisi.postgres.databases (inert until then), and the proof that
+  # a SQLite app's off-site copy is good (services.keisi.backupCheck).
+  imports = [ ./ship.nix ./mailpit.nix ./staging-copy.nix ./postgres.nix ./postgres-backup.nix ./rustfs.nix ./egress.nix ./backup-check.nix ];
 
   options.services.keisi = {
     enable = mkEnableOption "the keisi managed app runner";
