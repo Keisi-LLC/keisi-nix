@@ -31,6 +31,10 @@ can pin it. Lives here only as the authoring home.
 | `nixosModules.hub` | `services.keisi-hub` (`modules/hub.nix`) — keisi-hub itself, on its own host: the phone web app that reviews a build and approves its deploy with a security key; behind Caddy with a Tailscale certificate |
 | `packages.<sys>.keisi-hub` | the hub (`go/hub`, `go/cmd/keisi-hub`); its build runs the unit tests of every package it is made from |
 | `checks.<sys>.keisi-hub` | NixOS VM test of keisi-hub end to end: sign-in, review, marks, approval and a real `shiphub` deploy over ssh, with a fake GitHub over TLS (needs KVM) |
+| `services.keisi-hub.review` (in `nixosModules.hub`) | keisi-hub-review (`modules/hub-review.nix`, `go/aireview`): AI models' security review and summary of a release, in a service of its own that holds the AI credentials; off by default |
+| `packages.<sys>.keisi-hub-review` | that service; its build runs `go/aireview`'s unit tests |
+| `checks.<sys>.keisi-hub-review` | NixOS VM test of it against a fake provider: who can use the socket and read the credentials, what the unit and its proxy reach, every kind of bad answer, the Claude Code sandbox, restarts, the daily limit (needs KVM) |
+| `checks.<sys>.keisi-hub-review-guard` | `services.keisi-hub.review` refuses bad configurations, and a hub without reviewers has nothing of it (evaluation only) |
 | `packages.<sys>.keisi-approve-verify` | checks a keisi-hub approval on a box (`go/approve`); `keisi-approve-testsign` is its test-only signer |
 | `checks.<sys>.staging-access` | NixOS VM test of a tailnet-only staging box: firewall, `restrictedClients` and the prodcopy flags, Mailpit's password and relay |
 | `checks.<sys>.keisi-stage` | NixOS VM test of `keisi.stagingCopy` (needs KVM) |
@@ -427,6 +431,53 @@ hashes), reviews and marks, jobs and their output, `history.jsonl`, push
 subscriptions. The binary is deleted when its job ends. If the hub stops
 during a deploy, the job is recorded as *outcome unknown: check the
 server*. Logs: `journalctl -u keisi-hub`.
+
+#### AI reviewers (`services.keisi-hub.review`)
+
+A second opinion on a release from one or more AI models: a list of
+security concerns from each, and a plain-language summary from one. It
+never approves anything. The diff and the changed files are sent to the
+providers named here; files that hold secrets must be left out by the hub.
+
+```nix
+services.keisi-hub.review = {
+  reviewers = [
+    { id = "claude"; name = "Claude"; kind = "anthropic"; credentialFile = config.sops.secrets."keisi-hub-review/anthropic".path; }
+    { id = "gpt"; name = "GPT"; kind = "openai"; credentialFile = config.sops.secrets."keisi-hub-review/openai".path; }
+  ];
+  summarizer = "claude";
+};
+```
+
+`kind = "claude-code"` runs the unmodified Claude Code program with your
+own Claude subscription, through a token from `claude setup-token`; it is
+unfree (`nixpkgs.config.allowUnfreePredicate`). The other options are
+`model` (null: the provider's recommended one), `dailyLimit`, `inputLimit`,
+`maxConcurrent` and `timeoutSeconds`.
+
+- **No answer is never "no concerns".** A review counts only when the
+  provider says the message is finished and the reply is exactly the JSON
+  document asked for, ending in the words that say the whole change was
+  reviewed. Cut short, refused, empty, malformed, over a limit or too large
+  to send whole is shown as *not reviewed* (`go/aireview/client`, whose zero
+  value is that).
+- **A hostile diff gets nowhere.** The models have no tools. The service has
+  its own user, holds only the AI credentials, and lives in a network
+  namespace whose one way out is a keisi-egress that connects to the
+  configured providers' API hosts and nothing else. Claude Code, which would
+  put the content of a file mentioned as `@/path` into the conversation, has
+  that turned off and runs under Landlock, which lets it read the Nix store
+  and its own empty directory. What a model writes is cut to printable ASCII
+  with its web addresses broken up, and a reply holding a piece of a
+  credential is thrown away.
+- A model can still miss things, or be talked out of mentioning them by the
+  code it reads. It is a second opinion, not a check.
+
+The hub talks to it over `config.services.keisi-hub.review.socket`, which
+only the `keisi-hub` user can open. Logs (who was asked, about which
+commit, how it ended; never a diff or an answer): `journalctl -u
+keisi-hub-review -u keisi-hub-review-egress`. After replacing a credential,
+restart `keisi-hub-review`.
 
 ### Production copies on the staging box (`keisi.stagingCopy`)
 

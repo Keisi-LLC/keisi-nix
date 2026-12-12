@@ -32,6 +32,8 @@
         keisi-approve-testsign = pkgs.callPackage ./pkgs/keisi-approve-testsign.nix { };
         # The hub itself (services.keisi-hub, modules/hub.nix).
         keisi-hub = pkgs.callPackage ./pkgs/keisi-hub.nix { };
+        # Its AI reviewer (services.keisi-hub.review, modules/hub-review.nix).
+        keisi-hub-review = pkgs.callPackage ./pkgs/keisi-hub-review.nix { };
         # The apps' outbound proxy (services.keisi.egress, modules/egress.nix).
         keisi-egress = pkgs.callPackage ./pkgs/keisi-egress.nix { };
       });
@@ -72,6 +74,9 @@
         keisi-ship-hub-auto = import ./tests/keisi-ship-hub-auto.nix { inherit pkgs self sops-nix; };
         keisi-ship-hub-guard = import ./tests/keisi-ship-hub-guard.nix { inherit pkgs self sops-nix nixpkgs; };
         keisi-hub = import ./tests/keisi-hub.nix { inherit pkgs self sops-nix; };
+        # services.keisi-hub.review against a fake AI provider (VM).
+        keisi-hub-review = import ./tests/keisi-hub-review.nix { inherit pkgs self; };
+        keisi-hub-review-guard = import ./tests/keisi-hub-review-guard.nix { inherit pkgs self nixpkgs; };
         # services.keisi.egress: enforce and log mode on an iptables and an
         # nftables host (VM), and its evaluation-time checks (no VM).
         egress = import ./tests/egress.nix { inherit pkgs self sops-nix; };
