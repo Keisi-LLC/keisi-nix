@@ -66,6 +66,15 @@ type fakeRemote struct {
 	hold chan struct{}
 	// afterDeploy, if set, runs after a deploy that worked.
 	afterDeploy func()
+	// when is the time of each live record, "app target"; none: an old one.
+	when map[string]string
+	// autos are the automatic requests ("<target> <line>"), and autoExit,
+	// if set, what they end with; autoVerified: after the upload was
+	// checked. autoErr cuts the connection instead.
+	autos        []string
+	autoExit     int
+	autoVerified bool
+	autoErr      error
 }
 
 func (f *fakeRemote) Live(ctx context.Context, target, app string) ([]byte, error) {
@@ -82,7 +91,11 @@ func (f *fakeRemote) Live(ctx context.Context, target, app string) ([]byte, erro
 	if st == "none" || st == "unknown" {
 		return []byte("keisi-live " + app + " " + st + "\n"), nil
 	}
-	return []byte("keisi-live " + app + " " + st + " 2026-12-01T10:00:00Z\n"), nil
+	when := "2026-12-01T10:00:00Z"
+	if w := f.when[app+" "+target]; w != "" {
+		when = w
+	}
+	return []byte("keisi-live " + app + " " + st + " " + when + "\n"), nil
 }
 
 func (f *fakeRemote) Nonce(ctx context.Context, target, app string) ([]byte, []byte, int, error) {
@@ -106,7 +119,55 @@ func (f *fakeRemote) Nonce(ctx context.Context, target, app string) ([]byte, []b
 func (f *fakeRemote) setLive(app, target, commit, tag string) {
 	f.mu.Lock()
 	f.live[app+" "+target] = commit + " " + tag
+	if f.when == nil {
+		f.when = map[string]string{}
+	}
+	f.when[app+" "+target] = f.clk.now().UTC().Format("2006-01-02T15:04:05Z")
 	f.mu.Unlock()
+}
+
+// DeployAutomatic is keisi-hub-auto-deploy: as Deploy, with nothing to
+// verify. Like SSHRemote, it only knows the configured target.
+func (f *fakeRemote) DeployAutomatic(ctx context.Context, target string, req AutoRequest, bin io.Reader, out io.Writer) (int, error) {
+	line, err := req.Line()
+	if err != nil {
+		return -1, err
+	}
+	f.mu.Lock()
+	f.autos = append(f.autos, target+" "+line)
+	hold, exit, verified, cut := f.hold, f.autoExit, f.autoVerified, f.autoErr
+	cur := strings.Fields(f.live[req.App+" "+target])
+	f.mu.Unlock()
+	if hold != nil {
+		select {
+		case <-hold:
+		case <-ctx.Done():
+			return -1, ctx.Err()
+		}
+	}
+	if verified {
+		fmt.Fprintln(out, "keisi-ship: upload verified; deploying")
+	}
+	if cut != nil {
+		return -1, cut
+	}
+	if exit != 0 {
+		fmt.Fprintf(out, "keisi-ship: refused with %d\n", exit)
+		return exit, nil
+	}
+	if len(cur) != 2 || cur[0] != req.Expect {
+		return 76, nil
+	}
+	data, _ := io.ReadAll(bin)
+	if h := sha256.Sum256(data); hex.EncodeToString(h[:]) != req.SHA256 {
+		return 97, nil
+	}
+	fmt.Fprintln(out, "keisi-ship: upload verified; deploying")
+	f.setLive(req.App, target, req.Commit, req.Tag)
+	if f.afterDeploy != nil {
+		f.afterDeploy()
+	}
+	return 0, nil
 }
 
 func (f *fakeRemote) Deploy(ctx context.Context, target, line string, bin io.Reader, out io.Writer) (int, error) {
@@ -178,7 +239,25 @@ type env struct {
 	other *softauthn.Authenticator // not enrolled
 	cfg   *Config
 	deps  Deps
-	logs  *bytes.Buffer
+	logs  *logBuffer
+}
+
+// logBuffer is what the hub logged.
+type logBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *logBuffer) logf(f string, a ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	fmt.Fprintf(&l.b, f+"\n", a...)
+}
+
+func (l *logBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }
 
 func testConfig(dir, keysFile string) *Config {
@@ -193,13 +272,20 @@ func testConfig(dir, keysFile string) *Config {
 		RequireUserVerification: true,
 		PollSeconds:             300,
 		GitHubPollSeconds:       300,
+		AutomaticPollSeconds:    60,
+		ReviewSocket:            "/run/keisi-hub-review/socket",
+		ReviewInputLimit:        400_000,
 		Links:                   []LinkConfig{},
 	}
 }
 
-func newEnv(t *testing.T) *env {
+func newEnv(t *testing.T) *env { return newEnvWith(t, nil) }
+
+// newEnvWith is newEnv with the configuration, the dependencies and the
+// servers changed before the hub starts.
+func newEnvWith(t *testing.T, change func(e *env)) *env {
 	t.Helper()
-	e := &env{t: t, clk: &clock{t: time.Now().Truncate(time.Second)}, logs: &bytes.Buffer{}}
+	e := &env{t: t, clk: &clock{t: time.Now().Truncate(time.Second)}, logs: &logBuffer{}}
 	var err error
 	if e.key, err = softauthn.New(); err != nil {
 		t.Fatal(err)
@@ -224,14 +310,18 @@ func newEnv(t *testing.T) *env {
 	e.rm = &fakeRemote{clk: e.clk, keys: keys, live: map[string]string{testApp + " " + testTarget: fakegithub.Base + " " + fakegithub.BaseTag}, down: map[string]bool{},
 		nonces: map[string]time.Time{}}
 	e.cfg = testConfig(filepath.Join(dir, "state"), keysFile)
-	var mu sync.Mutex
-	e.deps = Deps{GitHub: ghc, Remote: e.rm, Now: e.clk.now, PushAnyEndpoint: true,
-		Logf: func(f string, a ...any) { mu.Lock(); fmt.Fprintf(e.logs, f+"\n", a...); mu.Unlock() }}
+	e.deps = Deps{GitHub: ghc, Remote: e.rm, Now: e.clk.now, PushAnyEndpoint: true, Logf: e.logs.logf}
+	if change != nil {
+		change(e)
+	}
 	e.start()
 	return e
 }
 
 func (e *env) start() {
+	if e.s != nil {
+		e.s.Shutdown(time.Second) // two hubs never share a state directory
+	}
 	s, err := New(e.cfg, e.deps)
 	if err != nil {
 		e.t.Fatal(err)
@@ -256,19 +346,19 @@ func (r resp) json(t *testing.T) map[string]any {
 	return m
 }
 
-// client is a browser: a cookie, and the session's CSRF token.
-type client struct {
+// browser is a browser: a cookie, and the session's CSRF token.
+type browser struct {
 	e      *env
 	cookie string
 	csrf   string
 }
 
-func (e *env) anon() *client { return &client{e: e} }
+func (e *env) anon() *browser { return &browser{e: e} }
 
 // do sends a request. body: url.Values (a form), or anything else as JSON,
 // or nil. hdr: extra headers ("Origin" defaults to the configured origin
 // for non-GET requests; set it to "-" to leave it out).
-func (c *client) do(method, path string, body any, hdr map[string]string) resp {
+func (c *browser) do(method, path string, body any, hdr map[string]string) resp {
 	var rd io.Reader
 	ct := ""
 	switch b := body.(type) {
@@ -306,7 +396,7 @@ func (c *client) do(method, path string, body any, hdr map[string]string) resp {
 }
 
 // form posts a form with the client's CSRF token.
-func (c *client) form(path string, v url.Values) resp {
+func (c *browser) form(path string, v url.Values) resp {
 	if v == nil {
 		v = url.Values{}
 	}
@@ -317,7 +407,7 @@ func (c *client) form(path string, v url.Values) resp {
 }
 
 // api posts JSON with the CSRF header.
-func (c *client) api(path string, body any) resp {
+func (c *browser) api(path string, body any) resp {
 	return c.do("POST", path, body, map[string]string{"X-CSRF-Token": c.csrf})
 }
 
@@ -354,7 +444,7 @@ func b64d(t *testing.T, s string) []byte {
 var csrfMeta = regexp.MustCompile(`<meta name="csrf" content="([0-9a-f]{64})">`)
 
 // login signs in with key (the enrolled one by default).
-func (e *env) login() *client {
+func (e *env) login() *browser {
 	e.t.Helper()
 	c := e.anon()
 	r := c.do("POST", "/login/begin", "{}", nil)
@@ -388,7 +478,7 @@ func (e *env) login() *client {
 var locRe = regexp.MustCompile(`^/review/([0-9a-f]{32})$`)
 
 // openReview asks for a review of the release tag and returns its id.
-func (c *client) openReview(tag string) string {
+func (c *browser) openReview(tag string) string {
 	t := c.e.t
 	t.Helper()
 	r := c.form("/review", url.Values{"app": {testApp}, "target": {testTarget}, "tag": {tag}})
@@ -400,37 +490,6 @@ func (c *client) openReview(tag string) string {
 		t.Fatalf("redirect to %q", r.Header.Get("Location"))
 	}
 	return m[1]
-}
-
-var digestRe = regexp.MustCompile(`name="digest" value="([0-9a-f]{64})"`)
-
-// markAll marks every item of a review, following the hub's redirects.
-func (c *client) markAll(id string) int {
-	t := c.e.t
-	t.Helper()
-	lr, err := c.e.s.loadReview(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	n := 0
-	for kind, count := range map[string]int{"sensitive": len(lr.sens), "file": len(lr.rv.Diff.Files)} {
-		for i := 1; i <= count; i++ {
-			page := c.do("GET", fmt.Sprintf("/review/%s/%s/%d", id, kind, i), nil, nil)
-			m := digestRe.FindStringSubmatch(page.Body)
-			if m == nil && strings.Contains(page.Body, "/unreviewed\"") {
-				continue // marked already
-			}
-			if m == nil {
-				t.Fatalf("%s %d: no digest on the page: %s", kind, i, page.Body)
-			}
-			r := c.form(fmt.Sprintf("/review/%s/%s/%d/reviewed", id, kind, i), url.Values{"digest": {m[1]}})
-			if r.Code != http.StatusSeeOther {
-				t.Fatalf("mark %s %d: %d %s", kind, i, r.Code, r.Body)
-			}
-			n++
-		}
-	}
-	return n
 }
 
 // waitJob waits for a job to leave "running".
@@ -449,14 +508,14 @@ func (e *env) waitJob(id string) *jobRecord {
 }
 
 // prepareAndSign prepares and returns the statement's challenge.
-func (c *client) prepare(id string) map[string]any {
+func (c *browser) prepare(id string) map[string]any {
 	c.e.t.Helper()
 	r := c.api("/review/"+id+"/prepare", map[string]any{})
 	m := r.json(c.e.t)
 	return m
 }
 
-func (c *client) approve(id string, a assertionJSON) resp {
+func (c *browser) approve(id string, a assertionJSON) resp {
 	return c.api("/review/"+id+"/approve", a)
 }
 

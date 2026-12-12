@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -22,7 +21,9 @@ import (
 //	              review.UnmarshalReview, which checks every digest)
 //	meta.json     the hub's record: what it is for, its fingerprint, the
 //	              last refusal, the deploy job
-//	marks.json    the items marked reviewed, each bound to its digest
+//	checks.json, asked.json, run-<kind>-<reviewer>.json
+//	              what the fixed checks and the AI reviewers said
+//	              (opinions.go), each bound to the fingerprint
 //	pending.json  a prepared approval waiting for the key (single use)
 //	dl-<hex>/     the downloaded artifact of that approval
 
@@ -38,9 +39,17 @@ var maxReviewFile = 128 << 20
 // errReviewTooLarge: the review's JSON is over maxReviewFile.
 var errReviewTooLarge = errors.New("the review is too large for the hub")
 
+// A review's kinds.
+const (
+	reviewTag       = ""          // a git tag the operator picked (an app without automatic deploys)
+	reviewCandidate = "candidate" // the build that is live on the automatic target (candidates.go)
+	reviewBack      = "back"      // going back to a release that was live before
+)
+
 type reviewMeta struct {
 	Version     int       `json:"version"`
 	ID          string    `json:"id"`
+	Kind        string    `json:"kind,omitempty"`
 	App         string    `json:"app"`
 	Target      string    `json:"target"`
 	Tag         string    `json:"tag"`
@@ -53,41 +62,70 @@ type reviewMeta struct {
 	LastErrorAt time.Time `json:"lastErrorAt"`
 	// Jobs started from this review, oldest first.
 	Jobs []string `json:"jobs"`
+
+	// A candidate's: the automatic target, and since when the build was
+	// live there.
+	Home     string `json:"home,omitempty"`
+	HomeWhen string `json:"homeWhen,omitempty"`
+	// HomeSent: the hub sent it there itself, so its SHA-256 is known.
+	HomeSent bool `json:"homeSent,omitempty"`
+	// BackTo is the job of the history entry reviewBack goes back to.
+	BackTo string `json:"backTo,omitempty"`
+	// Superseded: production or the build on offer changed; never approved.
+	Superseded time.Time `json:"superseded,omitzero"`
+	// Notified: the operator was told that it is ready.
+	Notified bool `json:"notified,omitempty"`
 }
 
-type marksFile struct {
-	Version   int               `json:"version"`
-	Files     map[string]string `json:"files"`
-	Sensitive map[string]string `json:"sensitive"`
+// check is what meta.json must hold on its own.
+func (m *reviewMeta) check(id string) bool {
+	ok := m.Version == 1 && m.ID == id && printableLines(m.LastError) && hex64.MatchString(m.Fingerprint)
+	switch m.Kind {
+	case reviewTag:
+		ok = ok && m.Home == "" && m.HomeWhen == "" && !m.HomeSent && m.BackTo == ""
+	case reviewCandidate:
+		ok = ok && validHome(m.Home, m.HomeWhen) && m.BackTo == ""
+	case reviewBack:
+		ok = ok && m.Home == "" && m.HomeWhen == "" && !m.HomeSent && idRe.MatchString(m.BackTo)
+	default:
+		return false
+	}
+	for _, j := range m.Jobs {
+		ok = ok && idRe.MatchString(j)
+	}
+	return ok
 }
 
 // loadedReview is a review read back and checked.
 type loadedReview struct {
-	meta  *reviewMeta
-	rv    *review.Review
-	marks *marksFile
-	sens  []string // digest of each sensitive entry
+	meta *reviewMeta
+	rv   *review.Review
 }
 
 func (s *Server) reviewDir(id string) string { return filepath.Join(s.dir, "reviews", id) }
 
-// sensitiveDigest binds a mark to a sensitive entry's whole content (its
-// modes, SHAs, path and every patch line).
-func sensitiveDigest(e review.SensitiveEntry) string {
-	b, _ := json.Marshal(e)
-	h := sha256.Sum256(b)
-	return hex.EncodeToString(h[:])
-}
-
-func (s *Server) loadReview(id string) (*loadedReview, error) {
+// loadMeta reads a review's meta.json alone.
+func (s *Server) loadMeta(id string) (*reviewMeta, error) {
 	if !idRe.MatchString(id) {
 		return nil, os.ErrNotExist
 	}
-	dir := s.reviewDir(id)
-	var meta reviewMeta
-	if err := readJSONFile(filepath.Join(dir, "meta.json"), maxSmallFile, &meta); err != nil {
+	path := filepath.Join(s.reviewDir(id), "meta.json")
+	var m reviewMeta
+	if err := readJSONFile(path, maxSmallFile, &m); err != nil {
 		return nil, err
 	}
+	if !m.check(id) {
+		return nil, fmt.Errorf("%w: %s: bad values", errCorrupt, path)
+	}
+	return &m, nil
+}
+
+func (s *Server) loadReview(id string) (*loadedReview, error) {
+	meta, err := s.loadMeta(id)
+	if err != nil {
+		return nil, err
+	}
+	dir := s.reviewDir(id)
 	data, err := readCapped(filepath.Join(dir, "review.json"), int64(maxReviewFile))
 	if err != nil {
 		return nil, err
@@ -97,37 +135,11 @@ func (s *Server) loadReview(id string) (*loadedReview, error) {
 		return nil, fmt.Errorf("%w: %s: %v", errCorrupt, filepath.Join(dir, "review.json"), err)
 	}
 	fp, _ := rv.Fingerprint()
-	if meta.Version != 1 || meta.ID != id || meta.App != rv.App || meta.Target != rv.Target || meta.Tag != rv.Tag ||
-		meta.Commit != rv.Commit || meta.Base != rv.Base || meta.Fingerprint != fp || !printableLines(meta.LastError) {
+	if meta.App != rv.App || meta.Target != rv.Target || meta.Tag != rv.Tag || meta.Commit != rv.Commit || meta.Base != rv.Base ||
+		meta.Fingerprint != fp || rv.Rollback != (meta.Kind == reviewBack) {
 		return nil, fmt.Errorf("%w: %s: does not match review.json", errCorrupt, filepath.Join(dir, "meta.json"))
 	}
-	for _, j := range meta.Jobs {
-		if !idRe.MatchString(j) {
-			return nil, fmt.Errorf("%w: %s: bad job id", errCorrupt, filepath.Join(dir, "meta.json"))
-		}
-	}
-	lr := &loadedReview{meta: &meta, rv: rv}
-	for _, e := range rv.Sensitive.Entries {
-		lr.sens = append(lr.sens, sensitiveDigest(e))
-	}
-	var m marksFile
-	if err := readJSONFile(filepath.Join(dir, "marks.json"), maxSmallFile, &m); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		m = marksFile{Version: 1}
-	}
-	if m.Version != 1 {
-		return nil, fmt.Errorf("%w: %s: bad version", errCorrupt, filepath.Join(dir, "marks.json"))
-	}
-	if m.Files == nil {
-		m.Files = map[string]string{}
-	}
-	if m.Sensitive == nil {
-		m.Sensitive = map[string]string{}
-	}
-	lr.marks = &m
-	return lr, nil
+	return &loadedReview{meta: meta, rv: rv}, nil
 }
 
 // printableLines: printable ASCII and newlines (a refusal's message).
@@ -140,95 +152,42 @@ func printableLines(s string) bool {
 	return true
 }
 
-// fileMarked: item n of the diff is marked for exactly its content.
-func (lr *loadedReview) fileMarked(n int) bool {
-	d, ok := lr.marks.Files[strconv.Itoa(n)]
-	return ok && n >= 1 && n <= len(lr.rv.Diff.Files) && d == lr.rv.Diff.Files[n-1].Digest
-}
-
-func (lr *loadedReview) sensitiveMarked(n int) bool {
-	d, ok := lr.marks.Sensitive[strconv.Itoa(n)]
-	return ok && n >= 1 && n <= len(lr.sens) && d == lr.sens[n-1]
-}
-
-// counts: items in all, items marked.
-func (lr *loadedReview) counts() (int, int) {
-	total := len(lr.rv.Diff.Files) + len(lr.sens)
-	marked := 0
-	for i := 1; i <= len(lr.rv.Diff.Files); i++ {
-		if lr.fileMarked(i) {
-			marked++
-		}
-	}
-	for i := 1; i <= len(lr.sens); i++ {
-		if lr.sensitiveMarked(i) {
-			marked++
-		}
-	}
-	return total, marked
-}
-
-// nextUnmarked is the first unmarked item's page (sensitive first), or "".
-func (lr *loadedReview) nextUnmarked() string {
-	for i := 1; i <= len(lr.sens); i++ {
-		if !lr.sensitiveMarked(i) {
-			return "/review/" + lr.meta.ID + "/sensitive/" + strconv.Itoa(i)
-		}
-	}
-	for i := 1; i <= len(lr.rv.Diff.Files); i++ {
-		if !lr.fileMarked(i) {
-			return "/review/" + lr.meta.ID + "/file/" + strconv.Itoa(i)
-		}
-	}
-	return ""
-}
-
 func (s *Server) saveMeta(m *reviewMeta) error {
 	return writeJSONFile(filepath.Join(s.reviewDir(m.ID), "meta.json"), m)
 }
 
 func (s *Server) setLastError(id, msg string) {
-	lr, err := s.loadReview(id)
+	m, err := s.loadMeta(id)
 	if err != nil {
 		return
 	}
-	lr.meta.LastError = msg
-	lr.meta.LastErrorAt = s.now().UTC()
-	if err := s.saveMeta(lr.meta); err != nil {
+	m.LastError = msg
+	m.LastErrorAt = s.now().UTC()
+	if err := s.saveMeta(m); err != nil {
 		s.logf("keisi-hub: cannot save review %s: %v", id, err)
 	}
 }
 
-// findOpenReview is the review for (app, target, commit, base) that has
+// findOpenReview is the tag review for (app, target, commit, base) that has
 // not gone live and loads (every check of loadReview), if any.
 func (s *Server) findOpenReview(app, target, commit, base string) string {
-	ents, err := os.ReadDir(filepath.Join(s.dir, "reviews"))
-	if err != nil {
-		return ""
-	}
-	for _, e := range ents {
-		if !idRe.MatchString(e.Name()) {
-			continue
-		}
-		var m reviewMeta
-		if readJSONFile(filepath.Join(s.reviewDir(e.Name()), "meta.json"), maxSmallFile, &m) != nil {
-			continue
-		}
-		if m.App != app || m.Target != target || m.Commit != commit || m.Base != base || m.ID != e.Name() {
-			continue
+	found := ""
+	s.eachMeta(func(m *reviewMeta) {
+		if found != "" || m.Kind != reviewTag || m.App != app || m.Target != target || m.Commit != commit || m.Base != base {
+			return
 		}
 		// A review that does not load is skipped (a new one is made), and
 		// reported once.
 		lr, err := s.loadReview(m.ID)
 		if err != nil {
 			s.problemOnce("review "+m.ID, "review %s is damaged and was skipped; a new review was made instead (%v)", m.ID, err)
-			continue
+			return
 		}
 		if !s.reviewDeployed(lr.meta) {
-			return m.ID
+			found = m.ID
 		}
-	}
-	return ""
+	})
+	return found
 }
 
 // reviewDeployed: one of the review's jobs went live, as the server's
@@ -251,21 +210,17 @@ func (s *Server) postReview(w http.ResponseWriter, r *http.Request, sess *sessio
 		s.textError(w, r, http.StatusBadRequest, "That is not an app, target and tag this hub ships.")
 		return
 	}
+	if a.Automatic != nil {
+		s.textError(w, r, http.StatusBadRequest, app+" ships its default branch, not tags: the dashboard offers what can be shipped.")
+		return
+	}
 	s.createMu.Lock()
 	defer s.createMu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
 	refused := func(err error) {
 		v := refusedView{textCommon: textCommon{CSRF: sess.CSRF}, App: app, Target: target, Tag: tag}
-		var rf *review.Refusal
-		switch {
-		case errors.As(err, &rf):
-			v.Code, v.Message = string(rf.Code), rf.Msg
-		case errors.Is(err, ErrRemote):
-			v.Code, v.Message = "unreachable", target+" could not be asked what is live (ssh failed). Nothing was reviewed."
-		default:
-			v.Code, v.Message = "error", "The review could not be made: "+string(review.Scrub([]byte(err.Error()), "", false))
-		}
+		v.Code, v.Message = refusalText(err, target)
 		s.renderText(w, http.StatusUnprocessableEntity, pageRefused, v)
 	}
 	live, err := askLive(ctx, s.remote, target, app)
@@ -296,11 +251,11 @@ func (s *Server) postReview(w http.ResponseWriter, r *http.Request, sess *sessio
 		http.Redirect(w, r, "/review/"+id, http.StatusSeeOther)
 		return
 	}
-	id, err := s.storeReview(rv)
+	id, err := s.storeReview(rv, &reviewMeta{})
 	if errors.Is(err, errReviewTooLarge) {
 		s.renderText(w, http.StatusUnprocessableEntity, pageRefused, refusedView{textCommon: textCommon{CSRF: sess.CSRF},
 			App: app, Target: target, Tag: tag, Code: "too-large",
-			Message: "This review is larger than the hub stores (" + strconv.Itoa(maxReviewFile>>20) + " MiB): too large for the hub; use keisi-ship."})
+			Message: tooLargeText()})
 		return
 	}
 	if err != nil {
@@ -309,6 +264,7 @@ func (s *Server) postReview(w http.ResponseWriter, r *http.Request, sess *sessio
 		return
 	}
 	s.logf("keisi-hub: review %s: %s %s to %s (base %s)", id, app, tag, target, rv.Base)
+	s.reviewInBackground(id)
 	http.Redirect(w, r, "/review/"+id, http.StatusSeeOther)
 }
 
@@ -321,7 +277,9 @@ func contains(list []string, s string) bool {
 	return false
 }
 
-func (s *Server) storeReview(rv *review.Review) (string, error) {
+// storeReview saves a review. m holds its kind and what belongs to it; the
+// rest is filled in from rv.
+func (s *Server) storeReview(rv *review.Review, m *reviewMeta) (string, error) {
 	data, err := rv.Marshal()
 	if err != nil {
 		return "", err
@@ -341,8 +299,8 @@ func (s *Server) storeReview(rv *review.Review) (string, error) {
 		os.RemoveAll(dir)
 		return "", err
 	}
-	m := &reviewMeta{Version: 1, ID: id, App: rv.App, Target: rv.Target, Tag: rv.Tag, Commit: rv.Commit, Base: rv.Base,
-		Created: s.now().UTC(), Fingerprint: fp, Jobs: []string{}}
+	m.Version, m.ID, m.App, m.Target, m.Tag, m.Commit, m.Base = 1, id, rv.App, rv.Target, rv.Tag, rv.Commit, rv.Base
+	m.Created, m.Fingerprint, m.Jobs = s.now().UTC(), fp, []string{}
 	if err := s.saveMeta(m); err != nil {
 		os.RemoveAll(dir)
 		return "", err
@@ -370,36 +328,6 @@ func (s *Server) loadReviewOr(w http.ResponseWriter, r *http.Request) (*loadedRe
 	return lr, true
 }
 
-func (s *Server) getReview(w http.ResponseWriter, r *http.Request, sess *session) {
-	lr, ok := s.loadReviewOr(w, r)
-	if !ok {
-		return
-	}
-	id := lr.meta.ID
-	v := reviewPageView{textCommon: textCommon{CSRF: sess.CSRF, TestGitHub: s.cfg.TestGitHubBaseURL != ""}, ID: id, Meta: lr.meta, Review: lr.rv, LastError: lr.meta.LastError}
-	for i, e := range lr.rv.Sensitive.Entries {
-		n := i + 1
-		v.Sensitive = append(v.Sensitive, itemRow{N: n, Name: e.Path, Sub: e.Status, Marked: lr.sensitiveMarked(n),
-			Href: "/review/" + id + "/sensitive/" + strconv.Itoa(n)})
-	}
-	for i := range lr.rv.Diff.Files {
-		f := &lr.rv.Diff.Files[i]
-		v.Files = append(v.Files, itemRow{N: f.Index, Name: f.Name, Sub: f.Size(), Marked: lr.fileMarked(i + 1),
-			Href: "/review/" + id + "/file/" + strconv.Itoa(i+1)})
-	}
-	v.Items, v.Marked = lr.counts()
-	v.AllMarked = v.Items == v.Marked
-	v.NextHref = lr.nextUnmarked()
-	if n := len(lr.meta.Jobs); n > 0 {
-		v.JobID = lr.meta.Jobs[n-1]
-		if jr, err := s.loadJob(v.JobID); err == nil {
-			v.JobState = jobStateWord(jr)
-			v.JobSpent = nonceSpent(jr)
-		}
-	}
-	s.renderText(w, http.StatusOK, pageReview, v)
-}
-
 func (s *Server) getItem(w http.ResponseWriter, r *http.Request, sess *session) {
 	kind := r.PathValue("kind")
 	if kind != "file" && kind != "sensitive" {
@@ -412,21 +340,21 @@ func (s *Server) getItem(w http.ResponseWriter, r *http.Request, sess *session) 
 	}
 	n, ok := pathN(r)
 	id := lr.meta.ID
-	v := itemPageView{textCommon: textCommon{CSRF: sess.CSRF}, ID: id, Kind: kind, N: n, ReviewRef: "/review/" + id, Review: lr.rv}
+	v := itemPageView{textCommon: textCommon{CSRF: sess.CSRF}, ID: id, Kind: kind, N: n, ReviewRef: "/review/" + id + "/diff", Review: lr.rv}
 	if kind == "file" {
 		if !ok || n > len(lr.rv.Diff.Files) {
 			s.textError(w, r, http.StatusNotFound, "There is no such file in this review.")
 			return
 		}
 		f := &lr.rv.Diff.Files[n-1]
-		v.Count, v.Name, v.Sub, v.Lines, v.Marked, v.Digest = len(lr.rv.Diff.Files), f.Name, f.Size(), f.Lines, lr.fileMarked(n), f.Digest
+		v.Count, v.Name, v.Sub, v.Lines = len(lr.rv.Diff.Files), f.Name, f.Size(), f.Lines
 	} else {
-		if !ok || n > len(lr.sens) {
+		if !ok || n > len(lr.rv.Sensitive.Entries) {
 			s.textError(w, r, http.StatusNotFound, "There is no such sensitive file in this review.")
 			return
 		}
 		e := &lr.rv.Sensitive.Entries[n-1]
-		v.Count, v.Name, v.Sub, v.Lines, v.Entry, v.Marked, v.Digest = len(lr.sens), e.Path, e.Status, patchLines(e.Patch), e, lr.sensitiveMarked(n), lr.sens[n-1]
+		v.Count, v.Name, v.Sub, v.Lines, v.Entry = len(lr.rv.Sensitive.Entries), e.Path, e.Status, patchLines(e.Patch), e
 	}
 	if n > 1 {
 		v.PrevHref = "/review/" + id + "/" + kind + "/" + strconv.Itoa(n-1)
@@ -435,77 +363,6 @@ func (s *Server) getItem(w http.ResponseWriter, r *http.Request, sess *session) 
 		v.NextHref = "/review/" + id + "/" + kind + "/" + strconv.Itoa(n+1)
 	}
 	s.renderText(w, http.StatusOK, pageItem, v)
-}
-
-// postMark marks an item reviewed (bound to the snapshot's digest of it,
-// which the form must also name) or clears the mark, then goes to the next
-// unmarked item, or to the summary.
-func (s *Server) postMark(w http.ResponseWriter, r *http.Request, sess *session) {
-	kind, mark := r.PathValue("kind"), r.PathValue("mark")
-	if (kind != "file" && kind != "sensitive") || (mark != "reviewed" && mark != "unreviewed") {
-		s.textError(w, r, http.StatusNotFound, "There is no such action.")
-		return
-	}
-	id, ok := pathID(r)
-	n, okN := pathN(r)
-	if !ok || !okN {
-		s.textError(w, r, http.StatusNotFound, "There is no such item.")
-		return
-	}
-	mu := s.reviewLock(id)
-	mu.Lock()
-	defer mu.Unlock()
-	lr, ok := s.loadReviewOr(w, r)
-	if !ok {
-		return
-	}
-	var digest string
-	var set map[string]string
-	if kind == "file" {
-		if n > len(lr.rv.Diff.Files) {
-			s.textError(w, r, http.StatusNotFound, "There is no such file in this review.")
-			return
-		}
-		digest, set = lr.rv.Diff.Files[n-1].Digest, lr.marks.Files
-	} else {
-		if n > len(lr.sens) {
-			s.textError(w, r, http.StatusNotFound, "There is no such sensitive file in this review.")
-			return
-		}
-		digest, set = lr.sens[n-1], lr.marks.Sensitive
-	}
-	old, had := set[strconv.Itoa(n)]
-	if mark == "reviewed" {
-		if r.PostForm.Get("digest") != digest {
-			s.textError(w, r, http.StatusConflict, "This page is not the review's content any more; reload it and read it again.")
-			return
-		}
-		set[strconv.Itoa(n)] = digest
-	} else {
-		delete(set, strconv.Itoa(n))
-	}
-	if changed := had != (mark == "reviewed") || (had && old != digest); changed {
-		// What was prepared was prepared for the marks as they were: any
-		// change drops the prepared approval and its download first.
-		if p := s.loadPending(lr, true); p != nil {
-			s.dropPending(id, p.Dir)
-			s.logf("keisi-hub: review %s: marks changed; the prepared approval is dropped", id)
-		}
-		if err := writeJSONFile(filepath.Join(s.reviewDir(id), "marks.json"), lr.marks); err != nil {
-			s.logf("keisi-hub: cannot save marks of %s: %v", id, err)
-			s.textError(w, r, 500, "The mark could not be saved on the hub.")
-			return
-		}
-	}
-	next := "/review/" + id
-	if mark == "reviewed" {
-		if u := lr.nextUnmarked(); u != "" {
-			next = u
-		}
-	} else {
-		next = "/review/" + id + "/" + kind + "/" + strconv.Itoa(n)
-	}
-	http.Redirect(w, r, next, http.StatusSeeOther)
 }
 
 // patchLines numbers and classes a sensitive file's patch ("| " lines, and

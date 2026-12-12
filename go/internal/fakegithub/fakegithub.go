@@ -114,6 +114,8 @@ type Server struct {
 	log     []string
 	// editDiff, if set, rewrites the diff the compare endpoint serves.
 	editDiff func(string) string
+	// rebuilt is what a commit's build holds in place of Binary's.
+	rebuilt map[string]string
 }
 
 // New makes the fake, with BaseTag on Base and ReleaseTag (annotated) on
@@ -175,6 +177,17 @@ func (s *Server) Binary(commitSHA string) []byte {
 func (s *Server) BinarySHA256(commitSHA string) string {
 	h := sha256.Sum256(s.Binary(commitSHA))
 	return hex.EncodeToString(h[:])
+}
+
+// Rebuild makes every artifact of commit hold another binary from now on:
+// Binary's with more after it.
+func (s *Server) Rebuild(commitSHA, more string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.rebuilt == nil {
+		s.rebuilt = map[string]string{}
+	}
+	s.rebuilt[commitSHA] = more
 }
 
 // SetTag creates or moves a lightweight tag; built adds a run for it.
@@ -528,7 +541,7 @@ func (s *Server) zip(commitSHA string) []byte {
 	h.SetMode(0o755)
 	h.Modified = time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
 	f, _ := zw.CreateHeader(h)
-	f.Write(s.Binary(commitSHA))
+	f.Write(append(s.Binary(commitSHA), s.rebuilt[commitSHA]...))
 	zw.Close()
 	return buf.Bytes()
 }

@@ -257,7 +257,7 @@ func (v Time) Seconds() string {
 // Num formats an integer (for templates that want a string).
 func Num(n int64) string { return strconv.FormatInt(n, 10) }
 
-// Code is a fixed code word in an answer to a script ("rate", "unmarked"):
+// Code is a fixed code word in an answer to a script ("rate", "superseded"):
 // [a-z][a-z0-9-]{0,31}.
 type Code struct{ s string }
 

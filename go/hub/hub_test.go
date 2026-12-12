@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
@@ -21,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"keisi.dev/keisi-nix/go/aireview/client"
 	"keisi.dev/keisi-nix/go/approve"
 	"keisi.dev/keisi-nix/go/hub/safe"
 	"keisi.dev/keisi-nix/go/internal/fakegithub"
@@ -183,6 +185,7 @@ func TestHeaders(t *testing.T) {
 		"/review/" + id + "/approve": cspScript,
 		"/review/" + id:              cspText,
 		"/review/" + id + "/file/1":  cspText,
+		"/review/" + id + "/diff":    cspText,
 		"/history":                   cspText,
 		"/healthz":                   cspNone,
 		"/static/app.css":            cspNone,
@@ -245,7 +248,7 @@ func TestSessionRules(t *testing.T) {
 	}
 	c := e.login()
 	// A stolen cookie without the CSRF token, or with another session's.
-	thief := &client{e: e, cookie: c.cookie}
+	thief := &browser{e: e, cookie: c.cookie}
 	if r := thief.form("/refresh", url.Values{}); r.Code != http.StatusForbidden {
 		t.Fatalf("POST without CSRF: %d", r.Code)
 	}
@@ -320,7 +323,7 @@ func TestSessionRules(t *testing.T) {
 
 // ---- login ---------------------------------------------------------------------------
 
-func beginLogin(t *testing.T, c *client) (string, []byte, map[string]any) {
+func beginLogin(t *testing.T, c *browser) (string, []byte, map[string]any) {
 	r := c.do("POST", "/login/begin", "{}", nil)
 	m := r.json(t)
 	ch := b64d(t, m["challenge"].(string))
@@ -331,7 +334,7 @@ func beginLogin(t *testing.T, c *client) (string, []byte, map[string]any) {
 	return m["id"].(string), ch, m
 }
 
-func finishLogin(c *client, id string, a assertionJSON) resp {
+func finishLogin(c *browser, id string, a assertionJSON) resp {
 	return c.do("POST", "/login/finish", map[string]any{"id": id, "credentialId": a.CredentialID,
 		"authenticatorData": a.AuthenticatorData, "clientDataJSON": a.ClientDataJSON, "signature": a.Signature}, nil)
 }
@@ -521,7 +524,6 @@ func TestLoginAndApprovalAreSeparate(t *testing.T) {
 	e := newEnv(t)
 	c := e.login()
 	id := c.openReview(fakegithub.ReleaseTag)
-	c.markAll(id)
 	m := c.prepare(id)
 	if m["ok"] != true {
 		t.Fatalf("prepare: %v", m)
@@ -553,7 +555,7 @@ func TestLoginAndApprovalAreSeparate(t *testing.T) {
 	}
 }
 
-// ---- review, marks, prepare, approve, job ---------------------------------------------
+// ---- review, prepare, approve, job ---------------------------------------------
 
 func TestShipThroughTheHub(t *testing.T) {
 	e := newEnv(t)
@@ -563,8 +565,8 @@ func TestShipThroughTheHub(t *testing.T) {
 	if id2 := c.openReview(fakegithub.ReleaseTag); id2 != id {
 		t.Fatalf("a second review %s for the same release (%s)", id2, id)
 	}
-	page := c.do("GET", "/review/"+id, nil, nil)
-	if page.Code != 200 {
+	page := c.do("GET", "/review/"+id+"/diff", nil, nil)
+	if page.Code != 200 || page.Header.Get("Content-Security-Policy") != cspText {
 		t.Fatal(page.Code)
 	}
 	// Repo text is escaped, and scrubbed.
@@ -581,41 +583,12 @@ func TestShipThroughTheHub(t *testing.T) {
 			}
 		}
 	}
-	// Approve is off until everything is marked; prepare refuses.
-	if !strings.Contains(c.do("GET", "/review/"+id+"/approve", nil, nil).Body, "disabled>Approve") {
-		t.Error("approve page offers approval with unmarked items")
-	}
-	m := c.prepare(id)
-	if m["ok"] != false || m["code"] != "unmarked" {
-		t.Fatalf("prepare with unmarked items: %v", m)
-	}
-	if !strings.Contains(c.do("GET", "/review/"+id, nil, nil).Body, "Not every file is marked reviewed") {
-		t.Fatal("the refusal is not on the review page")
-	}
-	// A mark must name the content it is for.
-	if r := c.form("/review/"+id+"/file/1/reviewed", url.Values{"digest": {strings.Repeat("0", 64)}}); r.Code != http.StatusConflict {
-		t.Fatalf("mark with a wrong digest: %d", r.Code)
-	}
-	n := c.markAll(id)
-	if n < 4 {
-		t.Fatalf("only %d items", n)
-	}
-	// Unmark, mark again.
-	if r := c.form("/review/"+id+"/file/1/unreviewed", nil); r.Code != http.StatusSeeOther {
-		t.Fatal(r.Code)
-	}
-	if m := c.prepare(id); m["code"] != "unmarked" {
-		t.Fatalf("prepare after unmark: %v", m)
-	}
-	lr, _ := e.s.loadReview(id)
-	if r := c.form("/review/"+id+"/file/1/reviewed", url.Values{"digest": {lr.rv.Diff.Files[0].Digest}}); r.Code != http.StatusSeeOther {
-		t.Fatal(r.Code)
-	}
-	if !strings.Contains(c.do("GET", "/review/"+id, nil, nil).Body, "/review/"+id+"/approve\">Approve</a>") {
-		t.Fatal("approve link not active with every item marked")
+	// The review leads to the approve page at once, whatever was said.
+	if !strings.Contains(c.do("GET", "/review/"+id, nil, nil).Body, "href=\"/review/"+id+"/approve\"") {
+		t.Fatal("no way to the approve page")
 	}
 
-	m = c.prepare(id)
+	m := c.prepare(id)
 	if m["ok"] != true {
 		t.Fatalf("prepare: %v", m)
 	}
@@ -721,7 +694,6 @@ func TestPrepareOrder(t *testing.T) {
 		e := newEnv(t)
 		c := e.login()
 		id := c.openReview(fakegithub.ReleaseTag)
-		c.markAll(id)
 		e.gh.SetTag(fakegithub.ReleaseTag, fakegithub.Later, true)
 		before := e.rm.liveN
 		m := c.prepare(id)
@@ -736,7 +708,6 @@ func TestPrepareOrder(t *testing.T) {
 		e := newEnv(t)
 		c := e.login()
 		id := c.openReview(fakegithub.ReleaseTag)
-		c.markAll(id)
 		e.rm.setLive(testApp, testTarget, fakegithub.Later, "v2026.12.11")
 		m := c.prepare(id)
 		if m["code"] != "stale" || e.rm.nonceN != 0 {
@@ -752,7 +723,6 @@ func TestPrepareOrder(t *testing.T) {
 		e := newEnv(t)
 		c := e.login()
 		id := c.openReview(fakegithub.ReleaseTag)
-		c.markAll(id)
 		e.rm.down[testTarget] = true
 		if m := c.prepare(id); m["code"] != "unreachable" || e.rm.nonceN != 0 {
 			t.Fatal(m)
@@ -763,7 +733,6 @@ func TestPrepareOrder(t *testing.T) {
 		e.gh.SetTag("v2026.12.11", fakegithub.Later, false)
 		c := e.login()
 		id := c.openReview("v2026.12.11")
-		c.markAll(id)
 		if m := c.prepare(id); m["code"] != "artifact" || e.rm.nonceN != 0 {
 			t.Fatal(m)
 		}
@@ -774,7 +743,6 @@ func TestApprovalRefusals(t *testing.T) {
 	e := newEnv(t)
 	c := e.login()
 	id := c.openReview(fakegithub.ReleaseTag)
-	c.markAll(id)
 	prep := func() []byte {
 		m := c.prepare(id)
 		if m["ok"] != true {
@@ -841,7 +809,6 @@ func TestJobStates(t *testing.T) {
 	c := e.login()
 	ship := func() string {
 		id := c.openReview(fakegithub.ReleaseTag)
-		c.markAll(id)
 		m := c.prepare(id)
 		if m["ok"] != true {
 			t.Fatalf("prepare: %v", m)
@@ -904,26 +871,10 @@ func TestJobStates(t *testing.T) {
 	}
 }
 
-func TestMarksBoundToDigest(t *testing.T) {
+func TestTamperedReviewDoesNotLoad(t *testing.T) {
 	e := newEnv(t)
 	c := e.login()
 	id := c.openReview(fakegithub.ReleaseTag)
-	c.markAll(id)
-	lr, _ := e.s.loadReview(id)
-	total, marked := lr.counts()
-	if total != marked {
-		t.Fatal(total, marked)
-	}
-	// A mark for other content does not count.
-	lr.marks.Files["1"] = strings.Repeat("f", 64)
-	writeJSONFile(filepath.Join(e.s.reviewDir(id), "marks.json"), lr.marks)
-	lr, _ = e.s.loadReview(id)
-	if _, m := lr.counts(); m != total-1 {
-		t.Fatalf("marked %d of %d", m, total)
-	}
-	if m := c.prepare(id); m["code"] != "unmarked" {
-		t.Fatal(m)
-	}
 	// A tampered snapshot does not load.
 	p := filepath.Join(e.s.reviewDir(id), "review.json")
 	b, _ := os.ReadFile(p)
@@ -994,21 +945,46 @@ func TestConfig(t *testing.T) {
 		out, _ := json.Marshal(c)
 		return out
 	}
+	app := func(automatic, checks any) map[string]any {
+		a := map[string]any{"repo": "Keisi-LLC/demo", "targets": []string{"box"}, "goModGuards": nil, "automatic": automatic}
+		if checks != nil {
+			a["checks"] = checks
+		}
+		return map[string]any{"demo": a}
+	}
 	for name, data := range map[string][]byte{
-		"unknown field":      mut(func(c map[string]any) { c["extra"] = 1 }),
-		"missing field":      mut(func(c map[string]any) { delete(c, "allowLarge") }),
-		"missing test url":   mut(func(c map[string]any) { delete(c, "testGitHubBaseURL") }),
-		"public listen":      mut(func(c map[string]any) { c["listen"] = "0.0.0.0:80" }),
-		"tailnet listen":     mut(func(c map[string]any) { c["listen"] = "100.64.0.1:80" }),
-		"relative unix":      mut(func(c map[string]any) { c["listen"] = "unix:run/x" }),
-		"origin off rpId":    mut(func(c map[string]any) { c["origin"] = "https://evil.ts.net" }),
-		"http origin":        mut(func(c map[string]any) { c["origin"] = "http://hub.test.ts.net" }),
-		"relative keys file": mut(func(c map[string]any) { c["enrolledKeysFile"] = "keys" }),
-		"missing keys file":  mut(func(c map[string]any) { delete(c, "enrolledKeysFile") }),
-		"relative state":     mut(func(c map[string]any) { c["stateDir"] = "state" }),
-		"short poll":         mut(func(c map[string]any) { c["pollSeconds"] = 1 }),
-		"no token":           mut(func(c map[string]any) { c["githubTokenFiles"] = map[string]string{"other": "/x"} }),
-		"http test url":      mut(func(c map[string]any) { c["testGitHubBaseURL"] = "http://x" }),
+		"unknown field":        mut(func(c map[string]any) { c["extra"] = 1 }),
+		"missing field":        mut(func(c map[string]any) { delete(c, "allowLarge") }),
+		"missing test url":     mut(func(c map[string]any) { delete(c, "testGitHubBaseURL") }),
+		"public listen":        mut(func(c map[string]any) { c["listen"] = "0.0.0.0:80" }),
+		"tailnet listen":       mut(func(c map[string]any) { c["listen"] = "100.64.0.1:80" }),
+		"relative unix":        mut(func(c map[string]any) { c["listen"] = "unix:run/x" }),
+		"origin off rpId":      mut(func(c map[string]any) { c["origin"] = "https://evil.ts.net" }),
+		"http origin":          mut(func(c map[string]any) { c["origin"] = "http://hub.test.ts.net" }),
+		"relative keys file":   mut(func(c map[string]any) { c["enrolledKeysFile"] = "keys" }),
+		"missing keys file":    mut(func(c map[string]any) { delete(c, "enrolledKeysFile") }),
+		"relative state":       mut(func(c map[string]any) { c["stateDir"] = "state" }),
+		"short poll":           mut(func(c map[string]any) { c["pollSeconds"] = 1 }),
+		"no token":             mut(func(c map[string]any) { c["githubTokenFiles"] = map[string]string{"other": "/x"} }),
+		"http test url":        mut(func(c map[string]any) { c["testGitHubBaseURL"] = "http://x" }),
+		"short automatic poll": mut(func(c map[string]any) { c["automaticPollSeconds"] = 5 }),
+		"missing socket":       mut(func(c map[string]any) { delete(c, "reviewSocket") }),
+		"relative socket":      mut(func(c map[string]any) { c["reviewSocket"] = "run/x" }),
+		"socket, no limit":     mut(func(c map[string]any) { c["reviewInputLimit"] = 0 }),
+		"limit, no socket":     mut(func(c map[string]any) { c["reviewSocket"] = "" }),
+		"huge limit":           mut(func(c map[string]any) { c["reviewInputLimit"] = client.HardInputLimit + 1 }),
+		"automatic elsewhere": mut(func(c map[string]any) {
+			c["apps"] = app(map[string]any{"branch": "main", "target": "nope"}, nil)
+		}),
+		"automatic without a branch": mut(func(c map[string]any) {
+			c["apps"] = app(map[string]any{"branch": "", "target": "box"}, nil)
+		}),
+		"automatic, bad branch": mut(func(c map[string]any) {
+			c["apps"] = app(map[string]any{"branch": "-x", "target": "box"}, nil)
+		}),
+		"bad check pattern": mut(func(c map[string]any) {
+			c["apps"] = app(nil, map[string]any{"paths": []string{"("}, "words": []string{}})
+		}),
 		"unknown target": mut(func(c map[string]any) {
 			c["apps"] = map[string]any{"demo": map[string]any{"repo": "Keisi-LLC/demo", "targets": []string{"nope"}, "goModGuards": nil}}
 		}),
@@ -1042,6 +1018,12 @@ func TestConfig(t *testing.T) {
 		}
 	}
 	_ = m
+	got, err := ParseConfig(mut(func(c map[string]any) {
+		c["apps"] = app(map[string]any{"branch": "main", "target": "box"}, map[string]any{"paths": []string{"^auth/"}, "words": []string{"session"}})
+	}))
+	if err != nil || got.AutomaticTargets()["demo"] != "box" || len(got.AutomaticTargets()) != 1 {
+		t.Fatalf("%v %+v", err, got)
+	}
 	// "" is the enrol-only state.
 	if _, err := ParseConfig(mut(func(c map[string]any) { c["enrolledKeysFile"] = "" })); err != nil {
 		t.Fatal(err)
@@ -1079,6 +1061,39 @@ func TestSSHArguments(t *testing.T) {
 	cmd, _ := r.command(t.Context(), "box", line)
 	if len(cmd.Env) != 0 || cmd.Env == nil {
 		t.Fatal("ssh inherits the environment")
+	}
+	// An automatic request goes to the app's automatic target and nowhere
+	// else, whatever the caller asks for.
+	r.Targets["prod"] = TargetConfig{Host: "prod.test", KnownHostsFile: "/kh"}
+	r.Automatic = map[string]string{"demo": "box"}
+	r.SSH = filepath.Join(t.TempDir(), "ssh")
+	os.WriteFile(r.SSH, []byte("#!/bin/sh\nfor a; do :; done\necho \"$a\"\nwhile read -r l; do echo \"$l\"; done\n"), 0o700)
+	req := AutoRequest{App: "demo", SHA256: strings.Repeat("a", 64), Commit: strings.Repeat("b", 40), Tag: "v2026.12.10.101", Expect: strings.Repeat("c", 40)}
+	var out bytes.Buffer
+	if code, err := r.DeployAutomatic(t.Context(), "box", req, strings.NewReader("binary\n"), &out); err != nil || code != 0 ||
+		out.String() != "auto demo "+req.SHA256+" "+req.Commit+" "+req.Tag+" "+req.Expect+"\nbinary\n" {
+		t.Fatalf("%d %v %q", code, err, out.String())
+	}
+	other := req
+	other.App = "other"
+	for name, f := range map[string]func() (int, error){
+		"production":  func() (int, error) { return r.DeployAutomatic(t.Context(), "prod", req, strings.NewReader(""), &out) },
+		"another app": func() (int, error) { return r.DeployAutomatic(t.Context(), "box", other, strings.NewReader(""), &out) },
+		"expect none": func() (int, error) {
+			x := req
+			x.Expect = "none"
+			return r.DeployAutomatic(t.Context(), "box", x, strings.NewReader(""), &out)
+		},
+		"two words": func() (int, error) {
+			x := req
+			x.Tag = "v2026.12.10 x"
+			return r.DeployAutomatic(t.Context(), "box", x, strings.NewReader(""), &out)
+		},
+	} {
+		out.Reset()
+		if _, err := f(); err == nil || out.Len() != 0 {
+			t.Errorf("%s: sent", name)
+		}
 	}
 	// Deploy refuses a line that is not a valid request.
 	if _, err := r.Deploy(t.Context(), "box", line+" extra", strings.NewReader(""), &capped{max: 10}); err == nil {
@@ -1265,10 +1280,6 @@ func TestNonce(t *testing.T) {
 	e := newEnv(t)
 	c := e.login()
 	id := c.openReview(fakegithub.ReleaseTag)
-	if m := c.prepare(id); m["code"] != "unmarked" || e.rm.nonceN != 0 {
-		t.Fatalf("a nonce was asked for before the marks were checked: %v", m)
-	}
-	c.markAll(id)
 	// None could be issued (75).
 	e.rm.nonceExit = 75
 	if m := c.prepare(id); m["code"] != "nonce-busy" {
@@ -1342,8 +1353,8 @@ func TestNonce(t *testing.T) {
 	if jp := c.do("GET", "/job/"+j.ID, nil, nil).Body; !strings.Contains(jp, "This approval is used up") || !strings.Contains(jp, j.Nonce) {
 		t.Fatalf("job page: %s", jp)
 	}
-	if b := c.do("GET", "/review/"+id, nil, nil).Body; !strings.Contains(b, "Its approval is used up") {
-		t.Fatal("review page does not say the approval is used up")
+	if b := c.do("GET", "/review/"+id, nil, nil).Body; !strings.Contains(b, "each touch of the key is good for one deploy") {
+		t.Fatal("review page does not say a new approval is needed")
 	}
 	// The same request again (a replay) is refused by the server: its nonce
 	// is gone.
@@ -1517,7 +1528,6 @@ func TestJobLiveNotConfirmed(t *testing.T) {
 	c := e.login()
 	ship := func() (string, string) {
 		id := c.openReview(fakegithub.ReleaseTag)
-		c.markAll(id)
 		m := c.prepare(id)
 		r := c.approve(id, sign(e.key, b64d(t, m["challenge"].(string)), softauthn.Options{}))
 		if r.Code != 200 {
@@ -1573,53 +1583,6 @@ func TestJobLiveNotConfirmed(t *testing.T) {
 	check("live-differs", rid, jid, "live-differs", "&#10007; Deployed (exit 0); not confirmed live: box&#39;s record names something else", false)
 }
 
-// Marks changed after prepare drop the prepared approval and its download;
-// approve recounts the marks before anything else and burns the approval
-// if any is missing.
-func TestMarksChangedAfterPrepare(t *testing.T) {
-	e := newEnv(t)
-	c := e.login()
-	id := c.openReview(fakegithub.ReleaseTag)
-	c.markAll(id)
-	pending := func() bool { _, err := os.Stat(e.s.pendingPath(id)); return err == nil }
-	downloads := func() int { m, _ := filepath.Glob(filepath.Join(e.s.reviewDir(id), "dl-*")); return len(m) }
-
-	// Unmark one file after prepare.
-	m := c.prepare(id)
-	if m["ok"] != true || !pending() || downloads() != 1 {
-		t.Fatalf("prepare: %v", m)
-	}
-	if r := c.form("/review/"+id+"/file/1/unreviewed", nil); r.Code != http.StatusSeeOther {
-		t.Fatal(r.Code)
-	}
-	if pending() || downloads() != 0 {
-		t.Fatal("the prepared approval outlived an unmark")
-	}
-	if r := c.approve(id, sign(e.key, b64d(t, m["challenge"].(string)), softauthn.Options{})); r.Code != http.StatusConflict || r.json(t)["code"] != "no-pending" {
-		t.Fatalf("approve after unmark: %d %s", r.Code, r.Body)
-	}
-	// Marking it again, the same: no approval comes back by itself.
-	c.markAll(id)
-	if pending() {
-		t.Fatal("pending after re-mark")
-	}
-
-	// The marks change behind postMark's back: approve refuses, burning it.
-	m = c.prepare(id)
-	if m["ok"] != true {
-		t.Fatalf("prepare: %v", m)
-	}
-	lr, _ := e.s.loadReview(id)
-	delete(lr.marks.Files, "1")
-	writeJSONFile(filepath.Join(e.s.reviewDir(id), "marks.json"), lr.marks)
-	if r := c.approve(id, sign(e.key, b64d(t, m["challenge"].(string)), softauthn.Options{})); r.Code != http.StatusForbidden || r.json(t)["code"] != "unmarked" {
-		t.Fatalf("approve with a mark missing: %d %s", r.Code, r.Body)
-	}
-	if pending() || downloads() != 0 || len(e.rm.deploys) != 0 {
-		t.Fatal("the approval was not burned, or something was sent")
-	}
-}
-
 // A review made under allowLarge is not approved once the configuration
 // turns allowLarge off.
 func TestAllowLargeTurnedOff(t *testing.T) {
@@ -1628,7 +1591,6 @@ func TestAllowLargeTurnedOff(t *testing.T) {
 	e.start()
 	c := e.login()
 	id := c.openReview(fakegithub.ReleaseTag)
-	c.markAll(id)
 	e.cfg.AllowLarge = false
 	e.start()
 	before := e.rm.nonceN
@@ -1665,7 +1627,6 @@ func TestGetApproveHasNoSideEffects(t *testing.T) {
 	e := newEnv(t)
 	c := e.login()
 	id := c.openReview(fakegithub.ReleaseTag)
-	c.markAll(id)
 	os.WriteFile(e.s.pendingPath(id), []byte(`{"version":1,"bogus":true}`), 0o600)
 	os.Mkdir(filepath.Join(e.s.reviewDir(id), "dl-"+strings.Repeat("e", 32)), 0o700)
 	for i := 0; i < 2; i++ {
@@ -1848,7 +1809,6 @@ func TestCleanupDamagedState(t *testing.T) {
 	e := newEnv(t)
 	c := e.login()
 	id := c.openReview(fakegithub.ReleaseTag)
-	c.markAll(id)
 	if m := c.prepare(id); m["ok"] != true {
 		t.Fatalf("prepare: %v", m)
 	}

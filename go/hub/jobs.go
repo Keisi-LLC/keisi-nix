@@ -33,9 +33,17 @@ const (
 	jobMaxAge    = 90 * 24 * time.Hour
 )
 
+// kindAutomatic is the Kind of a deploy nobody approved (automatic.go). It
+// is a field of its own, not a special signer: a key may be called
+// "automatic". Records from before it, and approved deploys, have none.
+const kindAutomatic = "automatic"
+
+// jobRecord is a deploy. An automatic one has no review, nonce, signer or
+// notAfter.
 type jobRecord struct {
 	Version  int       `json:"version"`
 	ID       string    `json:"id"`
+	Kind     string    `json:"kind,omitempty"`
 	Review   string    `json:"review"`
 	App      string    `json:"app"`
 	Target   string    `json:"target"`
@@ -54,23 +62,41 @@ type jobRecord struct {
 	// Note is a fixed word for what the hub saw: "", "uploaded",
 	// "binary-changed", "live-differs", "live-unchecked", "stopped".
 	Note string `json:"note"`
+	// Branch is the default branch the build is of ("": Tag is a git tag);
+	// Rollback: the deploy went back to an earlier release.
+	Branch   string `json:"branch,omitempty"`
+	Rollback bool   `json:"rollback,omitempty"`
 }
 
 func (j *jobRecord) check(id string) error {
 	switch {
-	case j.Version != 1 || j.ID != id || !idRe.MatchString(j.Review):
+	case j.Version != 1 || j.ID != id:
+		return errCorrupt
+	case j.Kind == "" && (!idRe.MatchString(j.Review) || !idRe.MatchString(j.Nonce)):
+		return errCorrupt
+	case j.Kind == kindAutomatic && (j.Review != "" || j.Nonce != "" || j.Signer != "" || j.NotAfter != 0):
+		return errCorrupt
+	case j.Kind != "" && j.Kind != kindAutomatic:
 		return errCorrupt
 	case j.State != jobRunning && j.State != jobLive && j.State != jobFailed && j.State != jobUnknown:
 		return errCorrupt
 	case !review.ValidTag(j.Tag) || !review.ValidSHA(j.Commit) || !review.ValidSHA(j.Base) || !hex64.MatchString(j.SHA256):
 		return errCorrupt
-	case !dlDirRe.MatchString(j.Dir) || !idRe.MatchString(j.Nonce):
+	case !dlDirRe.MatchString(j.Dir) || j.Branch != "" && !review.ValidBranch(j.Branch):
 		return errCorrupt
 	}
 	if _, err := ParseAppName(j.App); err != nil {
 		return errCorrupt
 	}
 	return nil
+}
+
+// jobBinDir is the directory holding the binary a job sends.
+func (s *Server) jobBinDir(j *jobRecord) string {
+	if j.Kind == kindAutomatic {
+		return filepath.Join(s.autoDir(j.App), j.Dir)
+	}
+	return filepath.Join(s.reviewDir(j.Review), j.Dir)
 }
 
 func (s *Server) jobDir(id string) string { return filepath.Join(s.dir, "jobs", id) }
@@ -105,29 +131,41 @@ func (s *Server) jobUsesDir(reviewID, dir string) bool {
 	return false
 }
 
-// startJob records and starts the deploy. One job at a time per (app,
-// target).
-func (s *Server) startJob(lr *loadedReview, p *pendingApproval, signer, line string) (string, error) {
-	key := p.App + " " + p.Target
-	id := newID()
-	s.mu.Lock()
-	if j, busy := s.running[key]; busy {
-		s.mu.Unlock()
-		return "", fmt.Errorf("a deploy of %s to %s is running (job %s)", p.App, p.Target, j)
-	}
-	s.running[key] = id
-	s.mu.Unlock()
-	release := func() { s.mu.Lock(); delete(s.running, key); s.mu.Unlock() }
+// errBusy: another deploy of the app to the target is under way.
+var errBusy = errors.New("a deploy is running")
 
-	j := &jobRecord{Version: 1, ID: id, Review: lr.meta.ID, App: p.App, Target: p.Target, Tag: p.Tag, Commit: p.Commit,
-		Base: p.Expect, SHA256: p.SHA256, NotAfter: p.NotAfter, Nonce: p.Nonce, Signer: signer, Dir: p.Dir, Started: s.now().UTC(),
-		State: jobRunning, Exit: -1}
-	if err := mkdirs(s.jobDir(id)); err != nil {
+// beginJob takes the (app, target), approved or automatic: one job at a time
+// for each; and records the job as running. release frees it again.
+func (s *Server) beginJob(j *jobRecord) (release func(), err error) {
+	key := j.App + " " + j.Target
+	s.mu.Lock()
+	if other, busy := s.running[key]; busy {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s to %s (job %s)", errBusy, j.App, j.Target, other)
+	}
+	s.running[key] = j.ID
+	s.mu.Unlock()
+	release = func() { s.mu.Lock(); delete(s.running, key); s.mu.Unlock() }
+	j.Version, j.Started, j.State, j.Exit = 1, s.now().UTC(), jobRunning, -1
+	if err := mkdirs(s.jobDir(j.ID)); err != nil {
 		release()
-		return "", err
+		return nil, err
 	}
 	if err := s.saveJob(j); err != nil {
 		release()
+		return nil, err
+	}
+	return release, nil
+}
+
+// startJob records and starts an approved deploy.
+func (s *Server) startJob(lr *loadedReview, p *pendingApproval, signer, line string) (string, error) {
+	id := newID()
+	j := &jobRecord{ID: id, Review: lr.meta.ID, App: p.App, Target: p.Target, Tag: p.Tag, Commit: p.Commit,
+		Base: p.Expect, SHA256: p.SHA256, NotAfter: p.NotAfter, Nonce: p.Nonce, Signer: signer, Dir: p.Dir,
+		Branch: lr.rv.Branch, Rollback: lr.rv.Rollback}
+	release, err := s.beginJob(j)
+	if err != nil {
 		return "", err
 	}
 	lr.meta.Jobs = append(lr.meta.Jobs, id)
@@ -139,7 +177,10 @@ func (s *Server) startJob(lr *loadedReview, p *pendingApproval, signer, line str
 	s.jobsWG.Add(1)
 	go func() {
 		defer s.jobsWG.Done()
-		s.runJob(j, line, release)
+		s.runJob(j, release, func(ctx context.Context, bin io.Reader, out io.Writer) (int, error) {
+			return s.remote.Deploy(ctx, j.Target, line, bin, out)
+		})
+		s.kickCandidates()
 	}()
 	return id, nil
 }
@@ -165,16 +206,23 @@ func (w *fileWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// sendFunc sends a job's request to its target, as Remote.Deploy does.
+type sendFunc func(ctx context.Context, bin io.Reader, out io.Writer) (int, error)
+
 // runJob deploys. Whatever happens, finish runs exactly once, and in this
 // order: the binary is removed, a deploy is added to the history, the (app,
 // target) is free again, and only then is the end recorded, so whoever sees
-// the job ended sees all of that done.
-func (s *Server) runJob(j *jobRecord, line string, release func()) {
-	binDir := filepath.Join(s.reviewDir(j.Review), j.Dir)
+// the job ended sees all of that done. (An automatic deploy's binary is kept:
+// the same one is sent again after a passing trouble. automatic.go removes
+// it.)
+func (s *Server) runJob(j *jobRecord, release func(), send sendFunc) {
+	binDir := s.jobBinDir(j)
 	finish := func(state string, exit int, note string) {
 		j.State, j.Exit, j.Note, j.Ended = state, exit, note, s.now().UTC()
-		if err := os.RemoveAll(binDir); err != nil {
-			s.logf("keisi-hub: job %s: cannot remove the binary: %v", j.ID, err)
+		if j.Kind != kindAutomatic {
+			if err := os.RemoveAll(binDir); err != nil {
+				s.logf("keisi-hub: job %s: cannot remove the binary: %v", j.ID, err)
+			}
 		}
 		// Confirmed live: a history entry. Not checked: an entry marked
 		// not confirmed. Something else live: none.
@@ -213,7 +261,7 @@ func (s *Server) runJob(j *jobRecord, line string, release func()) {
 	}
 	ctx, cancel := context.WithTimeout(s.jobsCtx, DeployTimeout)
 	defer cancel()
-	code, err := s.remote.Deploy(ctx, j.Target, line, bin, ow)
+	code, err := send(ctx, bin, ow)
 	if err != nil {
 		// Stopped (the hub is shutting down) or ssh could not run: the
 		// server may or may not have deployed.
@@ -270,7 +318,9 @@ func (s *Server) recoverJobs() {
 				s.problem("job %s: cannot record its unknown outcome: %v", j.ID, err)
 			}
 			s.logf("keisi-hub: job %s was running when the hub stopped: outcome unknown, check %s", j.ID, j.Target)
-			os.RemoveAll(filepath.Join(s.reviewDir(j.Review), j.Dir))
+			if j.Kind != kindAutomatic {
+				os.RemoveAll(s.jobBinDir(j))
+			}
 		}
 	}
 }
@@ -294,7 +344,7 @@ func (s *Server) cleanup() {
 			_, busy = s.appTargetBusy(m.App, m.Target)
 		}
 		switch {
-		case err == nil && now.Sub(m.Created) > reviewMaxAge && !busy:
+		case err == nil && now.Sub(m.Created) > reviewMaxAge && !busy && !s.currentCandidate(&m):
 			os.RemoveAll(s.reviewDir(id))
 		case err == nil && !busy:
 			var p pendingApproval
@@ -348,18 +398,37 @@ type historyEntry struct {
 	// Unconfirmed: the deploy exited 0 but the hub could not ask the
 	// server what is live afterwards.
 	Unconfirmed bool `json:"unconfirmed,omitempty"`
+	// Kind is the job's: kindAutomatic (then there is no Signer), or "".
+	Kind string `json:"kind,omitempty"`
+	// Branch and Rollback: as in jobRecord.
+	Branch   string `json:"branch,omitempty"`
+	Rollback bool   `json:"rollback,omitempty"`
+}
+
+// By is who shipped it, as the pages say it.
+func (h *historyEntry) By() string {
+	if h.Kind == kindAutomatic {
+		return "automatically"
+	}
+	return "by " + h.Signer
+}
+
+// build is the build the entry is of.
+func (h *historyEntry) build() review.Build {
+	return review.Build{Commit: h.Commit, Label: h.Tag, Branch: h.Branch}
 }
 
 func (h *historyEntry) check() bool {
 	_, errApp := ParseAppName(h.App)
 	return h.Version == 1 && errApp == nil && review.ValidTag(h.Tag) && review.ValidSHA(h.Commit) &&
-		review.ValidSHA(h.Base) && hex64.MatchString(h.SHA256) && idRe.MatchString(h.Job) && keyNameRe.MatchString(h.Signer) &&
-		targetNameRe.MatchString(h.Target)
+		review.ValidSHA(h.Base) && hex64.MatchString(h.SHA256) && idRe.MatchString(h.Job) &&
+		(h.Kind == "" && keyNameRe.MatchString(h.Signer) || h.Kind == kindAutomatic && h.Signer == "") &&
+		targetNameRe.MatchString(h.Target) && h.build().Validate() == nil
 }
 
 func (s *Server) appendHistory(j *jobRecord) {
 	b, _ := json.Marshal(historyEntry{Version: 1, Time: j.Ended, App: j.App, Target: j.Target, Tag: j.Tag, Commit: j.Commit,
-		Base: j.Base, SHA256: j.SHA256, Signer: j.Signer, Job: j.ID, Unconfirmed: j.Note != ""})
+		Base: j.Base, SHA256: j.SHA256, Signer: j.Signer, Job: j.ID, Unconfirmed: j.Note != "", Kind: j.Kind, Branch: j.Branch, Rollback: j.Rollback})
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := appendLine(filepath.Join(s.dir, "history.jsonl"), b); err != nil {
@@ -411,7 +480,19 @@ func (s *Server) getHistory(w http.ResponseWriter, r *http.Request, sess *sessio
 	if len(bad) > 0 {
 		s.problem("history.jsonl has %d damaged lines (%v)", len(bad), bad)
 	}
-	s.renderText(w, http.StatusOK, pageHistory, historyPageView{textCommon: textCommon{CSRF: sess.CSRF}, Rows: rows, Damaged: bad})
+	v := historyPageView{textCommon: textCommon{CSRF: sess.CSRF}, Damaged: bad}
+	offered := map[string]bool{}
+	for i := range rows {
+		h := &rows[i]
+		hv := historyRow{historyEntry: h}
+		// One button for each release, at its latest ship.
+		if key := h.App + " " + h.Target + " " + h.Commit; !offered[key] && s.canGoBack(h) {
+			offered[key] = true
+			hv.Back = true
+		}
+		v.Rows = append(v.Rows, hv)
+	}
+	s.renderText(w, http.StatusOK, pageHistory, v)
 }
 
 func (s *Server) getProblems(w http.ResponseWriter, r *http.Request, sess *session) {
@@ -426,6 +507,8 @@ func exitMeaning(j *jobRecord) string {
 	switch {
 	case j.State == jobRunning:
 		return "Deploying. This page reloads itself."
+	case j.Kind == kindAutomatic && j.Note == "binary-changed":
+		return "The downloaded binary is not the one the hub checked (or is gone); nothing was sent. The hub downloads it again."
 	case j.State == jobUnknown && j.Note == "stopped":
 		return "The hub stopped while this deploy was running. Outcome unknown: check the server " + j.Target +
 			" (journalctl -t keisi-deploy) and the live state on the dashboard."
@@ -446,6 +529,22 @@ func exitMeaning(j *jobRecord) string {
 		return "NOT confirmed live (" + j.Note + "). Check the server."
 	case j.State == jobLive:
 		return j.App + " " + j.Tag + " (" + j.Commit + ") is live on " + j.Target + "."
+	}
+	if j.Kind == kindAutomatic {
+		switch j.Exit {
+		case 79:
+			return "Paused: a production copy is on " + j.Target + ", or the server could not rule it out. Nothing deployed. The hub tries again by itself."
+		case 76:
+			return "Something else was shipped to " + j.Target + " meanwhile. Nothing deployed. The hub asks what is live and tries again."
+		case 75:
+			return j.Target + " is busy with another deploy of " + j.App + ". Nothing deployed. The hub tries again."
+		case 2:
+			return j.Target + " does not take automatic deploys of " + j.App + " (keisi.shipHub.automatic is off there, or the request was refused: see what it said). Nothing deployed."
+		case 97, -1:
+		default:
+			return fmt.Sprintf("%s did not keep the new version (keisi-deploy exited %d: usually the health check failed), and puts back what ran before. What it said is below. "+
+				"The hub does not try this version again by itself; the dashboard has \"Try again\".", j.Target, j.Exit)
+		}
 	}
 	switch j.Exit {
 	case 76:
@@ -472,7 +571,7 @@ func exitMeaning(j *jobRecord) string {
 // server with its approval, so the target may have consumed the nonce: any
 // deploy attempt does (except when the hub never sent it).
 func nonceSpent(j *jobRecord) bool {
-	return j.State != jobRunning && !jobConfirmed(j) && j.Note != "binary-changed" && !(j.State == jobFailed && j.Exit == -1)
+	return j.Kind == "" && j.State != jobRunning && !jobConfirmed(j) && j.Note != "binary-changed" && !(j.State == jobFailed && j.Exit == -1)
 }
 
 func (s *Server) getJob(w http.ResponseWriter, r *http.Request, sess *session) {
@@ -493,6 +592,7 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request, sess *session) {
 	}
 	v := jobPageView{textCommon: textCommon{CSRF: sess.CSRF}, Job: j, Running: j.State == jobRunning, Confirmed: jobConfirmed(j), StateWord: jobStateWord(j),
 		Outcome: exitMeaning(j), ReviewID: j.Review, Again: nonceSpent(j)}
+	v.Automatic = j.Kind == kindAutomatic
 	if raw, err := readCapped(filepath.Join(s.jobDir(id), "output.log"), maxJobOutput); err == nil {
 		v.Lost = len(raw) >= maxJobOutput
 		for _, l := range strings.Split(strings.TrimSuffix(string(review.Scrub(raw, "", false)), "\n"), "\n") {
@@ -506,10 +606,13 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request, sess *session) {
 	}
 	out := strings.Join(textStrings(v.Output), "\n")
 	verified := strings.Contains(out, "keisi-ship: upload verified")
+	first, second := "The hub verified the approval (signed by "+j.Signer+")", j.Target+" reported: approval and upload checked"
+	if j.Kind == kindAutomatic {
+		first, second = "The hub downloaded and checked the build", j.Target+" reported: upload checked"
+	}
 	v.Steps = []jobStep{
-		{Done: true, Label: "The hub verified the approval (signed by " + j.Signer + ")"},
-		{Done: verified || j.State == jobLive, Fail: !verified && j.State != jobRunning && j.State != jobLive,
-			Label: j.Target + " reported: approval and upload checked"},
+		{Done: true, Label: first},
+		{Done: verified || j.State == jobLive, Fail: !verified && j.State != jobRunning && j.State != jobLive, Label: second},
 		lastStep(j),
 	}
 	s.renderText(w, http.StatusOK, pageJob, v)

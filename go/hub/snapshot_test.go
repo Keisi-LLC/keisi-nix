@@ -1,12 +1,14 @@
 package hub
 
 import (
+	"context"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"keisi.dev/keisi-nix/go/aireview/client"
 	"keisi.dev/keisi-nix/go/internal/fakegithub"
 	"keisi.dev/keisi-nix/go/internal/softauthn"
 )
@@ -41,7 +43,6 @@ func TestSnapshots(t *testing.T) {
 	save("review-summary", c.do("GET", "/review/"+id, nil, nil))
 	save("file-page", c.do("GET", "/review/"+id+"/file/1", nil, nil))
 	save("sensitive-page", c.do("GET", "/review/"+id+"/sensitive/1", nil, nil))
-	c.markAll(id)
 	e.rm.exit = 77
 	mf := c.prepare(id)
 	rf := c.approve(id, sign(e.key, b64d(t, mf["challenge"].(string)), softauthn.Options{}))
@@ -59,6 +60,48 @@ func TestSnapshots(t *testing.T) {
 	save("history", c.do("GET", "/history", nil, nil))
 	e.rm.live[testApp+" "+testTarget] = "none"
 	save("review-refused", c.form("/review", url.Values{"app": {testApp}, "target": {testTarget}, "tag": {fakegithub.ReleaseTag}}))
+	// An automatic app, from a merge to production and back.
+	a := newAutoEnv(t, func(e *env) {
+		e.deps.Reviewers = twoReviewers(func(_ context.Context, r client.Request) client.Outcome {
+			if r.Reviewer == "gpt" {
+				return client.Failed(client.KindSecurity, client.CodeLimit)
+			}
+			return client.Outcome{Code: client.CodeReviewed, Findings: []client.Finding{
+				{Severity: client.Medium, File: "waitlist.html", Line: 2, Title: "The waitlist page runs a script from the page itself",
+					Why: "Anyone who can change the text on this page can run code in a visitor's browser. Check where the text comes from."},
+				{Severity: client.Low, File: "main.go", Line: 6, Title: "The greeting is printed on every start", Why: "Harmless, but it ends up in the log."}}}
+		})
+	})
+	ac := a.login()
+	save("auto-dashboard-building", ac.do("GET", "/", nil, nil))
+	aid := a.ship()
+	save("auto-dashboard-ready", ac.do("GET", "/", nil, nil))
+	save("auto-review", ac.do("GET", "/review/"+aid, nil, nil))
+	save("auto-diff", ac.do("GET", "/review/"+aid+"/diff", nil, nil))
+	save("auto-approve-preparing", ac.do("GET", "/review/"+aid+"/approve", nil, nil))
+	ac.prepare(aid)
+	save("auto-approve", ac.do("GET", "/review/"+aid+"/approve", nil, nil))
+	a.twoShips(ac)
+	save("auto-history", ac.do("GET", "/history", nil, nil))
+	back := strings.TrimPrefix(ac.back(fakegithub.Release).Header.Get("Location"), "/review/")
+	a.quiet()
+	save("auto-review-back", ac.do("GET", "/review/"+back, nil, nil))
+	a.merge("Broken", map[string]string{"main.go": "package main\n// broken\n"})
+	a.remote(func(f *fakeRemote) { f.autoExit = 1 })
+	st := a.step()
+	save("auto-dashboard-failed", ac.do("GET", "/", nil, nil))
+	save("auto-job-failed", ac.do("GET", "/job/"+st.Job, nil, nil))
+	a.merge("Copy", map[string]string{"main.go": "package main\n// copy\n"})
+	a.remote(func(f *fakeRemote) { f.autoExit = 79 })
+	a.step()
+	save("auto-dashboard-paused", ac.do("GET", "/", nil, nil))
+	b := newAutoEnv(t, nil)
+	bc := b.login()
+	old := b.ship()
+	b.merge("Next", map[string]string{"main.go": "package main\n"})
+	b.step()
+	save("auto-review-superseded", bc.do("GET", "/review/"+old, nil, nil))
+
 	// A first install: no key enrolled.
 	e.cfg.EnrolledKeysFile = ""
 	e.start()

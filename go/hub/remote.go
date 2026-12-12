@@ -29,6 +29,29 @@ type Remote interface {
 	// writing the server's output (stdout and stderr) to out. It returns
 	// ssh's exit status (the server's, or 255 for ssh's own failures).
 	Deploy(ctx context.Context, target, line string, bin io.Reader, out io.Writer) (int, error)
+	// DeployAutomatic sends an `auto ...` request, which no key approved. It
+	// must refuse every app and target but the configured automatic ones;
+	// otherwise as Deploy.
+	DeployAutomatic(ctx context.Context, target string, req AutoRequest, bin io.Reader, out io.Writer) (int, error)
+}
+
+// AutoRequest is a deploy nobody approved:
+//
+//	auto <app> <sha256> <commit> <tag> <expect>
+//
+// Only a server with keisi.shipHub.automatic takes one. Expect is the commit
+// that is live there now: "none" and "unknown" are keisi-ship's.
+type AutoRequest struct{ App, SHA256, Commit, Tag, Expect string }
+
+// Line is the request line, or an error if a field has the wrong syntax.
+func (r AutoRequest) Line() (string, error) {
+	if _, err := ParseAppName(r.App); err != nil {
+		return "", err
+	}
+	if !hex64.MatchString(r.SHA256) || !review.ValidSHA(r.Commit) || !review.ValidTag(r.Tag) || !review.ValidSHA(r.Expect) {
+		return "", errors.New("bad automatic request")
+	}
+	return strings.Join([]string{"auto", r.App, r.SHA256, r.Commit, r.Tag, r.Expect}, " "), nil
 }
 
 // ErrRemote is a server that could not be asked at all (ssh failed to
@@ -42,6 +65,9 @@ type SSHRemote struct {
 	SSH     string
 	KeyFile string
 	Targets map[string]TargetConfig
+	// Automatic is, per app, the one target DeployAutomatic sends to
+	// (Config.AutomaticTargets). An app that is not in it has none.
+	Automatic map[string]string
 }
 
 // LiveTimeout bounds a `live` request; DeployTimeout a deploy.
@@ -145,6 +171,24 @@ func (r *SSHRemote) Deploy(ctx context.Context, target, line string, bin io.Read
 	if _, err := approve.ParseRequest(line); err != nil {
 		return -1, err
 	}
+	return r.send(ctx, target, line, bin, out)
+}
+
+// DeployAutomatic implements Remote. The caller only asks for the configured
+// target; this checks it once more, where the request leaves the hub.
+func (r *SSHRemote) DeployAutomatic(ctx context.Context, target string, req AutoRequest, bin io.Reader, out io.Writer) (int, error) {
+	if t, ok := r.Automatic[req.App]; !ok || t != target {
+		return -1, errors.New("not this app's automatic target")
+	}
+	line, err := req.Line()
+	if err != nil {
+		return -1, err
+	}
+	return r.send(ctx, target, line, bin, out)
+}
+
+// send runs a deploy request.
+func (r *SSHRemote) send(ctx context.Context, target, line string, bin io.Reader, out io.Writer) (int, error) {
 	cmd, err := r.command(ctx, target, line)
 	if err != nil {
 		return -1, err

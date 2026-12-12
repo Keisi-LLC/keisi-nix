@@ -4,45 +4,36 @@
 <meta name="review" content="{{.ID}}">
 <script src="/static/approve.js" defer></script>{{end}}
 {{define "body"}}
-<header class="bar"><h1>Ship to {{.Target}}?</h1><a href="/review/{{.ID}}">Review</a></header>
+<header class="bar"><h1>{{if .Back}}Go back: {{.App}} on {{.Target}}{{else}}Ship {{.App}} to {{.Target}}{{end}}</h1><a href="/review/{{.ID}}">Review</a></header>
 {{if .TestGitHub}}<p class="notice bad"><strong>Test configuration.</strong> This hub talks to a test GitHub (services.keisi-hub.internal.testGitHubBaseURL is set), not to github.com. Do not ship real releases from it.</p>{{end}}
-<p class="mute">Your security key signs this exact binary for this server. The server checks the signature itself before it deploys.</p>
+{{if .Refused}}<p class="notice bad">The last try was refused. <a href="/review/{{.ID}}">The reason is on the review page.</a></p>{{end}}
+{{if .Shipped}}<p class="notice ok">This was shipped already.</p>{{else if .HasJob}}<p class="notice">A deploy was started from here. <a href="/job/{{.Job}}">See it.</a></p>{{end}}
 <section class="card">
-<dl class="facts">
-<dt>App</dt><dd>{{.App}}</dd>
-<dt>Server</dt><dd>{{.Target}}</dd>
-<dt>Tag</dt><dd>{{.Tag}}</dd>
-<dt>Commit</dt><dd>{{.Commit}}</dd>
-<dt>Replaces</dt><dd>{{.BaseTag}} {{.Base}}</dd>
-<dt>Changes</dt><dd>{{.Commits}} commits, {{.Files}} files, +{{.Additions}} -{{.Deletions}}</dd>
-<dt>Reviewed</dt><dd>{{.Marked}} of {{.Items}} items</dd>
-{{if .HasPending}}<dt>Binary sha256</dt><dd>{{.Pending.SHA256}}</dd>
-<dt>Size</dt><dd>{{.Pending.Size}} bytes</dd>
-<dt>Valid until</dt><dd>{{.Pending.NotAfter.Seconds}}</dd>
-<dt>Nonce</dt><dd>{{.Pending.Nonce}} (from {{.Target}}, good for one deploy)</dd>{{end}}
-</dl>
+<div class="fact"><span>App</span><span>{{.App}}</span></div>
+<div class="fact"><span>Server</span><span>{{.Target}}</span></div>
+<div class="fact"><span>{{if .Back}}Back to{{else}}New{{end}}</span><span>{{.Tag}} <code>{{.Commit.Short}}</code></span></div>
+<div class="fact"><span>Replaces</span><span>{{.BaseTag}} <code>{{.Base.Short}}</code></span></div>
+<div class="fact"><span>Flags</span><span class="{{if .Flags}}look{{end}}">{{.Flags}}</span></div>
+{{if .Running}}<div class="fact"><span>Reviews</span><span class="look">not done yet</span></div>
+{{else if .Missing}}<div class="fact"><span>Reviews missing</span><span class="look">{{.Missing}}</span></div>{{end}}
 </section>
+{{if .NotCompared}}<p class="notice bad">This build wasn't sent to the staging server by the hub, so the two can't be compared.</p>{{end}}
 {{if .NotShown}}<p class="notice bad">Not everything could be shown in this review (large releases are allowed on this hub). The review page says what.</p>{{end}}
-{{if .Refused}}<p class="notice bad">The last attempt was refused. <a href="/review/{{.ID}}">The reason is on the review page.</a></p>{{end}}
-{{if .HasJob}}<p class="notice">A deploy was started from this review. <a href="/job/{{.Job}}">See the job.</a></p>{{end}}
+{{if .Over}}<p class="notice bad">This can't be shipped any more. <a href="/">The dashboard has what can be.</a></p>
+{{else if not .Shipped}}
 <p id="msg" class="notice" role="status" aria-live="polite"></p>
 {{if .HasPending}}
-<section class="card">
-<h2>What your key signs</h2>
-<p class="pre">keisi-approve-v1 {{.Target}} {{.App}} {{.Pending.SHA256}} {{.Commit}} {{.Tag}} {{.Base}} {{.Pending.NotAfterUnix}} {{.Pending.Nonce}}</p>
-<p class="mute">The challenge is the SHA-256 of this line. The last word is a nonce {{.Target}} issued for this approval: it accepts it once. If this deploy fails for any reason, prepare again for a new one.</p>
-</section>
-<section class="card">
-<p>Hold your key to the phone, or touch it.{{if .Pending.RequireUV}} The browser will also ask for the key's PIN.{{end}}</p>
-</section>
 <div id="key" hidden data-challenge="{{.Pending.Challenge}}" data-rpid="{{.Pending.RPID}}" data-uv="{{if .Pending.RequireUV}}required{{else}}discouraged{{end}}" data-notafter="{{.Pending.NotAfterUnix}}">{{range .Pending.CredentialIDs}}<span data-cred="{{.}}"></span>{{end}}</div>
-<button id="approve" class="big" type="button">Approve with security key</button>
-<p class="mute" id="countdown"></p>
-{{else if not .AllMarked}}
-<p class="notice">{{sub .Items .Marked}} item(s) are not marked reviewed yet. <a href="/review/{{.ID}}">Back to the review.</a></p>
-<button class="big" type="button" disabled>Approve</button>
+<button id="approve" class="big" type="button">{{if .Back}}Go back{{else}}Ship{{end}} with your key</button>
+<p class="mute mid">Tap, then touch your key or hold it to the phone.{{if .Pending.RequireUV}} The browser will also ask for the key's PIN.{{end}}</p>
+<p class="mute mid" id="countdown"></p>
+<details class="card"><summary>What your key signs</summary>
+<p class="pre">keisi-approve-v1 {{.Target}} {{.App}} {{.Pending.SHA256}} {{.Commit}} {{.Tag}} {{.Base}} {{.Pending.NotAfterUnix}} {{.Pending.Nonce}}</p>
+<p class="mute">Exactly this binary ({{.Pending.Size}} bytes, with this SHA-256), for this server, on top of what is live there now, until {{.Pending.NotAfter.Seconds}}. The last word came from {{.Target}} and is good for one deploy. The server checks the signature itself.</p>
+</details>
 {{else}}
-<button id="prepare" class="big" type="button">Download and check the binary</button>
-<p class="mute">The hub checks that the tag still names {{.Commit.Short}} and that {{.Target}} still runs {{.BaseTag}}, then downloads the build, asks {{.Target}} for a one-time nonce, and shows the binary's SHA-256 and the line your key signs.</p>
+<button id="prepare" class="big" type="button" disabled>Checking the build</button>
+<p class="mute mid">The hub checks that this is still the right build, downloads it and takes its fingerprint. This can take a minute.</p>
+{{end}}
 {{end}}
 {{end}}

@@ -5,12 +5,33 @@
 <script src="/static/dashboard.js" defer></script>{{end}}
 {{define "body"}}
 <header class="bar"><h1>Ship</h1><span class="mute">{{if .Polled.IsZero}}servers not asked yet{{else}}asked {{.Polled}}{{end}}</span></header>
-<p class="mute">What is built and not yet live, per server. What is live comes from each server's own record.</p>
 {{if .TestGitHub}}<p class="notice bad"><strong>Test configuration.</strong> This hub talks to a test GitHub (services.keisi-hub.internal.testGitHubBaseURL is set), not to github.com. Do not ship real releases from it.</p>{{end}}
 {{if .Problems}}<p class="notice bad"><a href="/problems">The hub found {{.Problems}} problem(s) with its own files.</a></p>{{end}}
 {{if .Links}}<p class="mute">Also on the tailnet:{{range .Links}} <a href="https://{{.Host}}{{if .Port}}:{{.Port}}{{end}}/">{{.Name}}</a>{{end}}</p>{{end}}
 {{if .AllowLarge}}<p class="notice">Large releases are allowed on this hub: a review may say that GitHub did not list everything.</p>{{end}}
-{{range .Apps}}{{$app := .App}}{{$built := .Built}}
+{{range .Apps}}{{$app := .App}}{{$built := .Built}}{{$auto := .Auto}}
+{{if .Automatic}}
+<section class="card">
+<h2><span>{{.App}}</span></h2>
+{{if eq $auto.GitHub 1}}<p><span class="pill warn">GitHub refused: token or rate limit. Trying again later.</span></p>{{else if eq $auto.GitHub 2}}<p><span class="pill bad">GitHub could not be read.</span></p>{{end}}
+{{range .Cells}}
+<div class="row">
+<div class="grow"><strong>{{if .Only}}{{if .Home}}{{.Target}}{{else}}Production{{end}}{{else}}{{.Target}}{{end}}</strong>{{if and .Only (not .Home)}} <span class="mute">{{.Target}}</span>{{end}}<br>
+<span class="mute">{{template "live" .}}</span>
+{{if .Home}}{{if $auto.Word}}<br><span class="{{if $auto.Bad}}bad{{else if $auto.Wait}}look{{else}}wait{{end}}">{{$auto.Word}}</span>{{if $auto.HasJob}} <a href="/job/{{$auto.Job}}">See it</a>{{end}}<br><span class="mute">{{if not $auto.Label.IsZero}}{{$auto.Label}} {{end}}<code>{{$auto.Commit.Short}}</code>, {{$auto.Since}}</span>{{end}}{{end}}
+{{template "trouble" .}}
+</div>
+{{if .Home}}{{if $auto.CanRetry}}<form class="inline" method="post" action="/app/{{$app}}/retry"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit" class="secondary">Try again</button></form>{{end}}
+{{else if .HasJob}}<a class="btn" href="/job/{{.Job}}">Deploying: watch</a>
+{{else if eq .Offer 1}}<span class="pill ok">up to date</span>
+{{else if eq .Offer 2}}<span class="mute">Reviewing&hellip;</span>
+{{else if and (eq .Offer 3) .HasReview}}<a class="btn secondary" href="/review/{{.Review}}">Reviewing&hellip;</a>
+{{else if and (eq .Offer 4) .HasReview}}<a class="btn" href="/review/{{.Review}}">Ready: {{if eq .Flags 0}}no flags{{else if eq .Flags 1}}1 flag{{else}}{{.Flags}} flags{{end}}{{if .Missing}}, {{.Missing}} missing{{end}} &rarr;</a>
+{{else if eq .Offer 5}}<a class="btn secondary" href="/offer/{{$app}}/{{.Target}}">Nothing to ship: why?</a>{{end}}
+</div>
+{{end}}
+</section>
+{{else}}
 <section class="card">
 <h2><span>{{.App}}</span><span class="mute">{{if .Built.IsZero}}no finished build{{else}}{{.Built}} built{{end}}</span></h2>
 {{if and (not .Newest.IsZero) (not .NewestBuilt)}}<p class="mute">{{.Newest}} is tagged; its build has not finished.</p>{{end}}
@@ -19,9 +40,8 @@
 {{range .Cells}}
 <div class="row">
 <div class="grow"><strong>{{.Target}}</strong><br>
-<span class="mute">{{if eq .State 1}}live: {{.Tag}} <code>{{.Commit.Short}}</code>, since {{.When}}{{else if eq .State 2}}live: none. Ship once from a Mac with keisi-ship.{{else if eq .State 3}}live: unknown. Ship once from a Mac with keisi-ship.{{else}}not asked yet{{end}}</span>
-{{if eq .Err 1}}<br><span class="pill bad">cannot reach {{.Target}}</span>{{else if eq .Err 2}}<br><span class="pill bad">{{.Target}} gave an answer keisi-ship would refuse</span>{{end}}
-{{if .Stale}}<br><span class="pill warn">not current: last answer {{.Checked}}</span>{{end}}
+<span class="mute">{{template "live" .}}</span>
+{{template "trouble" .}}
 </div>
 {{if .HasJob}}<a class="btn" href="/job/{{.Job}}">Deploying: watch</a>
 {{else if .CanReview}}<form class="inline" method="post" action="/review"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="app" value="{{$app}}"><input type="hidden" name="target" value="{{.Target}}"><input type="hidden" name="tag" value="{{$built}}"><button type="submit">Review {{$built}}</button></form>
@@ -31,15 +51,16 @@
 {{end}}
 </section>
 {{end}}
+{{end}}
 <section class="card">
 <h2><span>Recent ships</span><a href="/history">History</a></h2>
 {{if .History}}<table class="hist"><tbody>
-{{range .History}}<tr><td>{{.Time}}</td><td>{{if .Unconfirmed}}<strong>Not confirmed:</strong> {{end}}{{.App}} {{.Tag}} to {{.Target}}<br><span class="mute">by {{.Signer}}, <a href="/job/{{.Job}}">job</a></span></td></tr>{{end}}
+{{range .History}}<tr><td>{{.Time}}</td><td>{{if .Unconfirmed}}<strong>Not confirmed:</strong> {{end}}{{.App}} {{.Tag}} to {{.Target}}<br><span class="mute">{{if .Rollback}}going back, {{end}}{{if .Automatic}}automatic{{else}}by {{.Signer}}{{end}}, <a href="/job/{{.Job}}">job</a></span></td></tr>{{end}}
 </tbody></table>{{else}}<p class="mute">Nothing shipped through the hub yet.</p>{{end}}
 </section>
 <section class="card">
 <h2>Notifications</h2>
-<p class="mute">A notification when a new tag's build finishes. On an iPhone, add this page to the Home Screen first, and turn them on from there.</p>
+<p class="mute">A notification when something is ready to ship, or an automatic deploy failed. On an iPhone, add this page to the Home Screen first, and turn them on from there.</p>
 <p id="pushmsg" class="mute" role="status"></p>
 <p><button id="pushon" type="button" class="secondary" hidden>Turn on notifications</button>
 <button id="pushoff" type="button" class="secondary" hidden>Turn off notifications</button></p>
@@ -49,3 +70,6 @@
 <form class="inline" method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button type="submit" class="secondary">Sign out</button></form>
 </footer>
 {{end}}
+{{define "live"}}{{if eq .State 1}}live: {{.Tag}} <code>{{.Commit.Short}}</code>, since {{.When}}{{else if eq .State 2}}live: none. Ship once from a Mac with keisi-ship.{{else if eq .State 3}}live: unknown. Ship once from a Mac with keisi-ship.{{else}}not asked yet{{end}}{{end}}
+{{define "trouble"}}{{if eq .Err 1}}<br><span class="pill bad">cannot reach {{.Target}}</span>{{else if eq .Err 2}}<br><span class="pill bad">{{.Target}} gave an answer keisi-ship would refuse</span>{{end}}
+{{if .Stale}}<br><span class="pill warn">not current: last answer {{.Checked}}</span>{{end}}{{end}}

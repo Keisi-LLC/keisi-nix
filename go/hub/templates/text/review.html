@@ -1,43 +1,44 @@
-{{define "title"}}Review {{.Review.App}} {{.Review.Tag}}{{end}}
-{{define "head"}}{{end}}
-{{define "body"}}{{$rv := .Review}}{{$c := .Review.Compare}}
-<header class="bar"><h1>{{$rv.App}} {{$rv.Tag}}</h1><a href="/">Dashboard</a></header>
+{{define "title"}}{{if .Back}}Go back{{else}}Ship{{end}} {{.Review.App}}{{end}}
+{{define "head"}}{{if .Reload}}<meta http-equiv="refresh" content="15">{{end}}{{end}}
+{{define "body"}}{{$rv := .Review}}{{$v := .Verdict}}
+<header class="bar"><h1>{{if .Back}}Go back to {{$rv.App}} {{$rv.Tag}} on {{.Place}}?{{else if .Home}}Ship {{$rv.App}} to {{.Place}}?{{else}}Ship {{$rv.App}} {{$rv.Tag}} to {{.Place}}?{{end}}</h1><a href="/">Dashboard</a></header>
+<p class="mute">{{if .Back}}This takes {{if eq .Commits 1}}1 commit{{else}}{{.Commits}} commits{{end}} back off {{.Place}}{{else}}{{if eq .Commits 1}}1 commit{{else}}{{.Commits}} commits{{end}} since what is live there{{end}} ({{$rv.BaseTag}}, {{.BaseSince}})</p>
 {{if .TestGitHub}}<p class="notice bad"><strong>Test configuration.</strong> This hub talks to a test GitHub (services.keisi-hub.internal.testGitHubBaseURL is set), not to github.com. Do not ship real releases from it.</p>{{end}}
-<p class="mute">to {{$rv.Target}} · since {{$rv.BaseTag}} ({{$rv.BaseWhen}}) · {{$c.CommitsListed}} commits, {{$c.FilesListed}} files, +{{$c.Additions}} -{{$c.Deletions}}</p>
-{{if .LastError}}<div class="notice bad"><strong>The last attempt was refused.</strong><p class="pre">{{.LastError}}</p></div>{{end}}
-{{if $rv.NotShown}}<div class="notice bad"><strong>Not everything could be shown here:</strong> {{$rv.NotShown}}. Large releases are allowed on this hub: read this release in full on GitHub before you approve it.<p class="mono">{{$rv.CompareURL}}</p></div>{{end}}
-{{if .JobID}}<p class="notice">A deploy was started from this review: <a href="/job/{{.JobID}}">job {{.JobState}}</a>.{{if .JobSpent}} Its approval is used up ({{.Meta.Target}} accepts each nonce once, whether or not the deploy worked): to try again, prepare a new approval.{{end}}</p>{{end}}
+{{if .Shipped}}<p class="notice ok">Done: this was shipped. <a href="/job/{{.JobID}}">See the deploy.</a></p>
+{{else if .Closed}}<p class="notice bad">{{.Closed}}</p>
+{{else if .Superseded}}<p class="notice bad"><strong>This is out of date.</strong> Something newer was deployed since, so this can't be shipped any more. <a href="/">The dashboard has what can be.</a></p>{{end}}
+{{if .LastError}}<div class="notice bad"><strong>The last try was refused.</strong><p>{{.LastError}}</p></div>{{end}}
+{{if and .JobID (not .Shipped)}}<p class="notice">A deploy was started from here: <a href="/job/{{.JobID}}">{{.JobState}}</a>.{{if .JobSpent}} To try again, approve it again: each touch of the key is good for one deploy.{{end}}</p>{{end}}
+{{if $rv.NotShown}}<div class="notice bad"><strong>Not everything could be looked at here:</strong> {{$rv.NotShown}}. Read the rest on GitHub first.<p class="mono">{{$rv.CompareURL}}</p></div>{{end}}
 <section class="card">
-<h2>Release commit</h2>
-<p class="mono">{{$rv.Commit}}</p>
-<p>{{$rv.HeadlineDate}} {{$rv.HeadlineSubject}}</p>
-<p class="mute">Replaces <span class="mono">{{$rv.Base}}</span> ({{$rv.BaseTag}}), what {{$rv.Target}} says is live.</p>
+<h2>{{if .Back}}What goes away{{else}}What changed{{end}}</h2>
+{{if $v.Summary}}<p>{{$v.Summary}}</p>
+<p class="mute by">Written by an AI from the code</p>
+{{else if .Back}}<p>Everything added since {{$rv.Tag}}. What a newer release changed in the database stays changed.</p>
+{{else}}<p class="mute">No summary: {{$v.NoSummary}}.</p>{{end}}
 </section>
 <section class="card">
-<h2>Commits</h2>
-<ul class="check">{{range $c.Commits}}<li><span><span class="mono">{{.SHA}}</span> {{.Date}} {{.Author}}<br>{{.Subject}}</span></li>{{end}}</ul>
-{{if $c.Truncated}}<p class="notice bad">{{$c.Truncated}}</p>{{end}}
-{{if $rv.RangeTagsListed}}{{if $rv.RangeTags}}<p class="notice">Other tags in this range (information only: anyone with push access can move tags): {{range $rv.RangeTags}}<span class="mono">{{.}}</span> {{end}}</p>{{end}}{{else}}<p class="mute">(could not list tags)</p>{{end}}
+<h2>{{if not $v.Flags}}No flags{{if or $v.Running $v.Missing}} so far{{end}}{{else if eq (len $v.Flags) 1}}1 flag{{else}}{{len $v.Flags}} flags{{end}}</h2>
+{{range $v.Flags}}<div class="flag">
+<p class="what"><span class="{{if .Look}}look{{else}}note{{end}}">{{if .Look}}Worth a look:{{else}}Notice:{{end}}</span> {{.Title}}</p>
+{{if .Why}}<p>{{.Why}}</p>{{end}}
+{{if .Files}}<p class="mono small">{{range $i, $f := .Files}}{{if $i}}, {{end}}{{$f}}{{end}}</p>{{end}}
+{{if .Where}}<p class="mono small">{{.Where}}</p>{{end}}
+<p class="mute">{{.By}}</p>
+</div>{{else}}<p class="mute">{{if $v.Running}}Not everybody is done yet.{{else if $v.Missing}}But not everybody answered: see below.{{else}}Nobody raised anything. That never means it is safe.{{end}}</p>{{end}}
 </section>
 <section class="card">
-<h2>Files GitHub lists</h2>
-<ul class="check">{{range $c.Files}}<li><span class="mono grow">{{if .Renamed}}{{.PreviousName}} -&gt; {{end}}{{.Name}}</span><span class="state">{{if .Sensitive}}<span class="pill warn">sensitive</span> {{end}}{{.Status}} +{{.Additions}} -{{.Deletions}}</span></li>{{end}}</ul>
+<h2>Reviewers</h2>
+{{range $v.Rows}}<div class="fact"><span>{{.Name}}</span><span class="{{if eq .State 2}}good{{else if eq .State 1}}wait{{else}}look{{end}}">{{if eq .State 1}}Still running{{else if eq .State 2}}No concerns{{else if eq .State 3}}{{if eq .Name "Fixed checks"}}{{if eq .N 1}}1 flag{{else}}{{.N}} flags{{end}}{{else if eq .N 1}}1 concern{{else}}{{.N}} concerns{{end}}{{else}}Not reviewed: {{.Why}}{{end}}</span></div>
+{{end}}
+{{if $v.Unseen}}<p class="mute by">Reviewers saw what changed in these files, but not the whole file:</p><p class="mono small">{{range $i, $f := $v.Unseen}}{{if $i}}, {{end}}{{$f}}{{end}}</p>{{end}}
 </section>
-<section class="card">
-<h2>Sensitive files</h2>
-{{if .Sensitive}}<p class="mute">CI, deploy configuration, go.mod and go.sum, vendored code, submodules: shown in full. Read these first.</p>
-<ul class="check">{{range .Sensitive}}<li><a class="name" href="{{.Href}}">{{.Name}}</a><span class="state">{{.Sub}} {{if .Marked}}<span class="pill ok">reviewed</span>{{else}}<span class="pill">not reviewed</span>{{end}}</span></li>{{end}}</ul>
-{{if $rv.Sensitive.Cut}}<p class="notice bad">{{$rv.Sensitive.Cut}}</p>{{end}}
-{{else}}<p class="mute">No sensitive file changed.</p>{{end}}
-</section>
-<section class="card">
-<h2>All files</h2>
-{{if .Files}}<ul class="check">{{range .Files}}<li><a class="name" href="{{.Href}}">{{.Name}}</a><span class="state">{{.Sub}} {{if .Marked}}<span class="pill ok">reviewed</span>{{else}}<span class="pill">not reviewed</span>{{end}}</span></li>{{end}}</ul>
-{{else}}<p class="mute">The diff has no files.</p>{{end}}
-</section>
-<p>{{.Marked}} of {{.Items}} items reviewed</p>
-<progress max="{{.Items}}" value="{{.Marked}}">{{.Marked}} of {{.Items}}</progress>
-{{if .AllMarked}}<a class="btn big" href="/review/{{.ID}}/approve">Approve</a>
-{{else}}<a class="btn big" href="{{.NextHref}}">Read the next item ({{sub .Items .Marked}} left)</a>
-<span class="btn big off">Approve ({{sub .Items .Marked}} left)</span>{{end}}
+{{if .Home}}<section class="card">
+<h2>On {{.Home}}</h2>
+<div class="fact"><span>Runs this build</span><span>since {{.HomeSince}}</span></div>
+<div class="fact"><span>Health check</span>{{if $v.Compared}}<span class="good">Passed</span>{{else}}<span class="look">Not seen by the hub</span>{{end}}</div>
+</section>{{end}}
+{{if .Open}}<a class="btn big{{if .Reload}} secondary{{end}}" href="/review/{{.ID}}/approve">{{.Ship}}</a>
+<p class="mute mid">Then touch your security key, or hold it to your phone.</p>{{end}}
+<p class="mid"><a href="/review/{{.ID}}/diff">See the full diff</a></p>
 {{end}}
