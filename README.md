@@ -28,9 +28,9 @@ can pin it. Lives here only as the authoring home.
 | `checks.<sys>.keisi-ship-hub` | NixOS VM test of the `shiphub` user: nonces, approved deploys, replays, every refusal, and the `ship` user beside it (needs KVM) |
 | `checks.<sys>.keisi-ship-hub-auto` | NixOS VM test of `keisi.shipHub.automatic`: deploys without an approval on a staging box, their refusals, and none while a production copy is on the box (needs KVM) |
 | `checks.<sys>.keisi-ship-hub-guard` | `keisi.shipHub` refuses bad configurations, and `keisi.shipHub.automatic` a production box (evaluation, and `check-keys` on a point off the curve) |
-| `nixosModules.hub` | `services.keisi-hub` (`modules/hub.nix`) — keisi-hub itself, on its own host: the phone web app that reviews a build and approves its deploy with a security key; behind Caddy with a Tailscale certificate |
+| `nixosModules.hub` | `services.keisi-hub` (`modules/hub.nix`) — keisi-hub itself, on its own host: the phone web app that deploys each merge to the staging box, reviews the build and approves its deploy to production with a security key; behind Caddy with a Tailscale certificate |
 | `packages.<sys>.keisi-hub` | the hub (`go/hub`, `go/cmd/keisi-hub`); its build runs the unit tests of every package it is made from |
-| `checks.<sys>.keisi-hub` | NixOS VM test of keisi-hub end to end: sign-in, review, marks, approval and a real `shiphub` deploy over ssh, with a fake GitHub over TLS (needs KVM) |
+| `checks.<sys>.keisi-hub` | NixOS VM test of keisi-hub end to end, with real `shiphub` users over ssh, a fake GitHub over TLS and fake AI reviewers: sign-in, a tag's review and approval; a merge that goes to a staging box by itself, its review, the approval for production with one touch, going back, and what happens when a build or a deploy fails (needs KVM) |
 | `services.keisi-hub.review` (in `nixosModules.hub`) | keisi-hub-review (`modules/hub-review.nix`, `go/aireview`): AI models' security review and summary of a release, in a service of its own that holds the AI credentials; off by default |
 | `packages.<sys>.keisi-hub-review` | that service; its build runs `go/aireview`'s unit tests |
 | `checks.<sys>.keisi-hub-review` | NixOS VM test of it against a fake provider: who can use the socket and read the credentials, what the unit and its proxy reach, every kind of bad answer, the Claude Code sandbox, restarts, the daily limit (needs KVM) |
@@ -353,38 +353,91 @@ The hub runs on its own small host on the tailnet (import
    client address (`/login/finish` is not charged: it needs a challenge
    from `/login/begin`, which is).
 2. **Dashboard**: for each app and server, what the server's record says is
-   live (`live <app>` over ssh) and the newest tag with a finished build
-   (GitHub). A push notification (Web Push; on an iPhone, add the page to
-   the Home Screen first) when a new build is ready. `links` adds plain
-   links to other tailnet tools (AppShelf, for iPhone and Mac builds); the
-   hub never contacts them.
-3. **Review**: keisi-ship's review (`go/review`): the release commit, the
-   commits, sensitive files in full, then every file, each with a
-   *Reviewed* mark bound to that file's content digest. Repo text is shown
-   only on pages that run no script (a CSP with no `script-src`). A diff
-   of more than 200000 lines, one with lines before its first file, or one
-   whose files are not the files GitHub's comparison lists is refused: use
-   keisi-ship for it.
-4. **Approve**: with every item marked, the hub checks again that the tag
-   has not moved and the server still runs the reviewed base, downloads the
-   build and hashes it, and only then asks the server for a nonce
-   (`nonce <app>`), so a refusal before that uses none up. It shows the
-   exact statement the key will sign, nonce included. The tap on *Approve*
-   asks the key (and its PIN); the hub sends the request line (as one
+   live (`live <app>` over ssh), and what there is to ship. `links` adds
+   plain links to other tailnet tools (AppShelf, for iPhone and Mac builds);
+   the hub never contacts them.
+3. **Look**: the review page says what changed (an AI's summary), every flag
+   that the fixed checks (`go/checks`) or the [AI reviewers](#ai-reviewers-serviceskeisi-hubreview)
+   raised and who raised it, and what each of them said: *No concerns*, *2
+   concerns*, or *Not reviewed* and why. The full diff is one tap away: the
+   sensitive files first, then every file. Nothing here stops a ship; the
+   button says what you look past ("Ship with 2 flags, without GPT's
+   review"). What a repo or a model wrote is shown only on pages that run no
+   script (a CSP with no `script-src`). A diff of more than 200000 lines, one
+   with lines before its first file, or one whose files are not the files
+   GitHub's comparison lists is refused: use keisi-ship for it.
+4. **Ship**: the approve page checks by itself that the build is still the
+   right one and the server still runs what the review compares with,
+   downloads the build and hashes it, and only then asks the server for a
+   nonce (`nonce <app>`), so a refusal before that uses none up. It shows
+   the facts, the number of flags, and (folded) the exact statement the key
+   will sign. One tap, then the key. The hub sends the request line (as one
    argument after `--`) and the binary to `shiphub`, whose keisi-hub-deploy
    checks the signature and consumes the nonce itself. The job page shows
-   the server's output and the outcome in keisi-ship's words; it says
-   "live" only when the server's record, asked afterwards, names the
-   commit. Changing a mark after prepare cancels the prepared approval. The
-   server accepts each nonce once, whether or not the deploy works: after
-   any attempt, prepare again (a new nonce, a new touch).
+   the server's output and the outcome in keisi-ship's words; it says "live"
+   only when the server's record, asked afterwards, names the commit. The
+   server accepts each nonce once, whether or not the deploy works: another
+   try needs another touch.
+
+**The normal way: every merge** (`apps.<name>.automatic`). The hub looks at
+the app's default branch every minute. When `release.yml` has built its
+newest commit, the hub sends that build to the automatic target (the staging
+box, with [`keisi.shipHub.automatic`](#automatic-deploys-on-a-staging-box-keisishiphubautomatic))
+and asks what is live afterwards. A merge is on the staging box a minute or
+two after its build has finished.
+
+- Each commit is deployed **once**, and that is written down before anything
+  is sent. Roll the staging box back by hand and it stays there until the
+  next merge. A deploy that failed (health check, damaged upload, refused)
+  is not tried again by itself: the dashboard offers *Try again*. A server
+  that is busy, unreachable or holds a production copy ("Paused") is waited
+  for. After a stop in the middle of a deploy, the hub asks the server what
+  is live before it does anything else.
+- **Production is offered exactly one thing**: the build that is live on the
+  staging box now, if production runs something older. The server side of the
+  hub decides that; the browser only names the app and the server. At
+  approval the staging box is asked once more, and GitHub's build must have
+  the SHA-256 of the binary the hub sent there, or nothing can be approved.
+  (A build that reached the staging box with keisi-ship can be shipped too;
+  the page then says that it can't be compared.) As soon as the staging box
+  gets a newer build, the review is out of date and can't be approved.
+- The review is made in the background: its fixed checks, the AI reviewers,
+  and one notification when they are done, or after 20 minutes without them
+  ("waitlist is ready for production: 2 flags"; never a word of a repo or a
+  model). You can ship before that.
+- **Going back**: *History* offers each release that was confirmed live on a
+  production server. The hub compares it with what is live now, warns about
+  database changes since (they are not undone), and needs the key and the
+  same binary as then. Only as long as GitHub still has that build
+  (`retention-days` in release.yml).
+- The first release of an app on a server is keisi-ship's. The dashboard
+  says so.
+- Notifications (Web Push; on an iPhone, add the page to the Home Screen
+  first): ready for production, build failed, deploy failed, nothing for two
+  hours. Each once.
+- GitHub requests: one a minute per app when nothing is new, four while its
+  build runs (seven apps: 420 an hour, at the very worst 1,680; a token may
+  make 5,000), plus about ten and one per changed file for a new review.
+  `automaticPollSeconds` changes the pace.
+
+`apps.<name>.checks` adds the app's own patterns for what decides who may do
+what to the fixed checks. They are checked when the system is built, with the
+rest of the hub's configuration (`keisi-hub check-config`).
+
+**Without `automatic`** an app ships git tags, as with keisi-ship: the
+dashboard shows the newest tag with a finished build, a button makes its
+review, and each server is approved for separately. Nothing is deployed by
+itself.
 
 The hub adds no guarantee of its own beyond the one above: it is trusted
 for what the operator is shown, and a compromised hub VM can show an
 honest-looking review and get the touch for its own binary. Its own
 checks (login and approval assertions domain-separated and single-use,
-repo text kept off pages that run scripts, marks bound to content) make an
-honest hub hard to misuse; they do not protect against a compromised one.
+repo and model text kept off pages that run scripts, what is reviewed and
+what is shipped bound to the same commit and binary) make an honest hub hard
+to misuse; they do not protect against a compromised one. Without a touch it
+can deploy only to a server that has `keisi.shipHub.automatic`, which no
+production server can have.
 
 What it does not do, by design:
 
@@ -402,7 +455,12 @@ services.tailscale.enable = true;
 services.keisi-hub = {
   enable = true;
   hostName = "keisi-hub.taila70b3f.ts.net";        # also the WebAuthn rpId
-  apps.waitlist = { repo = "Keisi-LLC/waitlist"; targets = [ "lcbuild" ]; };
+  apps.waitlist = {
+    repo = "Keisi-LLC/waitlist";
+    targets = [ "keisi-home" "lcbuild" ];
+    automatic = { branch = "main"; target = "keisi-home"; };   # leave out to ship tags
+  };
+  targets.keisi-home = { host = "keisi-home"; hostKey = "ssh-ed25519 AAAA..."; };
   targets.lcbuild = { host = "lcbuild"; hostKey = "ssh-ed25519 AAAA..."; };
   approvalKeys = [ { name = "yubikey-a"; credentialId = "..."; publicKey = "B..."; } ];
   githubTokenFiles."Keisi-LLC" = config.sops.secrets."keisi-hub/github".path;  # read-only token
@@ -427,8 +485,10 @@ set a PIN on it, then open `https://<hostName>/enroll` (no sign-in
 needed): it prints the `approvalKeys` entry to add to the configuration,
 and refuses a synced passkey (BE or BS set), which the servers would refuse
 at approval time; nothing at run time can add a key. State is in `/var/lib/keisi-hub` (0700): sessions (as
-hashes), reviews and marks, jobs and their output, `history.jsonl`, push
-subscriptions. The binary is deleted when its job ends. If the hub stops
+hashes), reviews and what was said about them, which commits were deployed
+by themselves (`automatic/`), jobs and their output, `history.jsonl`, push
+subscriptions. A binary is deleted when its job ends, or its commit is done
+with. If the hub stops
 during a deploy, the job is recorded as *outcome unknown: check the
 server*. Logs: `journalctl -u keisi-hub`.
 
@@ -437,7 +497,15 @@ server*. Logs: `journalctl -u keisi-hub`.
 A second opinion on a release from one or more AI models: a list of
 security concerns from each, and a plain-language summary from one. It
 never approves anything. The diff and the changed files are sent to the
-providers named here; files that hold secrets must be left out by the hub.
+providers named here, without commit messages or authors. Files that
+look like they hold secrets are left out, and the review page lists them;
+so are the changes of generated files (templ's `_templ.go`) when the change
+is too large with them. A change that is still over `inputLimit` is not
+sent at all ("Not reviewed: too large").
+
+Each review asks every reviewer once, and the summarizer once more: with two
+reviewers three of `dailyLimit`'s questions. What can pass (no connection, a
+limit, an answer cut short) is asked again twice, after 1 and 10 minutes.
 
 ```nix
 services.keisi-hub.review = {
