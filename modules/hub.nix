@@ -82,6 +82,9 @@ let
   owners = lib.unique (map (a: builtins.head (lib.splitString "/" a.repo)) (lib.attrValues cfg.apps));
 in
 {
+  # services.keisi-hub.review: AI models' second opinion, off by default.
+  imports = [ ./hub-review.nix ];
+
   options.services.keisi-hub = {
     enable = mkEnableOption "keisi-hub, the phone web app that reviews and approves ships";
 
