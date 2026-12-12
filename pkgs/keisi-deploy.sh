@@ -173,11 +173,13 @@ if [ -n "${backup_required[$app]-}" ]; then
 fi
 
 # Pre-swap snapshot via the online backup API — NEVER cp a live SQLite file.
+# It waits for an app that is writing just then, but not forever: what is at
+# that name is the app's to choose.
 snapshot=''
 if [ -n "$db" ]; then
   say "backing up $data/$app.db"
   if quiet as_apps mkdir -p "$data/backups" &&
-    quiet as_apps sqlite3 "$data/$app.db" ".backup '$data/backups/$app-$ts.db'"; then
+    quiet as_apps timeout -k 10 900 sqlite3 -cmd '.timeout 30000' "$data/$app.db" ".backup '$data/backups/$app-$ts.db'"; then
     snapshot=1
     # Prune only after a good backup, so failures never rotate out good ones.
     # shellcheck disable=SC2016 # expanded by the inner shell
@@ -186,7 +188,7 @@ if [ -n "$db" ]; then
   else
     as_apps rm -f "$data/backups/$app-$ts.db" || true
     no_backup "the backup of $data/$app.db failed (what it said is above; older backups are kept)" \
-      "free some disk space, or repair $data/backups or the database, whichever it names"
+      "if it says the database is locked, deploy again; otherwise free some disk space, or repair $data/backups or the database, whichever it names"
   fi
 fi
 

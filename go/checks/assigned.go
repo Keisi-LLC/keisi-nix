@@ -86,12 +86,12 @@ func set(words string) map[string]bool {
 
 var (
 	// Where to look; holdsSecretByName decides.
-	secretWordRE = regexp.MustCompile(`(?i)secret|token|passw(?:or)?d|pwd|passphrase|passcode|pass|pw|psk|pepper|credential|(?:api|private|access|signing|encryption|master|auth|hmac|session)[_-]?key`)
-	inWordRE     = regexp.MustCompile(`secret|token|passw(?:or)?d|pwd|passphrase|passcode|pepper|credential|(?:api|private|access|signing|encryption|master|auth|hmac|session)key`)
+	secretWordRE = regexp.MustCompile(`(?i)secret|token|passw(?:or)?d|pwd|passphrase|passcode|pass|pw|psk|pepper|credential|(?:api|private|access|signing|encryption|master|auth|hmac|session|jwt|csrf|license)[_-]?key`)
+	inWordRE     = regexp.MustCompile(`secret|token|passw(?:or)?d|pwd|passphrase|passcode|pepper|credential|(?:api|private|access|signing|encryption|master|auth|hmac|session|jwt|csrf|license)key`)
 	// "dbpass" and "adminpw", but not "bypass".
 	shortWordRE = regexp.MustCompile(`(?:pass|pw|psk)$`)
 	notShort    = set("bypass compass encompass trespass surpass overpass underpass")
-	keyOf       = set("api private access signing encryption master auth hmac secret session")
+	keyOf       = set("api private access signing encryption master auth hmac secret session jwt csrf license")
 
 	// After the secret word: the setting is about the secret, and not it.
 	aboutAfter = set(`label labels text title titles name names field fields url urls uri path paths file files dir min max length len size policy rule rules

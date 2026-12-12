@@ -65,6 +65,12 @@ as_data() {
   env -i PATH="$PATH" setpriv --reuid="$data_user" --regid="$data_user" --clear-groups --inh-caps=-all -- "$@"
 }
 
+# as_check <command…>: as the user of the restore, for what reads the restored
+# copy (its content is the app's) and so does not get the credentials.
+as_check() {
+  env -i PATH="$PATH" setpriv --reuid="$check_user" --regid="$check_user" --clear-groups --inh-caps=-all -- "$@"
+}
+
 # result <word> <message>: the outcome, for the journal and for
 # keisi-backup-check (only root reads it there).
 result() {
@@ -98,7 +104,7 @@ try_once() {
     why="cannot read the live database $db"
     return 1
   fi
-  if ! as_user "$check_user" find "${work:?}/restored" -mindepth 1 -delete; then
+  if ! as_check find "${work:?}/restored" -mindepth 1 -delete; then
     why="cannot clear $work/restored"
     return 1
   fi
@@ -107,7 +113,7 @@ try_once() {
     why="the off-site copy cannot be restored"
     return 1
   fi
-  if ! restored=$(content "$work/restored/copy.db" as_user "$check_user"); then
+  if ! restored=$(content "$work/restored/copy.db" as_check); then
     why="the restored off-site copy cannot be read"
     return 1
   fi

@@ -539,7 +539,7 @@ func exitMeaning(j *jobRecord) string {
 			again = "tap \"Try again\" on the dashboard."
 		}
 		return "There was no good backup of " + j.App + " on " + j.Target + ", so nothing was deployed and the old version kept running. " +
-			"On " + j.Target + ", sudo keisi-backup-check says what's wrong. Once the backup is good again, " + again +
+			"What it said is below. If it is about the off-site backup, sudo keisi-backup-check on " + j.Target + " says more. Once the backup is good again, " + again +
 			" In an emergency, sudo keisi-deploy-without-backup " + j.App + " there allows one deploy without a backup within the hour."
 	}
 	if j.Kind == kindAutomatic {

@@ -43,6 +43,7 @@ var secretTokens = regexp.MustCompile(strings.Join([]string{
 	`\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{50,}`,
 	`\$argon2(?:id|i|d)\$`,
 	`\bBearer\s+[A-Za-z0-9._~+/-]{24,}`,
+	`\bBasic\s+[A-Za-z0-9+/]{11,}[0-9+/=][A-Za-z0-9+/=]*`,
 }, "|"))
 
 var (
@@ -57,6 +58,12 @@ var (
 	anyAssignRE = regexp.MustCompile(`\b\w[\w.-]*["'\x60]?\]?[ \t]*(?::=|=>|=|:)[ \t]*(?:\[\]byte[ \t]*\([ \t]*)?["'\x60]([A-Za-z0-9+/_=.~-]{32,512})["'\x60]`)
 	// The checksum of a script or style a page loads: public.
 	sriRE = regexp.MustCompile(`^sha(?:256-[A-Za-z0-9+/]{43}=|384-[A-Za-z0-9+/]{64}|512-[A-Za-z0-9+/]{86}==)$`)
+	// A login given by its place and not by a name.
+	loginREs = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)basic_?auth\w*\([^,\n]{0,200},[ \t]*["'\x60]([^"'\x60\n]{6,200})["'\x60]`),
+		regexp.MustCompile(`PlainAuth\([^,\n]{0,200},[^,\n]{0,200},[ \t]*["\x60]([^"\x60\n]{6,200})["\x60]`),
+		regexp.MustCompile(`\bcurl\b[^\n]{0,400}[ \t](?:-u|--user)[ \t=]*["']?[^\s:"'$]{1,100}:([^\s"']{6,200})`),
+	}
 	// What a value that is filled in from elsewhere starts with or holds.
 	// The NAME of a setting (B2_SECRET_KEY), not its value.
 	constantRE = regexp.MustCompile(`^[\[(]*[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\W*$`)
@@ -97,7 +104,7 @@ func eachSecret(text string, kind fileKind, found func(from, to int, clean bool)
 		if i := strings.IndexAny(rest, "/ \t\r\n\"'`"); i >= 0 {
 			rest = rest[:i]
 		}
-		if !f(m[2], m[3], valueRE.MatchString(v) && !strings.Contains(rest, "@")) {
+		if !f(m[2], m[3], alone(v) && !strings.Contains(rest, "@")) {
 			return
 		}
 	}
@@ -110,20 +117,28 @@ func eachSecret(text string, kind fileKind, found func(from, to int, clean bool)
 		if quoted {
 			end = after(m[5]) == text[m[2]]
 		}
-		if !f(m[4], m[5], end && valueRE.MatchString(v)) {
+		if !f(m[4], m[5], end && alone(v)) {
 			return
 		}
 	}
 	for _, m := range secretPairRE.FindAllStringSubmatchIndex(text, -1) {
-		if v := text[m[2]:m[3]]; random(v, 8, 2.5) && !f(m[2], m[3], valueRE.MatchString(v)) {
+		if v := text[m[2]:m[3]]; random(v, 8, 2.5) && !f(m[2], m[3], alone(v)) {
 			return
 		}
 	}
 	for _, m := range anyAssignRE.FindAllStringSubmatchIndex(text, -1) {
 		v := text[m[2]:m[3]]
 		if !sriRE.MatchString(v) && mixed(v) && random(v, 32, 4.2) && strings.Count(v, "/") < 4 && strings.Count(v, ".") < 3 && strings.Count(v, "-") < 4 &&
-			!f(m[2], m[3], valueRE.MatchString(v)) {
+			!f(m[2], m[3], alone(v)) {
 			return
+		}
+	}
+	for _, re := range loginREs {
+		for _, m := range re.FindAllStringSubmatchIndex(text, -1) {
+			v := text[m[2]:m[3]]
+			if !filledRE.MatchString(v) && !constantRE.MatchString(v) && !placeholderRE.MatchString(v) && !f(m[2], m[3], alone(v)) {
+				return
+			}
 		}
 	}
 	eachAssigned(text, kind, func(from, to int, clean bool) bool {

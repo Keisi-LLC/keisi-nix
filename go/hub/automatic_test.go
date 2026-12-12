@@ -261,7 +261,7 @@ func TestAutomaticWithoutABackup(t *testing.T) {
 	c := e.login()
 	wantIn(t, "dashboard", c.page("/"), "Not deployed: there is no good backup", "Try again")
 	wantIn(t, "job", c.page("/job/"+st.Job), "There was no good backup of demo on home, so nothing was deployed and the old version kept running.",
-		"On home, sudo keisi-backup-check says what&#39;s wrong.", "tap &#34;Try again&#34; on the dashboard",
+		"If it is about the off-site backup, sudo keisi-backup-check on home says more.", "tap &#34;Try again&#34; on the dashboard",
 		"sudo keisi-deploy-without-backup demo there allows one deploy")
 	e.remote(func(f *fakeRemote) { f.autoExit = 0 })
 	if r := c.form("/app/demo/retry", nil); r.Code != http.StatusSeeOther {

@@ -253,3 +253,35 @@ func TestSecretsSpeed(t *testing.T) {
 		})
 	}
 }
+
+// What an independent review got past the rules.
+func TestReviewedCases(t *testing.T) {
+	for _, l := range []string{
+		`req.SetBasicAuth("admin", "ThistleOrchidLantern")`, `a := smtp.PlainAuth("", "app", "ThistleOrchidLantern", "mail.example")`,
+		`curl -u admin:ThistleOrchidLantern https://x.example`, `h.Set("Authorization", "Basic YWRtaW46VGhpc3RsZU9yY2hpZA==")`,
+		`jwtKey := "ThistleOrchidLantern"`,
+	} {
+		lines := []string{l}
+		if n, ok := hideSecrets(lines, codeFile); ok && (n != 1 || strings.Contains(lines[0], "ThistleOrchid") || strings.Contains(lines[0], "YWRtaW46")) {
+			t.Errorf("%s: gets out as %s", l, lines[0])
+		}
+	}
+	// A variable between two strings is code, whatever it is called.
+	for _, l := range []string{
+		`s = "password="+evilIdentifier1+""`, `fetch("https://x.example/?token="+dbDump2+"&a=1")`, `x := "apikey"+secretDump99+""`,
+	} {
+		lines := []string{l}
+		if _, ok := hideSecrets(lines, codeFile); ok && lines[0] != l {
+			t.Errorf("%s: code is hidden: %s", l, lines[0])
+		}
+	}
+	for _, l := range []string{
+		`req.SetBasicAuth(cfg.User, cfg.Password)`, `curl -u "$USER:$PASS" https://x.example`, `docker run -u postgres:postgres x`,
+		`// Basic authentication is not used`, `smtp.PlainAuth("", user, pass, host)`,
+	} {
+		lines := []string{l}
+		if n, ok := hideSecrets(lines, codeFile); n != 0 || !ok {
+			t.Errorf("%s: taken for a password (%v)", l, ok)
+		}
+	}
+}
