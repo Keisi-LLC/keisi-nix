@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -70,17 +72,21 @@ type askedFile struct {
 	Reviewers   []client.Reviewer     `json:"reviewers"`
 	Summarizer  string                `json:"summarizer"`
 	Withheld    []checks.WithheldFile `json:"withheld"`
+	Hidden      []review.Text         `json:"hidden"`
 	LeftOut     []review.LeftOut      `json:"leftOut"`
 	Generated   []review.Text         `json:"generated"`
 }
+
+// unseen is how many files' change no reviewer was shown.
+func (f *askedFile) unseen() int { return len(f.Withheld) + len(f.Generated) }
 
 type runFile struct {
 	Version     int             `json:"version"`
 	Fingerprint string          `json:"fingerprint"`
 	Kind        client.Kind     `json:"kind"`
 	Reviewer    string          `json:"reviewer"`
-	Attempts    int             `json:"attempts"`
-	Outcome     *client.Outcome `json:"outcome"` // null: not answered yet
+	Attempts    int             `json:"attempts"` // without those that met a limit
+	Outcome     *client.Outcome `json:"outcome"`  // null: not answered yet
 }
 
 // readBound reads one of these files strictly. os.ErrNotExist: there is
@@ -152,7 +158,7 @@ func runName(kind client.Kind, reviewer string) string {
 func (s *Server) loadRun(m *reviewMeta, kind client.Kind, reviewer string) (*runFile, error) {
 	var f runFile
 	err := s.readBound(m, runName(kind, reviewer), &f, func() bool {
-		return f.Version == 1 && f.Fingerprint == m.Fingerprint && f.Kind == kind && f.Reviewer == reviewer && f.Attempts >= 1 &&
+		return f.Version == 1 && f.Fingerprint == m.Fingerprint && f.Kind == kind && f.Reviewer == reviewer && (f.Attempts >= 1 || f.Attempts == 0 && f.limited()) &&
 			(f.Outcome == nil || f.Outcome.Kind == kind && f.Outcome.Check() == nil)
 	})
 	if errors.Is(err, os.ErrNotExist) {
@@ -173,8 +179,16 @@ func again(c client.Code) bool {
 	return false
 }
 
-// final: the reviewer will not be asked again.
+// limited: the last answer was that the day's or the provider's limit is
+// reached. That ends by itself, so it uses up no attempt and is never final:
+// otherwise whoever uses up the limit decides that nobody looks.
+func (f *runFile) limited() bool { return f.Outcome != nil && f.Outcome.Code == client.CodeLimit }
+
+// final: the reviewer will not be asked again by itself.
 func (f *runFile) final() bool {
+	if f.limited() {
+		return false
+	}
 	if f.Attempts >= runMaxAttempts {
 		return true
 	}
@@ -185,7 +199,11 @@ func (f *runFile) final() bool {
 
 // reviewInBackground runs what a review still lacks, unless that is under
 // way.
-func (s *Server) reviewInBackground(id string) {
+func (s *Server) reviewInBackground(id string) { s.startReview(id, false) }
+
+// startReview is reviewInBackground; with again, whoever did not answer is
+// asked from the start, however often they were.
+func (s *Server) startReview(id string, again bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, on := s.runs[id]; on || s.closing {
@@ -202,6 +220,9 @@ func (s *Server) reviewInBackground(id string) {
 			delete(s.runs, id)
 			s.mu.Unlock()
 		}()
+		if again {
+			s.forgetUnanswered(id)
+		}
 		s.backgroundReview(ctx, id)
 	}()
 }
@@ -221,6 +242,71 @@ func (s *Server) runsActive(id string) bool {
 	defer s.mu.Unlock()
 	_, on := s.runs[id]
 	return on
+}
+
+// forgetUnanswered removes the record of every reviewer that gave no answer.
+// If none did, also who was asked, so that a reviewer set up since is asked
+// too. An answer stays, with what its reviewer was shown.
+func (s *Server) forgetUnanswered(id string) {
+	m, err := s.loadMeta(id)
+	if err != nil {
+		return
+	}
+	asked, err := s.loadAsked(m)
+	answered := false
+	names, _ := filepath.Glob(filepath.Join(s.reviewDir(id), "run-*.json"))
+	if err == nil {
+		keep := map[string]bool{}
+		have := func(kind client.Kind, who string) {
+			if f, err := s.loadRun(m, kind, who); err == nil && f != nil && f.Outcome != nil && f.Outcome.Reviewed() {
+				keep[runName(kind, who)] = true
+			}
+		}
+		for _, r := range asked.Reviewers {
+			have(client.KindSecurity, r.ID)
+		}
+		if asked.Summarizer != "" {
+			have(client.KindSummary, asked.Summarizer)
+		}
+		answered = len(keep) > 0
+		names = slices.DeleteFunc(names, func(n string) bool { return keep[filepath.Base(n)] })
+	}
+	if !answered {
+		names = append(names, filepath.Join(s.reviewDir(id), "asked.json"))
+	}
+	for _, n := range names {
+		if err := os.Remove(n); err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.logf("keisi-hub: review %s: %v", id, err)
+		}
+	}
+}
+
+// postAsk is "Ask again".
+func (s *Server) postAsk(w http.ResponseWriter, r *http.Request, sess *session) {
+	id, ok := pathID(r)
+	if !ok {
+		s.textError(w, r, http.StatusNotFound, "There is no such review.")
+		return
+	}
+	m, err := s.loadMeta(id)
+	if err != nil {
+		s.textError(w, r, http.StatusNotFound, "There is no such review.")
+		return
+	}
+	if !s.canAsk(m, s.verdictOf(m)) {
+		s.textError(w, r, http.StatusConflict, "There is nobody to ask again.")
+		return
+	}
+	s.logf("keisi-hub: review %s: the operator asked the reviewers again", id)
+	s.startReview(id, true)
+	http.Redirect(w, r, "/review/"+id, http.StatusSeeOther)
+}
+
+// canAsk: a review can still be shipped, an AI reviewer's answer is missing,
+// and it can be asked for again.
+func (s *Server) canAsk(m *reviewMeta, v *verdict) bool {
+	return s.reviewers != nil && m.Kind != reviewBack && v.Unanswered && !v.Running &&
+		m.Superseded.IsZero() && !s.cellsMoved(m) && !s.reviewDeployed(m) && s.approvable(m) == nil
 }
 
 // resumeReviews goes on, after a start, with the reviews that were not
@@ -415,7 +501,7 @@ func (s *Server) opinionInput(ctx context.Context, m *reviewMeta, needChecks, as
 		s.logf("keisi-hub: review %s: %v", m.ID, err)
 		f.Skip = skipInput
 	default:
-		f.Withheld, f.LeftOut, f.Generated = in.Withheld, in.LeftOut, in.Generated
+		f.Withheld, f.Hidden, f.LeftOut, f.Generated = in.Withheld, in.Hidden, in.LeftOut, in.Generated
 		req = &client.Request{Kind: client.KindSecurity, Reviewer: who.Reviewers[0].ID, App: m.App, Base: lr.rv.Base, Commit: lr.rv.Commit,
 			Diff: in.Diff, Files: []client.File{}}
 		for _, x := range in.Files {
@@ -441,7 +527,7 @@ func (s *Server) opinionInput(ctx context.Context, m *reviewMeta, needChecks, as
 
 // askReviewer asks one reviewer until it answers, at most runMaxAttempts
 // times, counted on disk before each: a hub that keeps restarting does not
-// keep asking.
+// keep asking. A limit ends it for now (candidateStep tries again in an hour).
 func (s *Server) askReviewer(ctx context.Context, m *reviewMeta, req client.Request) {
 	f, err := s.loadRun(m, req.Kind, req.Reviewer)
 	if err != nil {
@@ -475,7 +561,10 @@ func (s *Server) askReviewer(ctx context.Context, m *reviewMeta, req client.Requ
 			s.logf("keisi-hub: review %s: %s (%s): %v", m.ID, req.Reviewer, req.Kind, err)
 		}
 		f.Outcome = &o
-		if !save() {
+		if f.limited() {
+			f.Attempts--
+		}
+		if !save() || f.limited() {
 			return
 		}
 	}
@@ -498,6 +587,9 @@ type reviewerRow struct {
 	State rowState
 	N     int
 	Why   string
+	// Unseen is how many files' change the reviewer was not shown: its answer
+	// does not cover them.
+	Unseen int
 }
 
 // flagRow is one flag on the review page. Everything in it may be repo text
@@ -517,9 +609,11 @@ type flagRow struct {
 type verdict struct {
 	Flags   []flagRow
 	Rows    []reviewerRow
-	Missing []string // whose opinion is missing for good
-	Running bool
-	Summary string
+	Missing []string // whose opinion is missing
+	// Unanswered: an AI reviewer gave no answer, so it can be asked again.
+	Unanswered bool
+	Running    bool
+	Summary    string
 	// NoSummary is why there is none.
 	NoSummary string
 	// Unseen are the files whose whole content the reviewers did not get.
@@ -581,6 +675,10 @@ func (s *Server) verdictWhile(m *reviewMeta, active bool) *verdict {
 			v.Flags = append(v.Flags, flagRow{Look: true, rank: 1, Title: "This build wasn't sent to " + m.Home + " by the hub, so it can't be compared",
 				Why: "It was shipped there another way (with keisi-ship, usually). GitHub's build of the same commit is what would be shipped.", By: "keisi-hub"})
 		}
+	}
+
+	if m.Kind == reviewTag && !s.triesBuilds(m.Target) {
+		s.tagFlags(v, m)
 	}
 
 	// The fixed checks.
@@ -658,9 +756,31 @@ func (s *Server) verdictWhile(m *reviewMeta, active bool) *verdict {
 		v.Missing = append(v.Missing, "the AI reviewers")
 		v.NoSummary = why
 	}
+	for _, r := range v.Rows {
+		v.Unanswered = v.Unanswered || r.State == rowNot
+	}
 	v.Rows = append(v.Rows, checksRow)
 	sortFlags(v.Flags)
 	return v
+}
+
+// tagFlags says what stands between a tag and real users. An automatic app's
+// build was merged and has run before it is offered; a tag can be put on
+// anything.
+func (s *Server) tagFlags(v *verdict, m *reviewMeta) {
+	add := func(title, why string) {
+		v.Flags = append(v.Flags, flagRow{Look: true, Title: title, Why: why, By: "keisi-hub"})
+	}
+	switch m.OnBranch {
+	case onBranchYes:
+	case onBranchNo:
+		add("This version was never merged", "Its code is not in the repository's main branch. Ship it only if you know why.")
+	default:
+		add("It isn't known whether this version was merged", "GitHub could not be asked whether its code is in the repository's main branch.")
+	}
+	if t := s.notTried(m.App, m.Commit); len(t) > 0 {
+		add("This version isn't what runs on "+strings.Join(t, " or "), "So what you tried there is not what would be shipped.")
+	}
 }
 
 // heard adds what the asked reviewers answered.
@@ -681,7 +801,7 @@ func (s *Server) heard(v *verdict, m *reviewMeta, asked *askedFile, active bool)
 		return nil, rowNot, "it did not finish"
 	}
 	for _, r := range asked.Reviewers {
-		row := reviewerRow{Name: r.Name}
+		row := reviewerRow{Name: r.Name, Unseen: asked.unseen()}
 		var o *client.Outcome
 		o, row.State, row.Why = run(client.KindSecurity, r.ID)
 		switch {
@@ -711,6 +831,10 @@ func (s *Server) heard(v *verdict, m *reviewMeta, asked *askedFile, active bool)
 		}
 		v.Rows = append(v.Rows, row)
 	}
+	// Whoever answered did not answer for these.
+	if n := asked.unseen(); n > 0 && slices.ContainsFunc(v.Rows, func(r reviewerRow) bool { return r.State > rowRunning }) {
+		v.Missing = append(v.Missing, "an AI review of "+count(n, "file", "files"))
+	}
 	if asked.Summarizer == "" {
 		v.NoSummary = "nobody is set up to write one"
 	} else if o, st, why := run(client.KindSummary, asked.Summarizer); o != nil {
@@ -727,17 +851,25 @@ func (s *Server) heard(v *verdict, m *reviewMeta, asked *askedFile, active bool)
 func unseen(v *verdict, asked *askedFile) {
 	if n := len(asked.Withheld); n > 0 {
 		f := flagRow{Look: true, rank: 1, Title: count(n, "file was", "files were") + " not shown to the AI reviewers", By: "keisi-hub",
-			Why: "They look like they hold a password or key, so they were not sent. Read them in the diff."}
+			Why: "They look like they hold a password or key, so they were not sent. Nobody but the fixed checks looked at them."}
 		for _, w := range asked.Withheld {
 			f.Files = append(f.Files, string(w.Name))
 		}
 		v.Flags = append(v.Flags, f)
 	}
 	if n := len(asked.Generated); n > 0 {
-		f := flagRow{rank: 2, Title: count(n, "generated file was", "generated files were") + " not shown to the AI reviewers", By: "keisi-hub",
-			Why: "The change is too large with them. What they are made from was shown."}
+		f := flagRow{Look: true, rank: 1, Title: count(n, "generated file was", "generated files were") + " not shown to the AI reviewers", By: "keisi-hub",
+			Why: "The change is too large with them. A tool should have made them from files that were shown, but nobody checked that it did."}
 		for _, g := range asked.Generated {
 			f.Files = append(f.Files, string(g))
+		}
+		v.Flags = append(v.Flags, f)
+	}
+	if n := len(asked.Hidden); n > 0 {
+		f := flagRow{rank: 2, Title: "What looks like a password or key was blanked out for the AI reviewers", By: "keisi-hub",
+			Why: "They saw the code around it, in " + count(n, "file", "files") + "."}
+		for _, h := range asked.Hidden {
+			f.Files = append(f.Files, string(h))
 		}
 		v.Flags = append(v.Flags, f)
 	}
@@ -777,18 +909,23 @@ func (s *Server) tellReady(ctx context.Context, id string, active bool) {
 		return // production was put back from this very build: no news
 	}
 	v := s.verdictWhile(m, active)
-	title := m.App + " is ready for production: no flags"
+	// "No flags" alone only if everybody answered, for everything.
+	var say []string
 	if n := len(v.Flags); n > 0 {
-		title = m.App + " is ready for production: " + count(n, "flag", "flags")
+		say = append(say, count(n, "flag", "flags"))
+	}
+	if n := len(v.Missing); n > 0 {
+		say = append(say, count(n, "review", "reviews")+" missing")
 	}
 	body := "Tap to look at it."
-	switch n := len(v.Missing); {
-	case v.Running:
+	if v.Running {
+		say = append(say, "not fully reviewed yet")
 		body = "Not every reviewer is done yet. Tap to look at it."
-	case n > 0:
-		body = count(n, "review is", "reviews are") + " missing. Tap to look at it."
 	}
-	s.pushAll(ctx, title, body, "/review/"+id)
+	if len(say) == 0 {
+		say = []string{"no flags"}
+	}
+	s.pushAll(ctx, m.App+" is ready for production: "+strings.Join(say, ", "), body, "/review/"+id)
 }
 
 // wasLive: the review's commit was live on its target before.

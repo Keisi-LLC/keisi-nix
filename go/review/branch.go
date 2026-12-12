@@ -112,15 +112,19 @@ func (r *Reviewer) BranchHead(ctx context.Context, app string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return r.head(ctx, a.Repo, a.Branch)
+}
+
+func (r *Reviewer) head(ctx context.Context, repo, branch string) (string, error) {
 	var ref refReply
-	if err := r.getJSON(ctx, a.Repo, "git/ref/heads/"+a.Branch, &ref); err != nil {
-		return "", refuseErr(CodeBranchUnresolvable, err, "cannot read branch %s of %s", a.Branch, a.Repo)
+	if err := r.getJSON(ctx, repo, "git/ref/heads/"+branch, &ref); err != nil {
+		return "", refuseErr(CodeBranchUnresolvable, err, "cannot read branch %s of %s", branch, repo)
 	}
-	if str(ref.Ref) != "refs/heads/"+a.Branch {
-		return "", refuse(CodeBranchUnresolvable, "GitHub returned a different ref for branch %s", a.Branch)
+	if str(ref.Ref) != "refs/heads/"+branch {
+		return "", refuse(CodeBranchUnresolvable, "GitHub returned a different ref for branch %s", branch)
 	}
 	if str(ref.Object.Type) != "commit" || !ValidSHA(str(ref.Object.SHA)) {
-		return "", refuse(CodeBranchUnresolvable, "branch %s does not point at a commit", a.Branch)
+		return "", refuse(CodeBranchUnresolvable, "branch %s does not point at a commit", branch)
 	}
 	return str(ref.Object.SHA), nil
 }
@@ -135,10 +139,32 @@ func (r *Reviewer) RecheckBranch(ctx context.Context, app, commit string) error 
 	if err != nil {
 		return err
 	}
+	return r.onBranch(ctx, a.Repo, a.Branch, commit)
+}
+
+// OnDefaultBranch is RecheckBranch for an app that ships tags, so without a
+// branch in its configuration: the branch is the one GitHub says is the
+// repository's default. CodeBranchMoved: the commit is not on it; any other
+// error: not known.
+func (r *Reviewer) OnDefaultBranch(ctx context.Context, repo, commit string) error {
+	var rep struct {
+		DefaultBranch *string `json:"default_branch"`
+	}
+	if err := r.getJSON(ctx, repo, "", &rep); err != nil {
+		return refuseErr(CodeBranchUnresolvable, err, "cannot ask which branch of %s is the default", repo)
+	}
+	b := str(rep.DefaultBranch)
+	if !ValidBranch(b) {
+		return refuse(CodeBranchUnresolvable, "unexpected name of the default branch of %s", repo)
+	}
+	return r.onBranch(ctx, repo, b, commit)
+}
+
+func (r *Reviewer) onBranch(ctx context.Context, repo, branch, commit string) error {
 	if !ValidSHA(commit) {
 		return refuse(CodeBadSHA, "bad commit SHA")
 	}
-	head, err := r.BranchHead(ctx, app)
+	head, err := r.head(ctx, repo, branch)
 	if err != nil {
 		return err
 	}
@@ -153,15 +179,15 @@ func (r *Reviewer) RecheckBranch(ctx context.Context, app, commit string) error 
 		} `json:"merge_base_commit"`
 	}
 	// One commit is enough: the answer is in the fields beside the list.
-	if err := r.getJSON(ctx, a.Repo, "compare/"+commit+"..."+head+"?per_page=1", &c); err != nil {
-		return refuseErr(CodeCompareFailed, err, "cannot check that %s is on branch %s", commit, a.Branch)
+	if err := r.getJSON(ctx, repo, "compare/"+commit+"..."+head+"?per_page=1", &c); err != nil {
+		return refuseErr(CodeCompareFailed, err, "cannot check that %s is on branch %s", commit, branch)
 	}
 	behind, ok := count(c.BehindBy)
 	if !ok || c.MergeBase == nil {
-		return refuse(CodeCompareFailed, "unexpected reply checking that %s is on branch %s", commit, a.Branch)
+		return refuse(CodeCompareFailed, "unexpected reply checking that %s is on branch %s", commit, branch)
 	}
 	if st := str(c.Status); (st != "ahead" && st != "identical") || behind != 0 || str(c.MergeBase.SHA) != commit {
-		return refuse(CodeBranchMoved, "commit %s is not on branch %s (now at %s)", commit, a.Branch, head)
+		return refuse(CodeBranchMoved, "commit %s is not on branch %s (now at %s)", commit, branch, head)
 	}
 	return nil
 }

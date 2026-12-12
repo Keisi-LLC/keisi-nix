@@ -497,15 +497,20 @@ server*. Logs: `journalctl -u keisi-hub`.
 A second opinion on a release from one or more AI models: a list of
 security concerns from each, and a plain-language summary from one. It
 never approves anything. The diff and the changed files are sent to the
-providers named here, without commit messages or authors. Files that
-look like they hold secrets are left out, and the review page lists them;
-so are the changes of generated files (templ's `_templ.go`) when the change
-is too large with them. A change that is still over `inputLimit` is not
+providers named here, without commit messages or authors. What looks like a
+password or key is blanked out, and the code around it is sent. A file is
+left out only if its name says it holds secrets (`.env`), or its secret has
+several lines; so are the changes of generated files (templ's `_templ.go`)
+when the change is too large with them. The review page lists them, and they
+count as a missing review. A change that is still over `inputLimit` is not
 sent at all ("Not reviewed: too large").
 
 Each review asks every reviewer once, and the summarizer once more: with two
-reviewers three of `dailyLimit`'s questions. What can pass (no connection, a
-limit, an answer cut short) is asked again twice, after 1 and 10 minutes.
+reviewers three of `dailyLimit`'s questions. What can pass (no connection, an
+answer cut short) is asked again twice, after 1 and 10 minutes; after a limit,
+every hour for as long as the release is on offer. "Ask the AI reviewers
+again" on the review page asks whoever did not answer, for instance after a
+key was replaced.
 
 ```nix
 services.keisi-hub.review = {

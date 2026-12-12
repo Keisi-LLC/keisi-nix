@@ -71,8 +71,8 @@ func TestReviewInputGenerated(t *testing.T) {
 	if a, _ = ReviewInput(in.Review, in.Files, 4000); len(a.Diff) <= 4000 || strings.Count(a.Diff, "written by hand") != 500 {
 		t.Fatal("the diff was cut")
 	}
-	// One that looks like it holds a secret is kept back, not "generated".
-	now = files{"main.go": "package main\n", "v/a.templ": "b\n", "v/a_templ.go": big + madeUp["github"] + "\n"}
+	// One that holds a key of several lines is kept back, not "generated".
+	now = files{"main.go": "package main\n", "v/a.templ": "b\n", "v/a_templ.go": big + madeUp["pem"] + madeUp["github"] + "\n"}
 	in = forward(old, now)
 	a, _ = ReviewInput(in.Review, in.Files, 4000)
 	if len(a.Generated) != 0 || len(a.Withheld) != 1 || strings.Contains(a.Diff, "ghp_") {

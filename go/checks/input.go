@@ -2,6 +2,8 @@ package checks
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"keisi.dev/keisi-nix/go/review"
@@ -21,6 +23,9 @@ type AIInput struct {
 	// Withheld are the files kept back because they look like they hold
 	// secrets: not reviewed by any AI, and the page must say so.
 	Withheld []WithheldFile `json:"withheld"`
+	// Hidden are the files that are shown with what looks like a password or
+	// key in them blanked out ("[hidden]").
+	Hidden []review.Text `json:"hidden"`
 	// LeftOut are the files whose full content is missing for another reason
 	// (too large, binary). Their diff is in Diff.
 	LeftOut []review.LeftOut `json:"left_out"`
@@ -46,9 +51,12 @@ type WithheldFile struct {
 	Reason string      `json:"reason"`
 }
 
-// ReviewInput makes the input for an AI reviewer. A file Withhold keeps back,
-// by its name before or after, its content, or anything its hunks show (so
-// also what is removed), is in neither Diff nor Files.
+// ReviewInput makes the input for an AI reviewer. What looks like a secret is
+// blanked out, in the content and in what the hunks show (so also in what is
+// removed), and the code around it stays: one made-up key must not be enough
+// to keep a file from every reviewer. Only a file whose name, before or after,
+// says it holds secrets, or whose secret can't be blanked out for sure, is
+// kept back: it is in neither Diff nor Files.
 //
 // maxBytes, if not 0, bounds Diff and Files together: files whose content
 // does not fit any more are named in LeftOut, generated ones first. If the
@@ -64,7 +72,7 @@ func ReviewInput(rv *review.Review, fs *review.FileSet, maxBytes int) (*AIInput,
 	if len(rv.Diff.Preamble) > 0 {
 		return nil, fmt.Errorf("checks: the diff has lines that belong to no file")
 	}
-	out := &AIInput{Files: []AIFile{}, Withheld: []WithheldFile{}, LeftOut: []review.LeftOut{}, Generated: []review.Text{}}
+	out := &AIInput{Files: []AIFile{}, Withheld: []WithheldFile{}, Hidden: []review.Text{}, LeftOut: []review.LeftOut{}, Generated: []review.Text{}}
 	c := newChange(Input{Review: rv, Files: fs})
 
 	// First who is kept back, by path, so that each half knows of the other.
@@ -76,9 +84,25 @@ func ReviewInput(rv *review.Review, fs *review.FileSet, maxBytes int) (*AIInput,
 			order = append(order, k)
 		}
 	}
+	blanked := map[string]bool{}
+	content := map[int]string{} // fs.Files' content as it may be sent
 	if fs != nil {
-		for _, f := range fs.Files {
-			hold(f.Path, Withhold(f.Path, f.Content))
+		for i, f := range fs.Files {
+			why := ""
+			if secretName(f.Path) {
+				why = WithheldName
+			} else {
+				lines := strings.Split(f.Content, "\n")
+				n, ok := hideSecrets(lines, isSums(f.Path))
+				if !ok {
+					why = WithheldContent
+				}
+				if n > 0 {
+					blanked[key(f.Path)] = true
+				}
+				content[i] = strings.Join(lines, "\n")
+			}
+			hold(f.Path, why)
 		}
 		for _, ch := range fs.Changes {
 			hold(ch.Path, Withhold(ch.Path, ""))
@@ -86,20 +110,33 @@ func ReviewInput(rv *review.Review, fs *review.FileSet, maxBytes int) (*AIInput,
 	}
 	keep := make([]bool, len(c.files))
 	for i, f := range c.files {
-		var b strings.Builder
-		for _, l := range f.lines {
-			if l.kind == 'a' || l.kind == 'd' || l.kind == 'c' {
-				b.WriteString(l.text)
-				b.WriteByte('\n')
-			}
-		}
 		why := ""
 		for _, p := range f.paths() {
 			if why == "" {
 				why = held[key(p)]
 			}
-			if why == "" {
-				why = Withhold(p, b.String())
+			if why == "" && secretName(p) {
+				why = WithheldName
+			}
+		}
+		if why == "" {
+			// A hunk's header repeats a line of the file.
+			var at []int
+			var lines []string
+			for j, l := range f.lines {
+				if l.kind == 'a' || l.kind == 'd' || l.kind == 'c' || l.kind == 'k' {
+					at, lines = append(at, j), append(lines, l.text)
+				}
+			}
+			n, ok := hideSecrets(lines, f.any(isSums))
+			if !ok {
+				why = WithheldContent
+			}
+			if n > 0 {
+				blanked[key(f.name())] = true
+			}
+			for k, j := range at {
+				f.lines[j].text = lines[k]
 			}
 		}
 		if why != "" {
@@ -111,6 +148,11 @@ func ReviewInput(rv *review.Review, fs *review.FileSet, maxBytes int) (*AIInput,
 	}
 	for _, k := range order {
 		out.Withheld = append(out.Withheld, WithheldFile{review.CleanText(k, 200), held[k]})
+	}
+	for _, k := range slices.Sorted(maps.Keys(blanked)) {
+		if held[k] == "" {
+			out.Hidden = append(out.Hidden, review.CleanText(k, 200))
+		}
 	}
 
 	dropped := func(*file) bool { return false }
@@ -132,16 +174,16 @@ func ReviewInput(rv *review.Review, fs *review.FileSet, maxBytes int) (*AIInput,
 		if made && len(out.Generated) > 0 {
 			continue
 		}
-		for _, f := range fs.Files {
+		for i, f := range fs.Files {
 			if held[key(f.Path)] != "" || (generatedFrom(f.Path) != "") != made {
 				continue
 			}
-			if maxBytes > 0 && total+len(f.Name)+len(f.Content) > maxBytes {
+			if maxBytes > 0 && total+len(f.Name)+len(content[i]) > maxBytes {
 				out.LeftOut = append(out.LeftOut, review.LeftOut{Path: f.Path, Name: f.Name, Reason: review.LeftTotal})
 				continue
 			}
-			total += len(f.Name) + len(f.Content)
-			out.Files = append(out.Files, AIFile{string(f.Name), f.Content})
+			total += len(f.Name) + len(content[i])
+			out.Files = append(out.Files, AIFile{string(f.Name), content[i]})
 		}
 	}
 	for _, l := range fs.LeftOut {

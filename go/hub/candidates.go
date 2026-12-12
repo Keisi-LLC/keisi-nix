@@ -85,6 +85,34 @@ func (s *Server) otherTargets(app string) []string {
 	return out
 }
 
+// triesBuilds: target is where builds are tried first, some app's automatic
+// target, not a place with real users.
+func (s *Server) triesBuilds(target string) bool {
+	for _, a := range s.cfg.Apps {
+		if a.Automatic != nil && a.Automatic.Target == target {
+			return true
+		}
+	}
+	return false
+}
+
+// notTried are the places app's builds are tried on where commit is not what
+// runs, as far as the hub knows; nil if it runs on one of them, or there is
+// none.
+func (s *Server) notTried(app, commit string) []string {
+	var out []string
+	for _, t := range s.cfg.Apps[app].Targets {
+		if !s.triesBuilds(t) {
+			continue
+		}
+		if c, ok := s.dash.freshCell(app, t); ok && c.Commit == commit {
+			return nil
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
 // candidateLoop keeps the production reviews up to date until ctx ends. It
 // is woken after every look at the servers and after every deploy.
 func (s *Server) candidateLoop(ctx context.Context) {

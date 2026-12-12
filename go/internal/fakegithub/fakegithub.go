@@ -345,6 +345,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(s.fail)
 		return
 	}
+	if r.URL.Path == "/repos/"+s.o.Repo {
+		writeJSON(w, map[string]any{"full_name": s.o.Repo, "default_branch": s.o.Branch})
+		return
+	}
 	prefix := "/repos/" + s.o.Repo + "/"
 	if !strings.HasPrefix(r.URL.Path, prefix) {
 		http.NotFound(w, r)

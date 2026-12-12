@@ -59,36 +59,89 @@ var (
 	filledRE   = regexp.MustCompile(`\$\{|\{\{|\$\(|\(|%[sdvq]|^[$%{<]|^os\.|^process\.env`)
 )
 
-// holdsSecret: the text holds what looks like a credential. sums: the file
-// is a list of checksums, where only the sure forms count.
-func holdsSecret(text string, sums bool) bool {
-	if secretTokens.MatchString(text) {
-		return true
+// eachSecret calls f with where each thing that looks like a credential is in
+// text, until f returns false. sums: the file is a list of checksums, where
+// only the sure forms count.
+func eachSecret(text string, sums bool, f func(from, to int) bool) {
+	for _, m := range secretTokens.FindAllStringIndex(text, -1) {
+		if !f(m[0], secretEnd(text, m[1])) { // some forms are only the start of one
+			return
+		}
 	}
 	if sums {
-		return false
+		return
 	}
-	for _, m := range urlLoginRE.FindAllStringSubmatch(text, -1) {
-		if !filledRE.MatchString(m[1]) {
-			return true
+	for _, m := range urlLoginRE.FindAllStringSubmatchIndex(text, -1) {
+		if v := text[m[2]:m[3]]; v != hidden && !filledRE.MatchString(v) && !f(m[2], m[3]) {
+			return
 		}
 	}
-	for _, m := range secretAssignRE.FindAllStringSubmatch(text, -1) {
-		if m[1] != "" && random(m[2], 8, 2.5) || m[1] == "" && random(m[2], 12, 3) && !isCodeWord(m[2]) {
-			return true
+	for _, m := range secretAssignRE.FindAllStringSubmatchIndex(text, -1) {
+		v, quoted := text[m[4]:m[5]], m[2] != m[3]
+		if (quoted && random(v, 8, 2.5) || !quoted && random(v, 12, 3) && !isCodeWord(v)) && !f(m[4], secretEnd(text, m[5])) {
+			return
 		}
 	}
-	for _, m := range secretPairRE.FindAllStringSubmatch(text, -1) {
-		if random(m[1], 8, 2.5) {
-			return true
+	for _, m := range secretPairRE.FindAllStringSubmatchIndex(text, -1) {
+		if random(text[m[2]:m[3]], 8, 2.5) && !f(m[2], m[3]) {
+			return
 		}
 	}
-	for _, m := range anyAssignRE.FindAllStringSubmatch(text, -1) {
-		if v := m[1]; !sriRE.MatchString(v) && mixed(v) && random(v, 32, 4.2) && strings.Count(v, "/") < 4 && strings.Count(v, ".") < 3 && strings.Count(v, "-") < 4 {
-			return true
+	for _, m := range anyAssignRE.FindAllStringSubmatchIndex(text, -1) {
+		v := text[m[2]:m[3]]
+		if !sriRE.MatchString(v) && mixed(v) && random(v, 32, 4.2) && strings.Count(v, "/") < 4 && strings.Count(v, ".") < 3 && strings.Count(v, "-") < 4 && !f(m[2], m[3]) {
+			return
 		}
 	}
-	return false
+}
+
+// secretEnd goes on from i to where a value surely ends. Not past a
+// parenthesis: code must not be taken for the rest of a password.
+func secretEnd(text string, i int) int {
+	for i < len(text) && !strings.ContainsRune(" \t\r\n\"'`()", rune(text[i])) {
+		i++
+	}
+	return i
+}
+
+// holdsSecret: the text holds what looks like a credential.
+func holdsSecret(text string, sums bool) bool {
+	found := false
+	eachSecret(text, sums, func(int, int) bool { found = true; return false })
+	return found
+}
+
+// hidden is what stands in for a credential in what an AI reviewer gets.
+const hidden = "[hidden]"
+
+// secretBlockRE: a credential of several lines, which hideSecrets can't find
+// the end of.
+var secretBlockRE = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY|\bPuTTY-User-Key-File-`)
+
+// hideSecrets blanks out what looks like a credential in the lines, in place,
+// and leaves the rest of each line. n is in how many lines. ok is false if
+// something is left that still looks like one (it has several lines, or is
+// put together from pieces): then the lines must not be sent at all.
+func hideSecrets(lines []string, sums bool) (n int, ok bool) {
+	for i, l := range lines {
+		if secretBlockRE.MatchString(l) {
+			return n, false
+		}
+		was := l
+		for range 100 { // one at a time, from the front: they may overlap
+			from, to := -1, -1
+			eachSecret(l, sums, func(a, b int) bool { from, to = a, b; return false })
+			if from < 0 {
+				break
+			}
+			l = l[:from] + hidden + l[to:]
+		}
+		if l != was {
+			lines[i] = l
+			n++
+		}
+	}
+	return n, !holdsSecretPlainly(strings.Join(lines, "\n"), sums)
 }
 
 // holdsSecretPlainly is holdsSecret of the text as it is, and with its
@@ -160,15 +213,16 @@ func secretName(p string) bool {
 	return secretDirRE.MatchString("/"+p) && !isCodeName(p)
 }
 
-// Why Withhold keeps a file back.
+// Why a file is kept back.
 const (
 	WithheldName    = "name"    // a file of that name usually holds secrets
 	WithheldContent = "content" // something in it looks like a key, password or token
 )
 
 // Withhold reports whether a file looks like it holds secrets, so that it
-// must not be sent to an AI provider, and why ("" if it may be). It errs on
-// keeping back: an example file (".env.example") is kept back by its name.
+// must not be sent to an AI provider as it is, and why ("" if it may be). It
+// errs on keeping back: an example file (".env.example") is kept back by its
+// name.
 func Withhold(path, content string) string {
 	if secretName(path) {
 		return WithheldName

@@ -6,6 +6,8 @@ The user message holds the change between markers that carry a random tag. Every
 
 Characters that do not show on a screen are written as <U+XXXX> in what you are given.
 
+[hidden] stands for something that looked like a password or key and was taken out before the change was sent to you. In place of a file's change there may be one line saying that it was kept back or left out. The owner is told about these separately: say nothing about them, and they do not stop you from completing the summary.
+
 What to write
 
 - One to four plain sentences, the most noticeable change first. No headings, no lists, no code, no file names, no web links.

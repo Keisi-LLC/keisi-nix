@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -113,17 +114,18 @@ func TestNoAnswerIsNeverAPass(t *testing.T) {
 		if n := strings.Count(page, "No concerns"); n != 1 {
 			t.Errorf("%s: %d times \"No concerns\"", code, n)
 		}
-		// What may pass is asked again, three times at most; the rest once.
+		// What may pass is asked again, three times at most; the rest once. A
+		// limit ends it for this time.
 		n := 0
 		for _, r := range ai.Requests() {
 			if r.Reviewer == "gpt" {
 				n++
 			}
 		}
-		if want := map[bool]int{true: runMaxAttempts, false: 1}[again(code)]; n != want {
+		if want := map[bool]int{true: runMaxAttempts, false: 1}[again(code) && code != client.CodeLimit]; n != want {
 			t.Errorf("%s: asked %d times, want %d", code, n, want)
 		}
-		if p := e.pushes(); len(p) != 1 || !strings.Contains(p[0], "| 1 review is missing. Tap to look at it. |") {
+		if p := e.pushes(); len(p) != 1 || !strings.Contains(p[0], "flags, 1 review missing | Tap to look at it. |") {
 			t.Errorf("%s: %q", code, p)
 		}
 		wantIn(t, "approve", c.page("/review/"+id+"/approve"), "Reviews missing")
@@ -337,7 +339,23 @@ func TestWhatReviewersDoNotSee(t *testing.T) {
 			t.Fatal("a secret was sent")
 		}
 	}
-	wantIn(t, "review", c.page("/review/"+id), "1 file was not shown to the AI reviewers", ".env")
+	// "No concerns" is not said of it, and it counts as a missing review.
+	page := c.page("/review/" + id)
+	wantIn(t, "review", page, "1 file was not shown to the AI reviewers", ".env", "No concerns in what it saw", "without an AI review of 1 file")
+	wantNot(t, "review", page, "No concerns<", "/ask")
+	if p := e.pushes(); !strings.Contains(p[len(p)-1], "1 review missing") {
+		t.Fatalf("%q", p)
+	}
+
+	// A password among code is blanked out, and the code is reviewed.
+	e.merge("Key", map[string]string{".env": "", "key.go": "package main\n\nvar apiKey = \"qT7rW2yU9iO4pA6s\"\n\nvar backdoor = 1\n"})
+	before := len(ai.Requests())
+	e.ship()
+	for _, r := range ai.Requests()[before:] {
+		if strings.Contains(r.Diff, "qT7rW2") || !strings.Contains(r.Diff, "+var backdoor = 1") || !strings.Contains(r.Diff, "[hidden]") {
+			t.Fatal(r.Diff)
+		}
+	}
 
 	n := len(ai.Requests())
 	e.merge("Big", map[string]string{"big.go": "package main\n" + strings.Repeat("// a line of a large change\n", 2000)})
@@ -361,7 +379,176 @@ func TestWhatReviewersDoNotSee(t *testing.T) {
 	if r := e.rows(id); r["GPT"] != rowNoConcerns {
 		t.Fatal(r)
 	}
-	wantIn(t, "review", c.page("/review/"+id), "1 generated file was not shown to the AI reviewers", "page_templ.go")
+	wantIn(t, "review", c.page("/review/"+id), "1 generated file was not shown to the AI reviewers", "page_templ.go", "No concerns in what it saw",
+		"without an AI review of 1 file")
+}
+
+// A limit ends by itself, so it is never the last word: the reviewers are
+// asked again an hour later, and at every hour until they answer.
+func TestLimitIsNotFinal(t *testing.T) {
+	var full atomic.Bool
+	full.Store(true)
+	ai := twoReviewers(func(_ context.Context, r client.Request) client.Outcome {
+		if full.Load() {
+			return client.Failed(client.KindSecurity, client.CodeLimit)
+		}
+		return clean()
+	})
+	e := newAutoEnv(t, func(e *env) { e.deps.Reviewers = ai })
+	c := e.login()
+	id := e.ship()
+	n := len(ai.Requests())
+	hour := func() {
+		e.clk.add(recheckReview)
+		e.rm.setLive(testApp, prod, fakegithub.Base, fakegithub.BaseTag)
+		e.look()
+	}
+	for range runMaxAttempts + 1 {
+		hour()
+		if got := len(ai.Requests()); got != n+2 {
+			t.Fatalf("%d requests after another hour, want %d", got, n+2)
+		}
+		n += 2
+		if r := e.rows(id); r["GPT"] != rowNot || r["Claude"] != rowNot {
+			t.Fatal(r)
+		}
+	}
+	e.look()
+	if len(ai.Requests()) != n {
+		t.Fatal("asked at every look")
+	}
+	wantIn(t, "review", c.page("/review/"+id), "Not reviewed: the limit was reached")
+	full.Store(false)
+	hour()
+	if r := e.rows(id); r["GPT"] != rowNoConcerns || r["Claude"] != rowNoConcerns {
+		t.Fatal(r)
+	}
+	if len(e.pushes()) != 1 {
+		t.Fatalf("%q", e.pushes())
+	}
+}
+
+// "Ask again": a reviewer that gave up gets another chance once its trouble is
+// fixed; an answer is never asked for twice.
+func TestAskAgain(t *testing.T) {
+	var fixed atomic.Bool
+	ai := twoReviewers(func(_ context.Context, r client.Request) client.Outcome {
+		if r.Reviewer == "gpt" && !fixed.Load() {
+			return client.Failed(client.KindSecurity, client.CodeAuth)
+		}
+		return clean()
+	})
+	e := newAutoEnv(t, func(e *env) { e.deps.Reviewers = ai })
+	c := e.login()
+	id := e.ship()
+	wantIn(t, "review", c.page("/review/"+id), "its key was not accepted", `action="/review/`+id+`/ask"`)
+	fixed.Store(true)
+	n := len(ai.Requests())
+	ask := func() int { defer e.quiet(); return c.form("/review/"+id+"/ask", url.Values{}).Code }
+	if code := ask(); code != 303 {
+		t.Fatal(code)
+	}
+	if r := e.rows(id); r["GPT"] != rowNoConcerns || r["Claude"] != rowNoConcerns || len(ai.Requests()) != n+1 {
+		t.Fatalf("%v, %d requests more", r, len(ai.Requests())-n)
+	}
+	// Nobody is missing now.
+	wantNot(t, "review", c.page("/review/"+id), "/ask")
+	if code := ask(); code != 409 || len(ai.Requests()) != n+1 {
+		t.Fatal(code)
+	}
+	if r := c.form("/review/"+strings.Repeat("a", 32)+"/ask", url.Values{}); r.Code != 404 {
+		t.Fatal(r.Code)
+	}
+	if len(e.pushes()) != 1 {
+		t.Fatalf("%q", e.pushes())
+	}
+
+	// A review from before any reviewer was set up gets them.
+	e = newAutoEnv(t, func(e *env) { e.deps.Reviewers = &client.Fake{List: client.Reviewers{Reviewers: []client.Reviewer{}}} })
+	id = e.ship()
+	e.deps.Reviewers = twoReviewers(nil)
+	e.start()
+	c = e.login()
+	e.look()
+	if r := e.rows(id); r[aiReviewers] != rowNot {
+		t.Fatal(r)
+	}
+	if code := ask(); code != 303 {
+		t.Fatal(code)
+	}
+	if r := e.rows(id); r["GPT"] != rowNoConcerns || r["Claude"] != rowNoConcerns {
+		t.Fatal(r)
+	}
+	// One that is over gets nobody.
+	dir := filepath.Join(e.s.reviewDir(id), "run-security-gpt.json")
+	os.Remove(dir)
+	e.rm.setLive(testApp, prod, fakegithub.Release, fakegithub.ReleaseTag)
+	e.look()
+	if code := ask(); code != 409 {
+		t.Fatal(code)
+	}
+}
+
+// A tag can be put on anything: one for production says whether it was merged
+// and whether it runs where builds are tried.
+func TestTagFlags(t *testing.T) {
+	const never, unknown, tried = "This version was never merged", "It isn&#39;t known whether this version was merged", "This version isn&#39;t what runs on home"
+	e := newAutoEnv(t, func(e *env) {
+		a := e.cfg.Apps[testApp]
+		e.cfg.Apps["other"] = a // so "home" is where builds are tried
+		a.Automatic = nil
+		e.cfg.Apps[testApp] = a
+		e.rm.setLive("other", home, fakegithub.Base, fakegithub.BaseTag)
+		e.rm.setLive("other", prod, fakegithub.Base, fakegithub.BaseTag)
+	})
+	c := e.login()
+	open := func(tag, target string) string {
+		t.Helper()
+		r := c.form("/review", url.Values{"app": {testApp}, "target": {target}, "tag": {tag}})
+		m := locRe.FindStringSubmatch(r.Header.Get("Location"))
+		if m == nil {
+			t.Fatalf("%d %s", r.Code, r.Body)
+		}
+		e.quiet()
+		return c.page("/review/" + m[1])
+	}
+	tag := func(name, parent string) {
+		t.Helper()
+		sha, err := e.gh.AddCommit(parent, name, map[string]string{name + ".txt": "x\n"})
+		if err == nil {
+			err = e.gh.SetTag(name, sha, true)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.s.dash.pollLive(t.Context())
+	// Merged, not tried.
+	page := open(fakegithub.ReleaseTag, prod)
+	wantIn(t, "merged", page, tried)
+	wantNot(t, "merged", page, never, unknown)
+	// Neither.
+	tag("v2027.01.01", fakegithub.Base)
+	wantIn(t, "a branch", open("v2027.01.01", prod), never, tried)
+	// Where builds are tried, anything goes.
+	wantNot(t, "home", open("v2027.01.01", home), never, unknown, tried)
+	// Tried.
+	e.rm.setLive(testApp, home, fakegithub.Release, fakegithub.ReleaseTag)
+	e.s.dash.pollLive(t.Context())
+	page = open(fakegithub.ReleaseTag, prod)
+	wantNot(t, "tried", page, never, unknown, tried)
+	// Not known is said, never taken for a yes.
+	m, err := e.s.loadMeta(regexp.MustCompile(`/review/([0-9a-f]{32})/`).FindStringSubmatch(page)[1])
+	if err != nil || m.OnBranch != onBranchYes {
+		t.Fatalf("%v %+v", err, m)
+	}
+	m.OnBranch = ""
+	e.s.saveMeta(m)
+	wantIn(t, "unknown", c.page("/review/"+m.ID), unknown)
+	m.OnBranch = "maybe"
+	if m.check(m.ID) {
+		t.Error("a bad value")
+	}
 }
 
 // Without reviewers every page says so, and the fixed checks still run.
@@ -402,7 +589,7 @@ func TestReviewServiceDown(t *testing.T) {
 		t.Fatalf("%v, asked %d times", r, d.n.Load())
 	}
 	wantIn(t, "review", c.page("/review/"+id), "the review service can&#39;t be reached", "without the AI reviewers")
-	if p := e.pushes(); len(p) != 1 || !strings.Contains(p[0], "1 review is missing") {
+	if p := e.pushes(); len(p) != 1 || !strings.Contains(p[0], "1 review missing") {
 		t.Fatalf("%q", p)
 	}
 	// It is tried again an hour later, not at every look.

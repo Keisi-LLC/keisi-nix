@@ -46,6 +46,12 @@ const (
 	reviewBack      = "back"      // going back to a release that was live before
 )
 
+// reviewMeta.OnBranch.
+const (
+	onBranchYes = "yes"
+	onBranchNo  = "no"
+)
+
 type reviewMeta struct {
 	Version     int       `json:"version"`
 	ID          string    `json:"id"`
@@ -69,6 +75,9 @@ type reviewMeta struct {
 	HomeWhen string `json:"homeWhen,omitempty"`
 	// HomeSent: the hub sent it there itself, so its SHA-256 is known.
 	HomeSent bool `json:"homeSent,omitempty"`
+	// OnBranch, of a tag for production: onBranchYes or onBranchNo, whether
+	// its commit is on the repository's default branch; "": not known.
+	OnBranch string `json:"onBranch,omitempty"`
 	// BackTo is the job of the history entry reviewBack goes back to.
 	BackTo string `json:"backTo,omitempty"`
 	// Superseded: production or the build on offer changed; never approved.
@@ -79,7 +88,8 @@ type reviewMeta struct {
 
 // check is what meta.json must hold on its own.
 func (m *reviewMeta) check(id string) bool {
-	ok := m.Version == 1 && m.ID == id && printableLines(m.LastError) && hex64.MatchString(m.Fingerprint)
+	ok := m.Version == 1 && m.ID == id && printableLines(m.LastError) && hex64.MatchString(m.Fingerprint) &&
+		(m.OnBranch == "" || m.Kind == reviewTag && (m.OnBranch == onBranchYes || m.OnBranch == onBranchNo))
 	switch m.Kind {
 	case reviewTag:
 		ok = ok && m.Home == "" && m.HomeWhen == "" && !m.HomeSent && m.BackTo == ""
@@ -251,7 +261,20 @@ func (s *Server) postReview(w http.ResponseWriter, r *http.Request, sess *sessio
 		http.Redirect(w, r, "/review/"+id, http.StatusSeeOther)
 		return
 	}
-	id, err := s.storeReview(rv, &reviewMeta{})
+	m := &reviewMeta{}
+	if !s.triesBuilds(target) {
+		// Not a refusal: verdictOf flags it.
+		var rf *review.Refusal
+		switch err := s.rev.OnDefaultBranch(ctx, a.Repo, rv.Commit); {
+		case err == nil:
+			m.OnBranch = onBranchYes
+		case errors.As(err, &rf) && rf.Code == review.CodeBranchMoved:
+			m.OnBranch = onBranchNo
+		default:
+			s.logf("keisi-hub: %s %s: is it on the default branch: %v", app, tag, err)
+		}
+	}
+	id, err := s.storeReview(rv, m)
 	if errors.Is(err, errReviewTooLarge) {
 		s.renderText(w, http.StatusUnprocessableEntity, pageRefused, refusedView{textCommon: textCommon{CSRF: sess.CSRF},
 			App: app, Target: target, Tag: tag, Code: "too-large",

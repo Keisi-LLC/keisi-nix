@@ -29,8 +29,9 @@
 </section>
 <section class="card">
 <h2>Reviewers</h2>
-{{range $v.Rows}}<div class="fact"><span>{{.Name}}</span><span class="{{if eq .State 2}}good{{else if eq .State 1}}wait{{else}}look{{end}}">{{if eq .State 1}}Still running{{else if eq .State 2}}No concerns{{else if eq .State 3}}{{if eq .Name "Fixed checks"}}{{if eq .N 1}}1 flag{{else}}{{.N}} flags{{end}}{{else if eq .N 1}}1 concern{{else}}{{.N}} concerns{{end}}{{else}}Not reviewed: {{.Why}}{{end}}</span></div>
+{{range $v.Rows}}<div class="fact"><span>{{.Name}}</span><span class="{{if and (eq .State 2) (not .Unseen)}}good{{else if eq .State 1}}wait{{else}}look{{end}}">{{if eq .State 1}}Still running{{else if eq .State 2}}No concerns{{if .Unseen}} in what it saw{{end}}{{else if eq .State 3}}{{if eq .Name "Fixed checks"}}{{if eq .N 1}}1 flag{{else}}{{.N}} flags{{end}}{{else if eq .N 1}}1 concern{{else}}{{.N}} concerns{{end}}{{else}}Not reviewed: {{.Why}}{{end}}</span></div>
 {{end}}
+{{if .CanAsk}}<form method="post" action="/review/{{.ID}}/ask"><input type="hidden" name="csrf" value="{{.CSRF}}"><button type="submit" class="secondary small">Ask the AI reviewers again</button></form>{{end}}
 {{if $v.Unseen}}<p class="mute by">Reviewers saw what changed in these files, but not the whole file:</p><p class="mono small">{{range $i, $f := $v.Unseen}}{{if $i}}, {{end}}{{$f}}{{end}}</p>{{end}}
 </section>
 {{if .Home}}<section class="card">

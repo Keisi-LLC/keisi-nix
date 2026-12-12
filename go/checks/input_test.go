@@ -117,8 +117,8 @@ func TestReviewInput(t *testing.T) {
 			for _, w := range ai.Withheld {
 				held = append(held, string(w.Name)+"="+w.Reason)
 			}
-			if got := strings.Join(held, " "); strings.Count(got, "=") != 3 || !strings.Contains(got, ".env=name") || !strings.Contains(got, "b.go=content") || !strings.Contains(got, "c.go=content") {
-				t.Errorf("withheld: %s", got)
+			if got := strings.Join(held, " "); got != ".env=name" || len(ai.Hidden) != 2 || ai.Hidden[0] != "b.go" || ai.Hidden[1] != "c.go" {
+				t.Errorf("withheld: %s, hidden in: %v", got, ai.Hidden)
 			}
 			all := ai.Diff
 			for _, f := range ai.Files {
@@ -134,33 +134,48 @@ func TestReviewInput(t *testing.T) {
 				"diff --git a/a.go b/a.go\nindex ", "--- a/a.go\n+++ b/a.go\n@@ -1,3 +1,3 @@\n package a\n \n-var x = 1\n+var x = 2\n",
 				"diff --git a/gone.go b/gone.go\ndeleted file mode 100644\n", "--- a/gone.go\n+++ /dev/null\n@@ -1 +0,0 @@\n-package gone\n",
 				"diff --git a/.env b/.env\n[kept back: this file looks like it holds secrets; 1 line(s) added, 1 removed]\n",
-				"diff --git a/c.go b/c.go\n[kept back: this file looks like it holds secrets; 2 line(s) added, 0 removed]\n",
+				" package c\n+\n+var k = \"[hidden]\"\n", "-var apiKey = \"[hidden]\"\n",
 			} {
 				if !strings.Contains(ai.Diff, s) {
 					t.Errorf("the diff lacks %q:\n%s", s, ai.Diff)
 				}
 			}
-			if len(ai.Files) != 2 || ai.Files[0] != (AIFile{"a.go", new["a.go"]}) || ai.Files[1] != (AIFile{"caf?.txt", "ol\u00e9\n"}) {
+			if len(ai.Files) != 4 || ai.Files[0] != (AIFile{"a.go", new["a.go"]}) || ai.Files[2] != (AIFile{"c.go", "package c\n\nvar k = \"[hidden]\"\n"}) ||
+				ai.Files[3] != (AIFile{"caf?.txt", "ol\u00e9\n"}) {
 				t.Errorf("%+v", ai.Files)
 			}
 			// Bounded: the diff is whole, the files that do not fit are named.
 			small, err := ReviewInput(in.Review, in.Files, len(ai.Diff)+20)
-			if err != nil || small.Diff != ai.Diff || len(small.Files) != 1 || len(small.LeftOut) != 1 || small.LeftOut[0].Reason != review.LeftTotal {
+			if err != nil || small.Diff != ai.Diff || len(small.Files) != 1 || len(small.LeftOut) != 3 || small.LeftOut[0].Reason != review.LeftTotal {
 				t.Errorf("%v %+v %+v", err, small.Files, small.LeftOut)
 			}
 			// Without the content, the diff alone decides.
 			bare, err := ReviewInput(in.Review, nil, 0)
-			if err != nil || len(bare.Withheld) != 3 || len(bare.Files) != 0 || strings.Contains(bare.Diff, "4eC39H") {
+			if err != nil || len(bare.Withheld) != 1 || len(bare.Hidden) != 2 || len(bare.Files) != 0 || strings.Contains(bare.Diff, "4eC39H") {
 				t.Errorf("%v %+v", err, bare.Withheld)
 			}
 		})
 	}
-	// A secret in a part of the file the diff does not show keeps the whole
-	// file back, its hunks too; and under both names of a moved file.
+	// A secret does not hide the code around it, wherever it is: planting one
+	// keeps no reviewer from seeing what is added later.
 	long := "package a\n\n" + madeUp["go"] + "\n" + strings.Repeat("\nvar _ = 0\n", 20)
 	in := forward(files{"a.go": long}, files{"a.go": long + "\nvar added = 1\n"})
 	ai, _ := ReviewInput(in.Review, in.Files, 0)
-	if len(ai.Withheld) != 1 || strings.Contains(ai.Diff, "added = 1") {
+	if len(ai.Withheld) != 0 || len(ai.Hidden) != 1 || !strings.Contains(ai.Diff, "+var added = 1") || !strings.Contains(ai.Files[0].Content, "var apiKey = \"[hidden]\"\n") {
+		t.Errorf("%+v", ai)
+	}
+	// One of several lines, or put together, can't be blanked out for sure: the
+	// whole file is kept back, its hunks too.
+	for _, s := range []string{madeUp["pem"] + "Zm9vYmFy", "var k = \"sk_li\" + \"ve_4eC39HqLyjWDarjtT1zdp7dc\""} {
+		l := "package a\n\n" + s + "\n" + strings.Repeat("\nvar _ = 0\n", 20)
+		in = forward(files{"a.go": l}, files{"a.go": l + "\nvar added = 1\n"})
+		if ai, _ = ReviewInput(in.Review, in.Files, 0); len(ai.Withheld) != 1 || len(ai.Files) != 0 || strings.Contains(ai.Diff, "added = 1") {
+			t.Errorf("%+v", ai)
+		}
+	}
+	// A hunk's header repeats a line of the file.
+	ai, _ = ReviewInput(reviewOf("diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -9 +9 @@ "+madeUp["go"]+"\n-a\n+b\n"), nil, 0)
+	if strings.Contains(ai.Diff, "qT7rW2") || !strings.Contains(ai.Diff, "@@ -9 +9 @@ var apiKey = \"[hidden]\"\n-a\n+b\n") {
 		t.Errorf("%+v", ai)
 	}
 	rv := reviewOf("diff --git a/.env b/settings.txt\nsimilarity index 90%\nrename from .env\nrename to settings.txt\n--- a/.env\n+++ b/settings.txt\n@@ -1 +1 @@\n-A=1\n+A=2\n")
@@ -172,6 +187,44 @@ func TestReviewInput(t *testing.T) {
 	rv.Diff.Preamble = []review.DiffLine{{Text: "| x"}}
 	if _, err := ReviewInput(rv, nil, 0); err == nil {
 		t.Error("a preamble")
+	}
+}
+
+func TestHideSecrets(t *testing.T) {
+	for name, s := range madeUp {
+		lines := []string{"before()", s + " ; evil()", "after()"}
+		n, ok := hideSecrets(lines, false)
+		if name == "pem" {
+			if ok {
+				t.Error("a key of several lines was taken for one line")
+			}
+			continue
+		}
+		if !ok || n != 1 || lines[0] != "before()" || lines[2] != "after()" || !strings.HasSuffix(lines[1], " ; evil()") || !strings.Contains(lines[1], hidden) {
+			t.Errorf("%s: %d %v %q", name, n, ok, lines)
+		}
+		if holdsSecretPlainly(strings.Join(lines, "\n"), false) {
+			t.Errorf("%s: %q", name, lines)
+		}
+	}
+	for _, tc := range [][2]string{
+		// No space: the code after it still shows.
+		{`password=` + `ab12cd34ef56gh;evil()`, `password=[hidden]()`},
+		{`x = "` + madeUp["stripe"] + `"; y = "` + madeUp["github"] + `"`, `x = "[hidden]"; y = "[hidden]"`},
+		{madeUp["url"], `postgres://app:[hidden]@db.example/x`},
+		{`h := "$argon2id` + `$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$aGFzaGhhc2g"`, `h := "[hidden]"`},
+		{`nothing here`, `nothing here`},
+	} {
+		lines := []string{tc[0]}
+		if _, ok := hideSecrets(lines, false); !ok || lines[0] != tc[1] {
+			t.Errorf("%q: %v, want %q", tc[0], lines, tc[1])
+		}
+	}
+	for _, s := range harmless {
+		lines := strings.Split(s, "\n")
+		if n, ok := hideSecrets(lines, false); n != 0 || !ok || strings.Join(lines, "\n") != s {
+			t.Errorf("%q: %q", s, lines)
+		}
 	}
 }
 

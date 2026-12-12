@@ -56,6 +56,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /review/{id}/approve", s.authed(s.getApprove))
 	mux.HandleFunc("POST /review/{id}/prepare", s.authed(s.postPrepare))
 	mux.HandleFunc("POST /review/{id}/approve", s.authed(s.postApprove))
+	mux.HandleFunc("POST /review/{id}/ask", s.authed(s.postAsk))
 	mux.HandleFunc("GET /offer/{app}/{target}", s.authed(s.getOffer))
 	mux.HandleFunc("POST /back", s.authed(s.postBack))
 	mux.HandleFunc("POST /app/{app}/retry", s.authed(s.postRetry))

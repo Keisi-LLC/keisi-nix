@@ -329,6 +329,7 @@ type reviewPageView struct {
 	Shipped, Superseded bool
 	Closed              string
 	Reload              bool
+	CanAsk              bool // the reviewers again
 	LastError           string
 	JobID               string
 	JobState            string

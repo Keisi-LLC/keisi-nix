@@ -90,6 +90,7 @@ func (s *Server) getReview(w http.ResponseWriter, r *http.Request, sess *session
 	}
 	v.Open = !v.Shipped && !v.Superseded && v.Closed == ""
 	v.Reload = v.Open && v.Verdict.Running
+	v.CanAsk = v.Open && s.canAsk(m, v.Verdict)
 	if m.Kind == reviewCandidate {
 		v.Home = m.Home
 		if t, err := time.Parse(time.RFC3339, m.HomeWhen); err == nil {
