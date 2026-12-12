@@ -21,7 +21,7 @@ can pin it. Lives here only as the authoring home.
 | Output | What it is |
 |---|---|
 | `nixosModules.base` | box baseline: ssh hardening, firewall, `deploy` sudoer, gc, sops age identity; `keisi.tailnetOnly` (`modules/tailnet.nix`) and `keisi.healthcheck` (`modules/healthcheck.nix`) |
-| `nixosModules.apps` | `services.keisi` — the templated `app@` unit + Caddy routing + `keisi-deploy`, opt-in PostgreSQL with backups (`services.keisi.postgres`, `modules/postgres.nix`, `modules/postgres-backup.nix`), keisi-ship's `ship` user and keisi-hub's `shiphub` user (`modules/ship.nix`), `restrictedClients`, Mailpit (`modules/mailpit.nix`), `keisi.stagingCopy` for a staging box (`modules/staging-copy.nix`), an app's second listener (`services.keisi.listeners`), and RustFS object storage for a dev server (`services.keisi.rustfs`, `modules/rustfs.nix`) |
+| `nixosModules.apps` | `services.keisi` — the templated `app@` unit + Caddy routing + `keisi-deploy`, opt-in PostgreSQL with backups (`services.keisi.postgres`, `modules/postgres.nix`, `modules/postgres-backup.nix`), keisi-ship's `ship` user and keisi-hub's `shiphub` user (`modules/ship.nix`), `restrictedClients`, Mailpit (`modules/mailpit.nix`), `keisi.stagingCopy` for a staging box (`modules/staging-copy.nix`), an app's second listener (`services.keisi.listeners`), RustFS object storage for a dev server (`services.keisi.rustfs`, `modules/rustfs.nix`), and the proof that a SQLite app's off-site copy is good (`services.keisi.backupCheck`, `modules/backup-check.nix`) |
 | `lib.mkHost { system; hostName; modules; }` | a `nixosSystem` = base + apps + sops |
 | `packages.<sys>.keisi-deploy` | the on-box deploy tool |
 | `checks.<sys>.keisi-ship` | NixOS VM test of the `ship` user (`nix flake check`; needs KVM) |
@@ -41,6 +41,7 @@ can pin it. Lives here only as the authoring home.
 | `checks.<sys>.keisi-stage-guard` | `keisi.stagingCopy` refuses to evaluate on a production box (evaluation only) |
 | `checks.<sys>.rustfs` | NixOS VM test of `services.keisi.rustfs` and `services.keisi.listeners`: RustFS on loopback with keys made on the box, each app's bucket, bucket-scoped user and env file, a real `app@` start reading it, S3 and STS through Caddy (the user's and the session policy enforced, no anonymous access, no admin API), a dropped app disabled, RustFS down and a reboot, the second listener refused to restricted clients (IPv4, IPv6, uppercase Host), and apps using neither left on the plain template (needs KVM) |
 | `checks.<sys>.postgres` | NixOS VM test of `services.keisi.postgres` beside a SQLite app, `keisi-deploy`'s pre-swap `pg_dump`, and the backups against a MinIO node: first-boot stanza, full backup and dump, encrypted WAL archiving, and the check passing when healthy and failing on a down bucket or a stale backup (needs KVM) |
+| `checks.<sys>.backup-check` | NixOS VM test of no deploy without a backup: `services.keisi.backupCheck` with a real Litestream and S3 bucket (proven, stopped, bucket down, stamps that prove nothing), `keisi-deploy`'s refusals (74) with the old version still running, `keisi-deploy-without-backup` for one deploy, and `build`/`backup` as `shiphub`; `….backup-check-per-app-users` is the same with `perAppUsers` (needs KVM) |
 | `checks.<sys>.per-app-users` | NixOS VM test of `services.keisi.perAppUsers` and `dataWriters`: a box switched on and back off with data and a running Litestream, each app kept from the other's files, processes, environment and socket, keisi-deploy's backup, rollback and refusals as the app's user (needs KVM) |
 | `checks.<sys>.keisi-stage-per-app-users`, `….postgres-per-app-users`, `….egress-per-app-users`, `….rustfs-per-app-users` | the `keisi-stage`, `postgres`, `egress` and `rustfs` tests with `perAppUsers` on; the others run with it off (needs KVM) |
 | `checks.<sys>.per-app-users-guard` | `perAppUsers` and `dataWriters` refuse bad configurations, each with its message; a box without the option keeps `apps` and the plain template; the env-file lock step skips a file that vanished and fails on any other error (evaluation, and the step run against a directory of its own) |
@@ -57,11 +58,33 @@ can pin it. Lives here only as the authoring home.
 ```
 app repo: git push main ─► CI builds CGO-free binary ─► scp to box:/tmp
                                                           └─ ssh: sudo keisi-deploy <app> /tmp/<app>.bin
-keisi-deploy on the box:  timestamped release ─► pre-swap sqlite .backup (or pg_dump) ─► flip `current`
-                       symlink ─► restart app@<app> ─► poll /healthz over the socket
+keisi-deploy on the box:  timestamped release ─► pre-swap sqlite .backup (or pg_dump); none, no deploy (74)
+                       ─► flip `current` symlink ─► restart app@<app> ─► poll /healthz over the socket
                        ─► auto-rollback on failure ─► prune
 Caddy:  *.keisi.co ─► reverse_proxy unix//run/apps/{subdomain}/app.sock   (no per-app config)
 ```
+
+### No deploy without a backup
+
+`keisi-deploy` refuses, with exit status **74**, when it cannot make the
+pre-swap snapshot: SQLite's `.backup` or `pg_dump` fails, PostgreSQL does not
+answer (so whether the app has a database is unknown; not when its SQLite
+database was just copied), or the app's user cannot open the data directory.
+Nothing is deployed then, the old version never stops, and the new release is
+removed. An app that has no database yet deploys. With
+[`services.keisi.backupCheck`](#is-the-off-site-backup-good-serviceskeisibackupcheck)
+an app's off-site copy can be required as well. The refusal says what to do
+about it; when the deploy is itself the repair:
+
+```
+sudo keisi-deploy-without-backup <app>
+```
+
+lets **one** deploy of that app go ahead, within the hour, however it
+arrives. That deploy uses it up whether it needed it or not, still takes its
+snapshot if it can, and says loudly (there and in `journalctl -t
+keisi-deploy`) that it went ahead. Only root can run it: neither the `ship`
+nor the `shiphub` key can.
 
 ### keisi-ship's `ship` user
 
@@ -99,7 +122,8 @@ time. A deploy names the state it expects (`<commit>`, `none` or
 `unknown`), so a second Mac's stale view is refused instead of overwritten. `commit` is 40 lowercase
 hex, `tag` is `vYYYY.MM.DD` or `vYYYY.MM.DD.N`. Exit statuses: 0 live and
 recorded (a failed record write is said loudly but stays 0), 2 refused, 75
-busy, 76 the state is not `<expect>`, 97 upload damaged, anything else
+busy, 74 refused because there is no backup (nothing deployed, above), 76 the
+state is not `<expect>`, 97 upload damaged, anything else
 keisi-deploy's failure (its own 2, 75, 76, 97 and 255 become 1). Writes and
 refusals are in `journalctl -t keisi-ship`.
 
@@ -129,6 +153,10 @@ without one: [below](#automatic-deploys-on-a-staging-box-keisishiphubautomatic).
 
 ```
 ssh shiphub@box 'live <app>'                   as shiphub, no sudo, stdin not read: the same line as for ship
+ssh shiphub@box 'build <app>'                  the same way: "keisi-build <app> <commit> <tag> <when> <sha256>",
+                                               "… none" or "… unknown"; <sha256> is the installed binary's
+ssh shiphub@box 'backup <app>'                 the same way: is its off-site backup proven? "keisi-backup <app> off",
+                                               "… ok <when>", "… bad <when>" or "… bad never"
 ssh shiphub@box 'nonce <app>'                  as shiphub, no sudo, stdin not read: "keisi-nonce <app> <nonce>"
 ssh shiphub@box 'approved <app> <sha256> <commit> <tag> <expect> <notafter> <nonce> <credid> <authdata> <clientdata> <sig>' < <app>.bin
   sshd ─ forced command ─► keisi-receive-hub     as shiphub: checks the request's syntax, <app> in services.keisi.apps
@@ -138,6 +166,13 @@ ssh shiphub@box 'approved <app> <sha256> <commit> <tag> <expect> <notafter> <non
                                                  then consumes the nonce
        ─ exec ───────────► keisi-ship-deploy     the ship user's deploy: lock, <expect>, SHA-256, deploy, record
 ```
+
+`build` is the same state as `live`, computed by the same code, with the hash
+it has just checked. `backup` is `off` where no check is set up for the app
+([below](#is-the-off-site-backup-good-serviceskeisibackupcheck)); otherwise
+`<when>` is the last proof and the box says whether that is recent enough, by
+the same code that `keisi-deploy` refuses with. It cannot start a check. A box
+from before these two refuses them like anything else (2, nothing on stdout).
 
 The request is one line of ASCII, single spaces, at most 4096 bytes.
 `<expect>` is the live commit the deploy replaces; it must be a commit
@@ -193,7 +228,8 @@ Exit statuses: 0 live and recorded; 2 malformed (nothing read); 77 the
 approval is not valid, not current, or its nonce is unknown, expired or
 used (nothing read); 78 the approval could not be checked, which is the
 box's configuration (nothing read); 75 from `nonce`: too many unexpired
-nonces; otherwise keisi-ship-deploy's own: 76 the state is not `<expect>`,
+nonces; otherwise keisi-ship-deploy's own: 74 refused because there is no
+backup, 76 the state is not `<expect>`,
 97 the upload does not match `<sha256>`, 75 busy. Approvals (with the key's
 name and the nonce) and refusals are in `journalctl -t keisi-hub`; the
 deploy itself in `journalctl -t keisi-ship`.
@@ -208,7 +244,7 @@ accepted.
 a fresh touch of an enrolled key. Each touch is good for
 one statement, once, within 15 minutes of the box issuing its nonce, and
 only on top of the live commit it names. A stolen hub key alone can ask
-`live` and `nonce`, and nothing more. A stolen hub key plus a captured,
+`live`, `build`, `backup` and `nonce`, and nothing more. A stolen hub key plus a captured,
 unused approval gives exactly the deploy that was approved, within its 15
 minutes, and nothing else.
 
@@ -659,6 +695,7 @@ Boxes themselves change rarely; when they do:
 /var/lib/apps/<app>/<app>.db       SQLite DB (+ backups/)
 PostgreSQL database <app>          instead, for apps in services.keisi.postgres.databases
 /var/lib/apps/<app>/backups/       pre-swap snapshots: <app>-<ts>.db or <app>-<ts>.dump
+/var/lib/keisi-backup-check/<app>  when its off-site copy was last proven (services.keisi.backupCheck)
 /run/apps/<app>/app.sock           the socket Caddy proxies to
 /etc/apps/<app>.env                optional secrets (EnvironmentFile)
 app@<app>.service                  the per-app unit (from one template)
@@ -725,8 +762,10 @@ services.keisi.dataWriters.purse = [ "litestream" ];   # only if something else 
   has no user, so it **stops at the switch** and is not started again
   (`journalctl -u keisi-apps-boot` names it): compare `ls /opt/apps` with
   `services.keisi.apps` before switching. A deploy before an app's first
-  start since the switch takes no pre-swap backup (its directory is not
-  the app's yet) and says so.
+  start since the switch is refused (74): its directory is not the app's
+  yet, so it could not be backed up. The refusal says what to do: start the
+  app (`sudo systemctl restart app@<app>`), or, for data put there before any
+  release, give it to the app's user by hand.
 - **Your own uses of `apps`.** Anything the host itself runs as `apps` (a
   Litestream or backup unit, a tmpfiles rule pre-making an app's directory
   as `apps`, an admin wrapper) must move in the same change. A tmpfiles
@@ -1136,6 +1175,61 @@ reaching anyone who can read from an allowed destination:
 - If keisi-egress is down, apps in enforce mode reach nothing: they fail
   closed. The first connection starts it again.
 
+## Is the off-site backup good? (`services.keisi.backupCheck`)
+
+For apps on SQLite that Litestream replicates. Litestream can be stopped, or
+running and failing, for weeks without anyone noticing: the app works. With
+this on, the box proves the backup every 6 hours, by using it:
+
+```nix
+services.keisi.backupCheck.purse = {
+  maxAgeHours = 26;          # the default
+  requireForDeploy = true;   # off by default
+};
+# which needs what is there already:
+services.litestream.settings.dbs = [{ path = "/var/lib/apps/purse/purse.db"; replicas = [ … ]; }];
+```
+
+`keisi-backup-check-<app>` restores the off-site copy (`litestream restore
+-integrity-check full`, with the credentials in
+`services.litestream.environmentFile`) and compares everything it holds with a
+fresh copy of the live database, taken before and, if they differ, after. Only
+a match is a proof. It tries up to five times, ten seconds apart (the copy
+runs a second or so behind the app), and then the unit fails. A proof is recorded as
+its time in `/var/lib/keisi-backup-check/<app>`, which only root can write; a
+failure leaves the last one there.
+
+```
+$ sudo keisi-backup-check            # run every check now; or: sudo keisi-backup-check purse
+purse: ok, the off-site copy restores and matches
+```
+
+It exits non-zero if any of them failed, and says why.
+
+- **`maxAgeHours`**: a proof older than this counts for nothing. One failed
+  check changes nothing yet; a day of them does. So replication that stops is
+  in the failed unit within 7 hours, and in `backup <app>` and the deploys
+  after `maxAgeHours` at most.
+- **`requireForDeploy`**: `keisi-deploy` refuses the app (74) unless the last
+  proof is recent enough. When it is not, it runs the check once itself and
+  looks again (for at most five minutes), so an app is not held up only
+  because the box was off, or the option is new. An app that has no database
+  yet and was never proven deploys.
+- **keisi-hub** asks `backup <app>` and gets the same verdict. After turning
+  the option on, run `sudo keisi-backup-check` once: until the first check it
+  is `bad never`.
+- **Who reads what.** The live database is read as the app's own data user
+  (`apps`, or `app-<app>`), never as root and never written. The restore runs
+  as `keisi-backup-check`, a user of its own, because an app could look into a
+  process of its own user and find the bucket's credentials. Both copies are
+  on disk in directories only those users can open, and are removed whatever
+  happens; the check needs about twice the database's size in `/var/lib`.
+- **What it cannot do.** An app that writes several times a second without a
+  pause may never match. A `dir` entry of Litestream's is not enough, the
+  database needs a `path` of its own. PostgreSQL has its own check (below).
+
+A box that sets nothing here has none of this.
+
 ## PostgreSQL (opt-in, per app)
 
 SQLite stays the default. An app that has outgrown it is listed, and the box
@@ -1180,8 +1274,8 @@ PostgreSQL apps can share a box.
 into `/var/lib/apps/<app>/backups/<app>-<ts>.dump` (owned by the app's user,
 0600, written as that user like the SQLite snapshot), pruned like the SQLite
 ones. It logs in as the app's own role through the peer map, not as the
-superuser. A failed dump is a loud warning, not a failed deploy — the same contract
-as the SQLite snapshot.
+superuser. Without a dump there is no deploy (74), as with the SQLite
+snapshot, nor when PostgreSQL does not answer.
 
 ### Backups (`services.keisi.postgres.backup`)
 

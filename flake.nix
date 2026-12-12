@@ -56,13 +56,15 @@
       # restricted clients, Mailpit) and of keisi.stagingCopy, and
       # keisi.stagingCopy's refusal to evaluate on a production box (evaluation
       # only), and of services.keisi.postgres with keisi-deploy's pre-swap
-      # pg_dump, of RustFS, and of services.keisi.perAppUsers (per-app-users:
+      # pg_dump, of services.keisi.backupCheck and keisi-deploy's refusal to
+      # deploy without a backup, of RustFS, and of services.keisi.perAppUsers (per-app-users:
       # the switch there and back, what each app can reach, deploys,
       # Litestream as a data writer).
       #
       # With services.keisi.perAppUsers off (the default), as keisi-ship,
       # keisi-ship-hub, keisi-hub, egress, staging-access, keisi-stage,
-      # postgres and rustfs run; with it on, as egress-per-app-users,
+      # postgres, backup-check and rustfs run; with it on, as
+      # egress-per-app-users, backup-check-per-app-users,
       # keisi-ship-hub-per-app-users, keisi-stage-per-app-users,
       # postgres-per-app-users and rustfs-per-app-users run, and
       # per-app-users-guard checks the option's refusals (evaluation only).
@@ -88,6 +90,10 @@
         keisi-stage-guard = import ./tests/keisi-stage-guard.nix { inherit pkgs self sops-nix nixpkgs; };
         postgres = import ./tests/postgres.nix { inherit pkgs self sops-nix; };
         postgres-per-app-users = import ./tests/postgres.nix { inherit pkgs self sops-nix; perAppUsers = true; };
+        # No deploy without a backup: services.keisi.backupCheck with a real
+        # Litestream and bucket, keisi-deploy's refusals, the way past them.
+        backup-check = import ./tests/backup-check.nix { inherit pkgs self sops-nix; };
+        backup-check-per-app-users = import ./tests/backup-check.nix { inherit pkgs self sops-nix; perAppUsers = true; };
         rustfs = import ./tests/rustfs.nix { inherit pkgs self sops-nix; };
         rustfs-per-app-users = import ./tests/rustfs.nix { inherit pkgs self sops-nix; perAppUsers = true; };
         per-app-users = import ./tests/per-app-users.nix { inherit pkgs self sops-nix; };
