@@ -640,9 +640,6 @@ type verdict struct {
 	NoSummary string
 	// Unseen are the files whose whole content the reviewers did not get.
 	Unseen []string
-	// Compared: the hub sent the build that runs on the automatic target,
-	// so the binary can be compared with it.
-	Compared bool
 }
 
 // notReviewed words a run that gave no answer.
@@ -691,14 +688,7 @@ func (s *Server) verdictOf(m *reviewMeta) *verdict { return s.verdictWhile(m, s.
 // verdictWhile is verdictOf for somebody who knows whether the reviewers are
 // still at it (active).
 func (s *Server) verdictWhile(m *reviewMeta, active bool) *verdict {
-	v := &verdict{Compared: true}
-	if m.Kind == reviewCandidate {
-		if v.Compared = m.HomeSent; !v.Compared {
-			v.Flags = append(v.Flags, flagRow{Look: true, rank: 1, Title: "This build wasn't sent to " + m.Home + " by the hub, so it can't be compared",
-				Why: "It was shipped there another way (with keisi-ship, usually). GitHub's build of the same commit is what would be shipped.", By: "keisi-hub"})
-		}
-	}
-
+	v := &verdict{}
 	if m.Kind == reviewTag && !s.triesBuilds(m.Target) {
 		s.tagFlags(v, m)
 	}

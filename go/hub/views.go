@@ -244,8 +244,6 @@ type approveView struct {
 	// whether some are still being written.
 	Flags, Missing int
 	Running        bool
-	// NotCompared: the hub did not send this build to the automatic target.
-	NotCompared bool
 	// Back: this goes back to an earlier release. Tagged: Tag is a git tag.
 	Back, Tagged bool
 	// Over: superseded, or not shipped this way any more. Shipped: done.

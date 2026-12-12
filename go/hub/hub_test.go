@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -1074,6 +1075,33 @@ func TestSSHArguments(t *testing.T) {
 		out.String() != "auto demo "+req.SHA256+" "+req.Commit+" "+req.Tag+" "+req.Expect+"\nbinary\n" {
 		t.Fatalf("%d %v %q", code, err, out.String())
 	}
+	// The requests without input: one argument, and the server's status kept
+	// apart from ssh's.
+	asks := map[string]func() ([]byte, error){
+		"live":   func() ([]byte, error) { return r.Live(t.Context(), "box", "demo") },
+		"build":  func() ([]byte, error) { return r.Build(t.Context(), "box", "demo") },
+		"backup": func() ([]byte, error) { return r.Backup(t.Context(), "box", "demo") },
+	}
+	for verb, ask := range asks {
+		if b, err := ask(); err != nil || string(b) != verb+" demo\n" {
+			t.Errorf("%s: %q %v", verb, b, err)
+		}
+	}
+	ssh := r.SSH
+	for status, want := range map[string]error{"2": ErrOldServer, "1": ErrRemote, "255": ErrRemote} {
+		r.SSH = filepath.Join(t.TempDir(), "ssh")
+		os.WriteFile(r.SSH, []byte("#!/bin/sh\necho keisi-build demo none\nexit "+status+"\n"), 0o700)
+		for verb, ask := range asks {
+			want := want
+			if verb == "live" {
+				want = ErrRemote
+			}
+			if b, err := ask(); !errors.Is(err, want) || b != nil {
+				t.Errorf("%s, exit %s: %q %v", verb, status, b, err)
+			}
+		}
+	}
+	r.SSH = ssh
 	other := req
 	other.App = "other"
 	for name, f := range map[string]func() (int, error){

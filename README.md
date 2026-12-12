@@ -395,12 +395,16 @@ two after its build has finished.
   is live before it does anything else.
 - **Production is offered exactly one thing**: the build that is live on the
   staging box now, if production runs something older. The server side of the
-  hub decides that; the browser only names the app and the server. At
-  approval the staging box is asked once more, and GitHub's build must have
-  the SHA-256 of the binary the hub sent there, or nothing can be approved.
-  (A build that reached the staging box with keisi-ship can be shipped too;
-  the page then says that it can't be compared.) As soon as the staging box
-  gets a newer build, the review is out of date and can't be approved.
+  hub decides that; the browser only names the app and the server. Before an
+  approval the staging box is asked for the SHA-256 of the binary it runs
+  (`build <app>`), and GitHub's build must be that very binary, or nothing is
+  prepared: the same commit can be built twice, and only one of the two was
+  tried. What the hub knows it sent there must agree too, and the box is
+  asked once more after the touch. So a box that can't be reached, can't say
+  what it runs, or is from before that request ships nothing to production;
+  the page says which it is and what to do. It doesn't matter who shipped
+  the build to the staging box. As soon as the box gets a newer build, the
+  review is out of date and can't be approved.
 - The review is made in the background: its fixed checks, the AI reviewers,
   and one notification when they are done, or after 20 minutes without them
   ("waitlist is ready for production: 2 flags"; never a word of a repo or a

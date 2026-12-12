@@ -21,6 +21,10 @@ import (
 type Remote interface {
 	// Live asks `live <app>` and returns the reply (stdout), unparsed.
 	Live(ctx context.Context, target, app string) ([]byte, error)
+	// Build asks `build <app>` and Backup `backup <app>`, as Live does; a
+	// server from before these requests is ErrOldServer.
+	Build(ctx context.Context, target, app string) ([]byte, error)
+	Backup(ctx context.Context, target, app string) ([]byte, error)
 	// Nonce asks `nonce <app>`. It returns the reply (stdout), what the
 	// server wrote to stderr, and ssh's exit status (255: ssh's own
 	// failure); err only when ssh could not be run or did not finish.
@@ -57,6 +61,10 @@ func (r AutoRequest) Line() (string, error) {
 // ErrRemote is a server that could not be asked at all (ssh failed to
 // start, timed out, or exited non-zero for `live`).
 var ErrRemote = errors.New("the server could not be reached")
+
+// ErrOldServer is a server that refused a read-only request (exit 2): its
+// keisi-receive-hub is from before there was one.
+var ErrOldServer = errors.New("the server does not know this request")
 
 // SSHRemote runs ssh as keisi-ship does, with the shiphub key and a fixed
 // known_hosts file per target, an empty environment and no configuration
@@ -119,51 +127,68 @@ func (r *SSHRemote) command(ctx context.Context, target, line string) (*exec.Cmd
 	return cmd, nil
 }
 
-// Live implements Remote.
-func (r *SSHRemote) Live(ctx context.Context, target, app string) ([]byte, error) {
-	if _, err := ParseAppName(app); err != nil {
-		return nil, err
-	}
-	ctx, cancel := context.WithTimeout(ctx, LiveTimeout)
-	defer cancel()
-	cmd, err := r.command(ctx, target, "live "+app)
-	if err != nil {
-		return nil, err
-	}
-	var stdout, stderr capped
-	stdout.max, stderr.max = 4096, 4096
-	cmd.Stdin = nil // /dev/null
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, ErrRemote
-	}
-	return stdout.Bytes(), nil
-}
-
-// Nonce implements Remote.
-func (r *SSHRemote) Nonce(ctx context.Context, target, app string) ([]byte, []byte, int, error) {
+// ask sends a request without input and returns what the server answered, at
+// most 4 KiB of each stream, and its exit status (255: ssh's own failure).
+func (r *SSHRemote) ask(ctx context.Context, target, verb, app string) (stdout, stderr []byte, status int, err error) {
 	if _, err := ParseAppName(app); err != nil {
 		return nil, nil, -1, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, LiveTimeout)
 	defer cancel()
-	cmd, err := r.command(ctx, target, "nonce "+app)
+	cmd, err := r.command(ctx, target, verb+" "+app)
 	if err != nil {
 		return nil, nil, -1, err
 	}
-	var stdout, stderr capped
-	stdout.max, stderr.max = 4096, 4096
+	out, msg := capped{max: 4096}, capped{max: 4096}
 	cmd.Stdin = nil // /dev/null
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	cmd.Stdout, cmd.Stderr = &out, &msg
 	err = cmd.Run()
 	var ee *exec.ExitError
 	switch {
 	case err == nil:
-		return stdout.Bytes(), stderr.Bytes(), 0, nil
+		return out.Bytes(), msg.Bytes(), 0, nil
 	case errors.As(err, &ee) && ee.Exited():
-		return stdout.Bytes(), stderr.Bytes(), ee.ExitCode(), nil
+		return out.Bytes(), msg.Bytes(), ee.ExitCode(), nil
 	}
 	return nil, nil, -1, ErrRemote
+}
+
+// Live implements Remote.
+func (r *SSHRemote) Live(ctx context.Context, target, app string) ([]byte, error) {
+	reply, _, status, err := r.ask(ctx, target, "live", app)
+	if err == nil && status != 0 {
+		return nil, ErrRemote
+	}
+	return reply, err
+}
+
+// askNew asks one of the requests that an older server refuses.
+func (r *SSHRemote) askNew(ctx context.Context, target, verb, app string) ([]byte, error) {
+	reply, _, status, err := r.ask(ctx, target, verb, app)
+	switch {
+	case err != nil:
+		return nil, err
+	case status == 2:
+		return nil, ErrOldServer
+	case status != 0:
+		return nil, ErrRemote
+	}
+	return reply, nil
+}
+
+// Build implements Remote.
+func (r *SSHRemote) Build(ctx context.Context, target, app string) ([]byte, error) {
+	return r.askNew(ctx, target, "build", app)
+}
+
+// Backup implements Remote.
+func (r *SSHRemote) Backup(ctx context.Context, target, app string) ([]byte, error) {
+	return r.askNew(ctx, target, "backup", app)
+}
+
+// Nonce implements Remote.
+func (r *SSHRemote) Nonce(ctx context.Context, target, app string) ([]byte, []byte, int, error) {
+	return r.ask(ctx, target, "nonce", app)
 }
 
 // Deploy implements Remote.
@@ -237,6 +262,46 @@ func askLive(ctx context.Context, rm Remote, target, app string) (review.LiveSta
 		return review.LiveState{}, err
 	}
 	return review.ParseLive(app, reply)
+}
+
+// errBadReply is an answer that is not exactly one of those a request has.
+var errBadReply = errors.New("the server gave an unexpected answer")
+
+var buildReplyRe = regexp.MustCompile(`^keisi-build ([a-z][a-z0-9-]{0,31}) (?:none|unknown|([0-9a-f]{40}) ([v0-9.]{1,20}) ([0-9TZ:-]{20}) ([0-9a-f]{64}))\n$`)
+
+// parseBuild checks the reply to `build <app>` as strictly as ParseLive does
+// that to `live`: exactly one of
+//
+//	keisi-build <app> <commit> <tag> <when> <sha256>
+//	keisi-build <app> none
+//	keisi-build <app> unknown
+//
+// sha is the SHA-256 of the binary that is installed there; "" for the last
+// two.
+func parseBuild(app string, reply []byte) (l review.LiveState, sha string, err error) {
+	m := buildReplyRe.FindStringSubmatch(string(reply))
+	switch {
+	case m == nil || m[1] != app:
+		return review.LiveState{}, "", errBadReply
+	case m[2] == "" && strings.HasSuffix(string(reply), " none\n"):
+		return review.LiveState{Kind: review.LiveNone}, "", nil
+	case m[2] == "":
+		return review.LiveState{Kind: review.LiveUnknown}, "", nil
+	}
+	l = review.LiveState{Kind: review.LiveCommit, Commit: m[2], Tag: m[3], When: m[4]}
+	if l.Validate() != nil {
+		return review.LiveState{}, "", errBadReply
+	}
+	return l, m[5], nil
+}
+
+// askBuild asks a target exactly which binary it runs for app.
+func askBuild(ctx context.Context, rm Remote, target, app string) (review.LiveState, string, error) {
+	reply, err := rm.Build(ctx, target, app)
+	if err != nil {
+		return review.LiveState{}, "", err
+	}
+	return parseBuild(app, reply)
 }
 
 // nonceError is a target that gave no nonce: Code is "nonce-busy" (it

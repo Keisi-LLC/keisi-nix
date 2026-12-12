@@ -68,6 +68,17 @@ type fakeRemote struct {
 	afterDeploy func()
 	// when is the time of each live record, "app target"; none: an old one.
 	when map[string]string
+	// sha is the installed binary of each, as `build` says it; build, if it
+	// has the target, replaces the answer (buildErr: it fails).
+	sha      map[string]string
+	build    map[string]string
+	buildErr error
+	// backup is the answer to `backup`, "app target"; none: "off".
+	// backupErr, if it has the target, is instead of one.
+	backup    map[string]string
+	backupErr map[string]error
+	// binary is what GitHub's build of a commit holds now.
+	binary func(commit string) string
 	// autos are the automatic requests ("<target> <line>"), and autoExit,
 	// if set, what they end with; autoVerified: after the upload was
 	// checked. autoErr cuts the connection instead.
@@ -98,6 +109,41 @@ func (f *fakeRemote) Live(ctx context.Context, target, app string) ([]byte, erro
 	return []byte("keisi-live " + app + " " + st + " " + when + "\n"), nil
 }
 
+func (f *fakeRemote) Build(ctx context.Context, target, app string) ([]byte, error) {
+	f.mu.Lock()
+	b, replaced, err := f.build[target], f.build[target] != "", f.buildErr
+	sha := f.sha[app+" "+target]
+	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if replaced {
+		return []byte(b), nil
+	}
+	l, err := f.Live(ctx, target, app)
+	line := strings.Replace(strings.TrimSuffix(string(l), "\n"), "keisi-live", "keisi-build", 1)
+	if len(strings.Fields(line)) > 3 {
+		line += " " + sha
+	}
+	return []byte(line + "\n"), err
+}
+
+func (f *fakeRemote) Backup(ctx context.Context, target, app string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.down[target] {
+		return nil, ErrRemote
+	}
+	if err := f.backupErr[target]; err != nil {
+		return nil, err
+	}
+	b := f.backup[app+" "+target]
+	if b == "" {
+		b = "off"
+	}
+	return []byte("keisi-backup " + app + " " + b + "\n"), nil
+}
+
 func (f *fakeRemote) Nonce(ctx context.Context, target, app string) ([]byte, []byte, int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -116,8 +162,14 @@ func (f *fakeRemote) Nonce(ctx context.Context, target, app string) ([]byte, []b
 	return []byte("keisi-nonce " + app + " " + n + "\n"), nil, 0, nil
 }
 
+// setLive: GitHub's build of commit, as it is now, went live on target.
 func (f *fakeRemote) setLive(app, target, commit, tag string) {
+	f.setBuild(app, target, commit, tag, f.binary(commit))
+}
+
+func (f *fakeRemote) setBuild(app, target, commit, tag, sha string) {
 	f.mu.Lock()
+	f.sha[app+" "+target] = sha
 	f.live[app+" "+target] = commit + " " + tag
 	if f.when == nil {
 		f.when = map[string]string{}
@@ -163,7 +215,7 @@ func (f *fakeRemote) DeployAutomatic(ctx context.Context, target string, req Aut
 		return 97, nil
 	}
 	fmt.Fprintln(out, "keisi-ship: upload verified; deploying")
-	f.setLive(req.App, target, req.Commit, req.Tag)
+	f.setBuild(req.App, target, req.Commit, req.Tag, req.SHA256)
 	if f.afterDeploy != nil {
 		f.afterDeploy()
 	}
@@ -220,7 +272,7 @@ func (f *fakeRemote) Deploy(ctx context.Context, target, line string, bin io.Rea
 	}
 	fmt.Fprintln(out, "keisi-ship: upload verified; deploying")
 	fmt.Fprintf(out, "keisi-deploy: \x1b[31mdeployed\x1b[0m <b>%s</b>\n", req.App)
-	f.setLive(req.App, target, req.Commit, req.Tag)
+	f.setBuild(req.App, target, req.Commit, req.Tag, req.SHA256)
 	fmt.Fprintf(out, "keisi-ship: recorded %s %s as live for %s\n", req.Commit, req.Tag, req.App)
 	if f.afterDeploy != nil {
 		f.afterDeploy()
@@ -308,7 +360,7 @@ func newEnvWith(t *testing.T, change func(e *env)) *env {
 		t.Fatal(err)
 	}
 	e.rm = &fakeRemote{clk: e.clk, keys: keys, live: map[string]string{testApp + " " + testTarget: fakegithub.Base + " " + fakegithub.BaseTag}, down: map[string]bool{},
-		nonces: map[string]time.Time{}}
+		nonces: map[string]time.Time{}, sha: map[string]string{}, binary: e.gh.BinarySHA256}
 	e.cfg = testConfig(filepath.Join(dir, "state"), keysFile)
 	e.deps = Deps{GitHub: ghc, Remote: e.rm, Now: e.clk.now, PushAnyEndpoint: true, Logf: e.logs.logf}
 	if change != nil {

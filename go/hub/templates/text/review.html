@@ -37,7 +37,7 @@
 {{if .Home}}<section class="card">
 <h2>On {{.Home}}</h2>
 <div class="fact"><span>Runs this build</span><span>since {{.HomeSince}}</span></div>
-<div class="fact"><span>Health check</span>{{if $v.Compared}}<span class="good">Passed</span>{{else}}<span class="look">Not seen by the hub</span>{{end}}</div>
+<div class="fact"><span>Health check</span><span class="good">Passed</span></div>
 </section>{{end}}
 {{if .Open}}<a class="btn big{{if .Reload}} secondary{{end}}" href="/review/{{.ID}}/approve">{{.Ship}}</a>
 <p class="mute mid">Then touch your security key, or hold it to your phone.</p>{{end}}

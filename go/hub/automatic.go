@@ -651,8 +651,7 @@ func (s *Server) autoSettle(ctx context.Context, a *autoApp, st *autoState) bool
 
 // jobWentLive corrects the record of an automatic job whose end the hub did
 // not see: the server had its whole binary, and recorded its commit as live
-// while the job was running. Anything else leaves the record as it is, and
-// the build then counts as one the hub did not send (sentBuild).
+// while the job was running. Anything else leaves the record as it is.
 func (s *Server) jobWentLive(id, when string) {
 	j, err := s.loadJob(id)
 	t, terr := time.Parse(time.RFC3339, when)

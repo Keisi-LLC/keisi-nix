@@ -349,7 +349,7 @@ func (s *Server) cleanup() {
 		case err == nil && !busy:
 			var p pendingApproval
 			perr := readJSONFile(s.pendingPath(id), maxSmallFile, &p)
-			if perr == nil && (p.Version != 1 || p.Review != id || p.Target != m.Target || p.App != m.App || p.Commit != m.Commit || p.Tag != m.Tag ||
+			if perr == nil && (p.Version != pendingVersion || p.Review != id || p.Target != m.Target || p.App != m.App || p.Commit != m.Commit || p.Tag != m.Tag ||
 				p.Expect != m.Base || !dlDirRe.MatchString(p.Dir) || p.statement().Validate() != nil) {
 				perr = errCorrupt
 			}

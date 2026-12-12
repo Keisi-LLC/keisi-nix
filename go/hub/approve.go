@@ -40,10 +40,11 @@ type pendingApproval struct {
 	Size       int64     `json:"size"`
 	ArtifactID int64     `json:"artifactId"`
 	RunID      int64     `json:"runId"`
-	// Uncompared: the hub did not send this build to the automatic target,
-	// so the binary could not be compared with what runs there.
-	Uncompared bool `json:"uncompared,omitempty"`
 }
+
+// pendingVersion: 2, since a candidate's binary is always compared with what
+// runs on the automatic target. What an older hub prepared is dropped.
+const pendingVersion = 2
 
 var dlDirRe = regexp.MustCompile(`^dl-[0-9a-f]{32}$`)
 
@@ -52,7 +53,7 @@ func (p *pendingApproval) statement() approve.Statement {
 }
 
 func (p *pendingApproval) check(lr *loadedReview) error {
-	if p.Version != 1 || p.Review != lr.meta.ID || p.Target != lr.rv.Target || p.App != lr.rv.App ||
+	if p.Version != pendingVersion || p.Review != lr.meta.ID || p.Target != lr.rv.Target || p.App != lr.rv.App ||
 		p.Commit != lr.rv.Commit || p.Tag != lr.rv.Tag || p.Expect != lr.rv.Base || !dlDirRe.MatchString(p.Dir) {
 		return errCorrupt
 	}
@@ -63,7 +64,7 @@ func (s *Server) pendingPath(id string) string { return filepath.Join(s.reviewDi
 
 // loadPending reads a review's prepared approval, if any. A damaged one is
 // reported and, if drop (POST paths only: a GET changes nothing), removed
-// with its download.
+// with its download; so is an older hub's.
 func (s *Server) loadPending(lr *loadedReview, drop bool) *pendingApproval {
 	var p pendingApproval
 	err := readJSONFile(s.pendingPath(lr.meta.ID), maxSmallFile, &p)
@@ -144,7 +145,7 @@ func (s *Server) getApprove(w http.ResponseWriter, r *http.Request, sess *sessio
 	v.BaseTag, err = safe.ParseTag(rv.BaseTag)
 	pe(err)
 	vd := s.verdictOf(lr.meta)
-	v.Flags, v.Missing, v.Running, v.NotCompared = len(vd.Flags), len(vd.Missing), vd.Running, !vd.Compared
+	v.Flags, v.Missing, v.Running = len(vd.Flags), len(vd.Missing), vd.Running
 	v.Back = lr.meta.Kind == reviewBack
 	v.Tagged = rv.Branch == ""
 	v.Shipped = s.reviewDeployed(lr.meta)
@@ -156,7 +157,6 @@ func (s *Server) getApprove(w http.ResponseWriter, r *http.Request, sess *sessio
 	}
 	if p := s.loadPending(lr, false); p != nil && p.NotAfter > s.now().Unix() && !v.Over {
 		v.HasPending = true
-		v.NotCompared = v.NotCompared || p.Uncompared
 		pv := pendingView{Size: p.Size, NotAfter: safe.At(time.Unix(p.NotAfter, 0)), NotAfterUnix: p.NotAfter, RequireUV: s.cfg.RequireUserVerification}
 		pv.SHA256, err = safe.ParseHash(p.SHA256)
 		pe(err)
@@ -194,7 +194,7 @@ func (s *Server) prepareRefused(w http.ResponseWriter, id, code, msg string) {
 // reviewed (RecheckBuild); the server must still say the reviewed base is
 // live; the build must still be the one on offer (stillOffered: what runs on
 // the automatic target now); the artifact is found, downloaded, hashed, and
-// compared with the binary the hub sent before; and LAST the server is asked
+// compared with the binary that runs there; and LAST the server is asked
 // for a nonce (so a refusal before it uses none up). Then the statement is
 // built with notafter = now + 600 and that nonce. The answer is what
 // navigator.credentials.get needs.
@@ -231,12 +231,6 @@ func (s *Server) postPrepare(w http.ResponseWriter, r *http.Request, sess *sessi
 	if !lr.meta.Superseded.IsZero() {
 		s.prepareRefused(w, id, "superseded", "Something newer was deployed since this review. Look at the dashboard for the current one.")
 		return
-	}
-	superseded := func() {
-		lr.meta.Superseded = s.now().UTC()
-		s.saveMeta(lr.meta)
-		s.stopRuns(id)
-		s.kickCandidates()
 	}
 	// A release that could not be shown in full was reviewed under
 	// allowLarge; if the configuration no longer allows that, it is not
@@ -283,18 +277,18 @@ func (s *Server) postPrepare(w http.ResponseWriter, r *http.Request, sess *sessi
 			now = live.Commit + " (" + live.Tag + ")"
 		}
 		if lr.meta.Kind != reviewTag {
-			superseded()
+			s.endReview(lr.meta)
 		}
 		s.prepareRefused(w, id, "stale", rv.Target+"'s record of what is live for "+rv.App+" changed since this review: it was "+
 			rv.Base+", it is now "+now+". Nothing was prepared. Start a new review against what is live now.")
 		return
 	}
-	sent, prob := s.stillOffered(ctx, lr.meta)
+	want, prob := s.stillOffered(ctx, lr.meta)
 	if prob != nil {
 		if prob.superseded {
-			superseded()
+			s.endReview(lr.meta)
 		}
-		s.prepareRefused(w, id, prob.code, prob.msg)
+		s.prepareRefused(w, id, prob.code, prob.msg+" Nothing was shipped.")
 		return
 	}
 	ref, err := s.rev.FindBuild(ctx, rv.App, rv.Build())
@@ -315,14 +309,15 @@ func (s *Server) postPrepare(w http.ResponseWriter, r *http.Request, sess *sessi
 		return
 	}
 	os.Remove(art.ZipPath)
-	if sent != "" && sent != art.SHA256 {
+	if art.SHA256 != want && lr.meta.Kind != reviewTag {
 		os.RemoveAll(dl)
-		where := "the one the hub sent to " + lr.meta.Home
+		where := "runs on " + lr.meta.Home
 		if lr.meta.Kind == reviewBack {
-			where = "the one that was live on " + rv.Target + " before"
+			where = "was live on " + rv.Target + " before"
 		}
-		s.prepareRefused(w, id, "mismatch", "GitHub's build of "+rv.Commit+" is not "+where+": it has SHA-256 "+art.SHA256+", not "+sent+
-			". Nothing was prepared. (Was the build run again? A new merge makes a build that can be shipped.)")
+		s.logf("keisi-hub: review %s: GitHub's build of %s has SHA-256 %s, not %s", id, rv.Commit, art.SHA256, want)
+		s.prepareRefused(w, id, "mismatch", "GitHub's build of this version is not the one that "+where+": it was probably built again. "+
+			"Nothing was shipped. The next merge makes a build that can be.")
 		return
 	}
 	nonce, err := askNonce(ctx, s.remote, rv.Target, rv.App)
@@ -340,9 +335,9 @@ func (s *Server) postPrepare(w http.ResponseWriter, r *http.Request, sess *sessi
 		return
 	}
 	p := &pendingApproval{
-		Version: 1, Review: id, Target: rv.Target, App: rv.App, SHA256: art.SHA256, Commit: rv.Commit, Tag: rv.Tag,
+		Version: pendingVersion, Review: id, Target: rv.Target, App: rv.App, SHA256: art.SHA256, Commit: rv.Commit, Tag: rv.Tag,
 		Expect: rv.Base, NotAfter: s.now().Add(ApprovalValidity).Unix(), Nonce: nonce, Created: s.now().UTC(), Dir: dlName,
-		Size: art.Size, ArtifactID: ref.ID, RunID: ref.RunID, Uncompared: lr.meta.Kind == reviewCandidate && sent == "",
+		Size: art.Size, ArtifactID: ref.ID, RunID: ref.RunID,
 	}
 	st := p.statement()
 	rep, err := s.prepareReply(p)
@@ -399,7 +394,8 @@ func (s *Server) prepareReply(p *pendingApproval) (prepareReply, error) {
 // postApprove takes the assertion for the review's prepared approval. The
 // approval is used up first (a failed verification burns it), then the
 // assertion is verified exactly as the server will (approve.VerifyRequest
-// with the same statement), and the deploy job starts.
+// with the same statement), the automatic target is asked once more if it
+// still runs that very binary, and the deploy job starts.
 func (s *Server) postApprove(w http.ResponseWriter, r *http.Request, sess *session) {
 	id, ok := pathID(r)
 	if !ok {
@@ -448,8 +444,8 @@ func (s *Server) postApprove(w http.ResponseWriter, r *http.Request, sess *sessi
 		return
 	}
 	// The build on offer or what is live changed since prepare, as far as the
-	// hub knows without asking again (every deploy of its own, and the last
-	// look at the servers). The target itself checks what it has live.
+	// hub knows without asking (the automatic target is asked below). The
+	// target itself checks what it has live.
 	if !lr.meta.Superseded.IsZero() || s.cellsMoved(lr.meta) {
 		burn("superseded", "Something newer was deployed while you were approving; the approval is used up. Look at the dashboard for the current review.")
 		return
@@ -469,6 +465,23 @@ func (s *Server) postApprove(w http.ResponseWriter, r *http.Request, sess *sessi
 	if back, err := approve.ParseRequest(line); err != nil || back.Line() != line {
 		burn("malformed", "The deploy request does not check ("+fmt.Sprint(err)+"); nothing was sent.")
 		return
+	}
+	// Between prepare and the touch somebody may have shipped something else
+	// to the automatic target. (The touch counts even if the phone has gone.)
+	if lr.meta.Kind == reviewCandidate {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*LiveTimeout)
+		sha, prob := s.stillOffered(ctx, lr.meta)
+		cancel()
+		if prob == nil && sha != p.SHA256 {
+			prob = &offerProblem{code: "mismatch", msg: lr.meta.Home + " runs another build of this version now."}
+		}
+		if prob != nil {
+			if prob.superseded {
+				s.endReview(lr.meta)
+			}
+			burn(prob.code, prob.msg+" Nothing was shipped, and the approval is used up.")
+			return
+		}
 	}
 	jobID, err := s.startJob(lr, p, key.Name, line)
 	if err != nil {

@@ -357,9 +357,8 @@ func TestAutomaticUnknownOutcome(t *testing.T) {
 		t.Fatalf("%+v", j)
 	}
 	// It counts as sent by the hub.
-	m, err := e.s.loadMeta(e.look())
-	if err != nil || !m.HomeSent {
-		t.Fatalf("%+v %v", m, err)
+	if sha, ok := e.s.sentBuild(testApp, home, fakegithub.Release, e.rm.when[testApp+" "+home]); !ok || sha != e.gh.BinarySHA256(fakegithub.Release) {
+		t.Fatal(sha, ok)
 	}
 
 	// It had not: final, after long enough, and said.
