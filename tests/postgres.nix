@@ -252,14 +252,44 @@ pkgs.testers.runNixOSTest {
         assert box.succeed(f"stat -c '%U %a' {d}").strip() == f"{APP_USER} 600"
         box.succeed(f"pg_restore --list {d} | grep -q 'TABLE public boots'")
 
-    with subtest("keisi-deploy never writes the dump as root through the app's symlinks"):
+    def live():
+        return (box.succeed("readlink /opt/apps/kirkpatrick/current"), box.succeed("ls /opt/apps/kirkpatrick/releases"),
+                box.succeed("systemctl show -p MainPID --value app@kirkpatrick").strip())
+
+    with subtest("keisi-deploy never writes the dump as root through the app's symlinks; with no dump it refuses"):
         box.succeed("rm -rf /var/lib/apps/kirkpatrick/backups")
         box.succeed("mkdir -m 0700 /root/target && ln -s /root/target /var/lib/apps/kirkpatrick/backups")
+        before = live()
         status, out = box.execute("cp ${fakeApp} /root/kp.bin && keisi-deploy kirkpatrick /root/kp.bin 2>&1")
-        assert status == 0, out
-        assert "WARNING pg_dump of kirkpatrick failed" in out, out
+        assert status == 74 and "REFUSED, no backup: the pg_dump of kirkpatrick failed" in out, (status, out)
+        assert live() == before and state()["boots"] == 2, (before, live())
+        # One deploy past it, asked for by hand.
+        box.succeed("keisi-deploy-without-backup kirkpatrick")
+        status, out = box.execute("keisi-deploy kirkpatrick /root/kp.bin 2>&1")
+        assert status == 0 and "WARNING the pg_dump of kirkpatrick failed" in out, (status, out)
+        assert state()["boots"] == 3, state()
         box.succeed("test -z \"$(ls -A /root/target)\"")
         box.succeed("rm /var/lib/apps/kirkpatrick/backups")
+
+    with subtest("PostgreSQL does not answer: refused, unless the app's SQLite database was just backed up"):
+        # Its socket put aside: the running app keeps its connection.
+        box.succeed("mv /run/postgresql/.s.PGSQL.5432 /run/postgresql/away")
+        # `other` is not on PostgreSQL, but that cannot be told now.
+        box.succeed("cp ${fakeApp} /root/other.bin")
+        status, out = box.execute("keisi-deploy other /root/other.bin 2>&1")
+        assert status == 74 and "REFUSED, no backup: PostgreSQL did not answer" in out, (status, out)
+        box.succeed("test ! -e /opt/apps/other/current && test -z \"$(ls -A /opt/apps/other/releases)\"")
+        # With a SQLite database of its own it gets past the backups. (It is
+        # the PostgreSQL app, so it does not come up: 1.)
+        user = OTHER_USER or "apps"
+        box.succeed(f"install -d -o {user} -g {user} -m 0750 /var/lib/apps/other")
+        box.succeed(as_user(user, "sqlite3 /var/lib/apps/other/other.db 'create table t(x)'"))
+        status, out = box.execute("keisi-deploy other /root/other.bin 2>&1")
+        assert status == 1 and "PostgreSQL did not answer; other's SQLite database is backed up" in out, (status, out)
+        assert "current -> /opt/apps/other/releases/" in out, out
+        box.succeed("ls /var/lib/apps/other/backups/other-*.db")
+        box.succeed("systemctl stop app@other.service; rm -rf /opt/apps/other /var/lib/apps/other")
+        box.succeed("mv /run/postgresql/away /run/postgresql/.s.PGSQL.5432")
 
     with subtest("prunes to KEEP_RELEASES dumps"):
         for _ in range(3):

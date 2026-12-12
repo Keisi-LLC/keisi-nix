@@ -185,18 +185,18 @@ func (c *Client) HasToken(repo string) bool {
 }
 
 // target checks repo and rel and returns the request URL, the path for
-// errors and the token.
+// errors and the token. rel "" is the repository itself.
 func (c *Client) target(repo, rel string) (*url.URL, string, string, error) {
 	p := "repos/" + repo + "/" + rel
 	owner, name, ok := strings.Cut(repo, "/")
 	if !ok || !nameRE.MatchString(owner) || !nameRE.MatchString(name) || name == "." || name == ".." {
 		return nil, "", "", &Error{Kind: ErrUnexpected, Path: "repos/?", Detail: "bad repository name"}
 	}
-	if !pathRE.MatchString(rel) {
+	if rel != "" && !pathRE.MatchString(rel) {
 		return nil, "", "", &Error{Kind: ErrUnexpected, Path: "repos/" + repo + "/?", Detail: "bad request path"}
 	}
 	for _, seg := range strings.Split(strings.SplitN(rel, "?", 2)[0], "/") {
-		if seg == "" || seg == "." || seg == ".." {
+		if seg == "" && rel != "" || seg == "." || seg == ".." {
 			return nil, "", "", &Error{Kind: ErrUnexpected, Path: "repos/" + repo + "/?", Detail: "bad request path"}
 		}
 	}
@@ -206,7 +206,7 @@ func (c *Client) target(repo, rel string) (*url.URL, string, string, error) {
 	}
 	pathPart, query, _ := strings.Cut(rel, "?")
 	u := *c.base
-	u.Path = c.base.Path + "/repos/" + owner + "/" + name + "/" + pathPart
+	u.Path = strings.TrimSuffix(c.base.Path+"/repos/"+owner+"/"+name+"/"+pathPart, "/")
 	u.RawPath = ""
 	u.RawQuery = query
 	return &u, p, tok, nil

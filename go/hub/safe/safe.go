@@ -254,10 +254,32 @@ func (v Time) Seconds() string {
 	return v.t.Format("2006-01-02 15:04:05 UTC")
 }
 
+// Day is the day alone, without a year: "3 Dec".
+func (v Time) Day() string {
+	if v.t.IsZero() {
+		return "never"
+	}
+	return v.t.Format("2 Jan")
+}
+
+// Ago is roughly how long before now t was: "2 h ago".
+func Ago(t Time, now time.Time) Built {
+	switch d := now.Sub(t.t); {
+	case t.IsZero():
+		return Built{"never"}
+	case d < time.Hour:
+		return Built{"less than 1 h ago"}
+	case d < 48*time.Hour:
+		return Built{Num(int64(d/time.Hour)) + " h ago"}
+	default:
+		return Built{Num(int64(d/(24*time.Hour))) + " days ago"}
+	}
+}
+
 // Num formats an integer (for templates that want a string).
 func Num(n int64) string { return strconv.FormatInt(n, 10) }
 
-// Code is a fixed code word in an answer to a script ("rate", "unmarked"):
+// Code is a fixed code word in an answer to a script ("rate", "superseded"):
 // [a-z][a-z0-9-]{0,31}.
 type Code struct{ s string }
 

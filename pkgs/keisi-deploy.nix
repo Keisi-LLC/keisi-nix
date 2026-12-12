@@ -11,9 +11,12 @@
   # in from nixpkgs on every box, and with whatever version nixpkgs calls
   # default rather than the one the server runs.
 , postgresqlPackage ? null
+  # services.keisi.backupCheck: the apps whose off-site copy is checked, and
+  # which of them are deployed only while it is proven (requireForDeploy).
+, backupCheck ? { }
   # services.keisi.perAppUsers: each app's data work as its own user,
   # app-<app>, and only for the apps in `apps` (services.keisi.apps), the
-  # ones that have such a user. Off (the default): keisi-deploy.sh as it is.
+  # ones that have such a user. Off (the default): no edits to the script.
 , perAppUsers ? false
 , apps ? [ ]
 }:
@@ -84,16 +87,9 @@ let
             quiet chown -- "app-$app:app-$app" "$data" || true
           fi
         fi
-        # A data directory app@<app> has not taken over yet (it has not started
-        # since perAppUsers was turned on): app-<app> can open nothing in it, so
-        # there is no backup to take. Root looks at the entry itself only
-        # (stat, not following it); its parent is root's.
-        if [ -d "$data" ] && [ ! -L "$data" ] && [ "$(stat -c %U -- "$data")" != "app-$app" ]; then
-          say "WARNING $data is not app-$app's yet (app@$app has not started since perAppUsers was turned on): deploying WITHOUT a pre-swap backup; its start below takes the directory over"
-        fi
       '';
     }
-    { from = "as_apps "; to = "as_app "; times = 11; }
+    { from = "as_apps "; to = "as_app "; times = 15; }
     {
       from = ''
         # The dump runs as `apps`, logging in as the database's owning role through
@@ -117,7 +113,10 @@ let
         # not by the rest of the app's group (Caddy, services.keisi.dataWriters).
       '';
     }
-  ] (builtins.readFile ./keisi-deploy.sh);
+  ] script;
+
+  script = builtins.readFile ./keisi-deploy.sh;
+  required = lib.attrNames (lib.filterAttrs (_: c: c.requireForDeploy) backupCheck);
 in
 writeShellApplication {
   name = "keisi-deploy";
@@ -125,5 +124,9 @@ writeShellApplication {
   runtimeInputs = [ sqlite curl coreutils findutils util-linux systemd ]
     # psql + pg_dump for the pre-swap snapshot of a PostgreSQL app.
     ++ lib.optional (postgresqlPackage != null) postgresqlPackage;
-  text = if perAppUsers then perAppUsersText else builtins.readFile ./keisi-deploy.sh;
+  text = builtins.replaceStrings [ "@backupState@" ] [ ''
+    ${import ./keisi-backup-state.nix { inherit lib; } backupCheck}
+    # The apps with services.keisi.backupCheck.<app>.requireForDeploy.
+    declare -A backup_required=(${lib.concatMapStringsSep " " (app: "[${lib.escapeShellArg app}]=1") required})'' ]
+    (if perAppUsers then perAppUsersText else script);
 }

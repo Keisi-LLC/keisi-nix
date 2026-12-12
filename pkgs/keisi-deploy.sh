@@ -15,6 +15,18 @@
 # Mirrors the legacy deploy.sh guarantees: pre-swap online backup, atomic
 # symlink flip, health-gate over the socket, automatic rollback, prune.
 #
+# No deploy without a backup. It refuses, with nothing deployed and the old
+# version never stopped, when the app's data cannot be copied first (the
+# SQLite backup or the pg_dump fails, or whether there is a database cannot
+# be found out), and, for an app with services.keisi.backupCheck.<app>
+# .requireForDeploy, when its off-site copy is not proven to be good
+# (modules/backup-check.nix). An app with no database yet still deploys.
+# `sudo keisi-deploy-without-backup <app>` lets one deploy past.
+#
+#   exit 0    live and healthy
+#   exit 74   refused: no backup; nothing deployed, the old version never stopped
+#   exit 1    anything else; after the swap, the previous release is put back
+#
 # Finishes even if whoever started it goes away. keisi-ship runs it in its own
 # unit (`systemd-run --wait --pipe`), so a dropped ssh connection or a Ctrl-C
 # on the Mac leaves stdout/stderr pointing at a dead pipe, and a direct
@@ -53,11 +65,52 @@ sock="/run/apps/$app/app.sock"
 # This layout, releases/<YYYYmmdd-HHMMSS>/<app>, is what release_pat in
 # keisi-ship-state.sh matches (keisi-ship's live record): change both together.
 ts="$(date +%Y%m%d-%H%M%S)"
+# A name of its own, never that of a release made this same second: a refused
+# deploy removes its release again.
+while [ -e "$base/releases/$ts" ]; do
+  sleep 1
+  ts="$(date +%Y%m%d-%H%M%S)"
+done
 rel="$base/releases/$ts"
 say "installing $src as release $ts"
 quiet install -d "$rel"
 quiet install -m0755 "$src" "$rel/$app"
-rm -f "$src" || true
+
+@backupState@
+
+# keisi-deploy-without-backup (root, by hand) left a marker: one deploy of
+# this app, within the hour, may go ahead without a backup, and this is it.
+# The marker is taken away now, whether this deploy turns out to need it or
+# not, so it cannot be waiting for a later one nobody had in mind; of two
+# deploys at once only one can remove it. What can be backed up still is.
+without_backup=''
+marker="/run/keisi-deploy-without-backup/$app"
+if [ -e "$marker" ]; then
+  asked="$(stat -c %Y -- "$marker" 2>/dev/null || echo 0)"
+  age="$(($(date +%s) - asked))"
+  if ! quiet rm -- "$marker"; then
+    say "could not take $marker away, so it does not count"
+  elif [ "$age" -ge 0 ] && [ "$age" -le 3600 ]; then
+    without_backup=1
+    say "WARNING keisi-deploy-without-backup was run for $app: this one deploy goes ahead even without a backup (the next one will not)"
+  else
+    say "keisi-deploy-without-backup was run for $app more than an hour ago: it no longer counts"
+  fi
+fi
+
+# no_backup <why> <what to do>: refuse the deploy, before anything was
+# swapped; or, with the marker, warn and return. The binary at $src stays, so
+# that the same command can be run again.
+no_backup() {
+  if [ -n "$without_backup" ]; then
+    say "WARNING $1: deploying WITHOUT a backup, as asked with keisi-deploy-without-backup"
+    return 0
+  fi
+  quiet rm -rf -- "$rel" || true
+  say "REFUSED, no backup: $1. Nothing was deployed; the version that was live still is, and was not stopped."
+  say "To fix it: $2. Or, to deploy $app once without a backup: sudo keisi-deploy-without-backup $app, then deploy again within the hour."
+  exit 74
+}
 
 # as_apps <command…>: run it as the `apps` user, which owns everything under
 # /var/lib/apps. The app itself runs as `apps` and can put anything there —
@@ -68,24 +121,79 @@ as_apps() {
   setpriv --reuid=apps --regid=apps --clear-groups --inh-caps=-all -- "$@"
 }
 
+# Is there a SQLite database to back up? Anything by that name counts (a
+# dangling symlink, say: its backup then fails, below). And "no" must be an
+# answer, not a directory the app's user cannot open or write: that is how a
+# data directory looks that the app has not taken over, after
+# services.keisi.perAppUsers was turned on or off or data was put there by
+# hand. app@<app> takes it over when it starts, which it only does with a
+# release; this one cannot go live first, so without an older release it is
+# done by hand.
+db=''
+if as_apps test -e "$data/$app.db" || as_apps test -L "$data/$app.db"; then
+  db=1
+elif { [ -e "$data" ] || [ -L "$data" ]; } && ! { as_apps test -x "$data" && as_apps test -w "$data"; }; then
+  me="$(as_apps id -un)"
+  if [ -e "$base/current" ]; then
+    fix="start the app once, which makes $data its own (sudo systemctl restart app@$app), then deploy again"
+  else
+    fix="give it to the app's user (sudo chown -hR $me:$me $data), then deploy again"
+  fi
+  no_backup "$data is $(stat -c %U -- "$data" 2>/dev/null || echo "someone else")'s and $me cannot open it, so what is in it cannot be backed up" "$fix"
+fi
+
+# Is the off-site copy good? Asked before the snapshot, which should be as
+# close to the swap as possible. A proof can also be missing only because
+# nobody looked yet (the box was down, the check is new), so the check is run
+# once before refusing. It is given five minutes: one that takes longer
+# carries on by itself, and the next deploy finds its result.
+if [ -n "${backup_required[$app]-}" ]; then
+  if [ -n "$db" ]; then
+    backup_state "$app"
+    if [ "$backup" != ok ] && [ -z "$without_backup" ]; then
+      say "the off-site backup of $app is not proven (last: $backup_when); checking it now"
+      quiet timeout 300 systemctl start "keisi-backup-check-$app.service" || true
+      found=''
+      read -r _ found 2>/dev/null <"/run/keisi-backup-check/$app" || true
+      say "the check says: ${found:-nothing yet, it is still running or did not start}"
+      backup_state "$app"
+    fi
+    if [ "$backup" = ok ]; then
+      say "the off-site backup of $app was proven at $backup_when"
+    else
+      no_backup "the off-site backup of $app is not proven to be good (last: $backup_when; at most ${backup_max_age[$app]} hours ago is required)" \
+        "see what sudo keisi-backup-check $app says (is litestream.service running?), then deploy again"
+    fi
+  elif [ -e "$backup_dir/$app" ]; then
+    no_backup "$data/$app.db is not there, though its off-site backup was proven before" \
+      "find out where the database went, and restore it"
+  else
+    say "$app has no database yet, so there is no off-site backup to ask for"
+  fi
+fi
+
 # Pre-swap snapshot via the online backup API — NEVER cp a live SQLite file.
-if as_apps test -f "$data/$app.db"; then
+# It waits for an app that is writing just then, but not forever: what is at
+# that name is the app's to choose.
+snapshot=''
+if [ -n "$db" ]; then
   say "backing up $data/$app.db"
   if quiet as_apps mkdir -p "$data/backups" &&
-    quiet as_apps sqlite3 "$data/$app.db" ".backup '$data/backups/$app-$ts.db'"; then
+    quiet as_apps timeout -k 10 900 sqlite3 -cmd '.timeout 30000' "$data/$app.db" ".backup '$data/backups/$app-$ts.db'"; then
+    snapshot=1
     # Prune only after a good backup, so failures never rotate out good ones.
     # shellcheck disable=SC2016 # expanded by the inner shell
     as_apps "$BASH" -c 'ls -1t "$1"/*.db 2>/dev/null | tail -n +"$2" | xargs -r rm -f' \
       prune "$data/backups" "$((keep + 1))" || true
   else
     as_apps rm -f "$data/backups/$app-$ts.db" || true
-    say "WARNING backup failed (partial file removed, older backups kept); continuing"
+    no_backup "the backup of $data/$app.db failed (what it said is above; older backups are kept)" \
+      "if it says the database is locked, deploy again; otherwise free some disk space, or repair $data/backups or the database, whichever it names"
   fi
 fi
 
-# The same pre-swap snapshot for an app whose database is PostgreSQL. Without
-# this branch such an app has no <app>.db, so the block above skips it and it
-# deploys with no snapshot at all — and nothing says so.
+# The same pre-swap snapshot for an app whose database is PostgreSQL: such an
+# app has no <app>.db, so the block above skips it.
 #
 # A database named after the app is the box contract (services.keisi.postgres
 # .databases). pg_dump's custom format is consistent while the app is writing
@@ -129,15 +237,24 @@ if command -v pg_dump >/dev/null 2>&1; then
           prune "$data/backups" "$((keep + 1))" || true
       else
         as_apps rm -f "$dump.partial" || true
-        say "WARNING pg_dump of $app failed — deploying WITHOUT a pre-swap snapshot (older dumps kept)"
+        no_backup "the pg_dump of $app failed (what it said is above; older dumps are kept)" \
+          "free some disk space, or repair $data/backups or the database, whichever it names"
       fi
     fi
+  elif [ -n "$snapshot" ]; then
+    # An app keeps its data in one of the two (the box contract), and this
+    # one's SQLite database was just copied.
+    say "PostgreSQL did not answer; $app's SQLite database is backed up, so going on"
   else
     # PostgreSQL is installed but did not answer, so whether this app has a
-    # database is unknown. Say so: staying quiet here is the silent gap.
-    say "WARNING could not ask PostgreSQL whether $app has a database — no pre-swap snapshot taken"
+    # database is unknown.
+    no_backup "PostgreSQL did not answer, so whether $app has a database there to back up is unknown" \
+      "get PostgreSQL running (systemctl status postgresql), then deploy again"
   fi
 fi
+
+# From here on this deploy happens.
+rm -f "$src" || true
 
 prev="$(readlink "$base/current" 2>/dev/null || true)"
 quiet ln -sfn "$rel/$app" "$base/current"

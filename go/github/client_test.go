@@ -192,7 +192,7 @@ func TestBadPaths(t *testing.T) {
 		{"Keisi-LLC/HaH", "../../x"}, {"Keisi-LLC/HaH", "a/../b"}, {"Keisi-LLC/HaH", "a//b"},
 		{"Keisi-LLC/HaH", "a b"}, {"Keisi-LLC/HaH", "a#b"}, {"Keisi-LLC/HaH", "a%2fb"},
 		{"Keisi-LLC", "x"}, {"Keisi-LLC/..", "x"}, {"Keisi LLC/x", "x"}, {"Keisi-LLC/x/y", "z"},
-		{"Keisi-LLC/HaH", ""}, {"Keisi-LLC/HaH", "/x"},
+		{"Keisi-LLC", ""}, {"Keisi-LLC/..", ""}, {"Keisi-LLC/HaH", "/x"}, {"Keisi-LLC/HaH", "/"}, {"Keisi-LLC/HaH", "?a=b"}, {"Keisi-LLC/HaH", "x/"},
 	} {
 		if _, err := c.Get(context.Background(), tc.repo, tc.rel, "", 10); !errors.Is(err, ErrUnexpected) {
 			t.Errorf("%q %q: %v", tc.repo, tc.rel, err)
@@ -200,6 +200,11 @@ func TestBadPaths(t *testing.T) {
 	}
 	if n := len(ra.all()); n != 0 {
 		t.Errorf("%d requests sent for bad paths", n)
+	}
+	// "" is the repository itself.
+	c.Get(context.Background(), "Keisi-LLC/HaH", "", "", 10)
+	if n := ra.all(); len(n) != 1 || n[0].uri != "/repos/Keisi-LLC/HaH" {
+		t.Errorf("%+v", n)
 	}
 }
 

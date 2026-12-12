@@ -8,9 +8,16 @@
 //   - script pages (login, enroll, dashboard, approve) load one static
 //     script from the hub and show only values of package safe's types,
 //     numbers, booleans and times: never repo text or a server's output;
-//   - text pages (review, files, jobs, history, refusals) show repo text
-//     and server output, escaped by html/template, and carry no script: their
-//     Content-Security-Policy forbids any.
+//   - text pages (review, files, jobs, history, refusals) show repo text,
+//     AI reviewers' text and server output, escaped by html/template, and
+//     carry no script: their Content-Security-Policy forbids any.
+//
+// An app ships one of two ways. By tag: the operator opens a review of a tag
+// for a server and approves it with a key. Or by its default branch
+// (AppConfig.Automatic): every build of it goes to one staging server without
+// an approval (automatic.go), and what runs there can be approved for the
+// others (candidates.go). Every review is looked at by fixed checks and, if
+// there are any, AI reviewers (opinions.go).
 //
 // Every page but /login, /enroll, /healthz and the static files needs a
 // session, which starts with a WebAuthn login by an enrolled key. Every POST
@@ -30,6 +37,7 @@ import (
 	"sync"
 	"time"
 
+	"keisi.dev/keisi-nix/go/aireview/client"
 	"keisi.dev/keisi-nix/go/approve"
 	"keisi.dev/keisi-nix/go/hub/webpush"
 	"keisi.dev/keisi-nix/go/review"
@@ -40,6 +48,8 @@ import (
 type Deps struct {
 	GitHub review.GitHub
 	Remote Remote
+	// Reviewers is keisi-hub-review (nil: no AI reviewers).
+	Reviewers client.Service
 	// Now is the clock (nil: time.Now).
 	Now func() time.Time
 	// PushClient sends Web Push requests (nil: webpush.DefaultClient()).
@@ -87,6 +97,23 @@ type Server struct {
 	jobsCtx    context.Context
 	jobsCancel context.CancelFunc
 	jobsWG     sync.WaitGroup
+	closing    bool // Shutdown has begun: no new job, no new background run
+
+	// Automatic deploys (automatic.go), one per automatic app; what the
+	// other targets are offered (candidates.go).
+	auto  map[string]*autoApp
+	cands candidates
+
+	// Background checks and AI runs (opinions.go). heavy is held by whatever
+	// keeps a whole review in memory outside a request, one at a time: a
+	// review can take 300 MiB (modules/hub.nix, MemoryMax).
+	reviewers client.Service
+	bgCtx     context.Context
+	bgCancel  context.CancelFunc
+	bgWG      sync.WaitGroup
+	runs      map[string]context.CancelFunc // review id -> its runs
+	asking    chan struct{}
+	heavy     sync.Mutex
 
 	dash *dashboard
 }
@@ -112,6 +139,10 @@ func New(cfg *Config, d Deps) (*Server, error) {
 		pushAnyEnd:  d.PushAnyEndpoint,
 		reviewLocks: map[string]*sync.Mutex{},
 		running:     map[string]string{},
+		reviewers:   d.Reviewers,
+		runs:        map[string]context.CancelFunc{},
+		asking:      make(chan struct{}, askReviews),
+		cands:       candidates{m: map[string]candidate{}, kick: make(chan struct{}, 1)},
 		logins:      newLoginStore(),
 		beginRL:     newLimiter(beginPerMinute, time.Minute, limiterClients),
 		enrollRL:    newLimiter(enrollPerMinute, time.Minute, limiterClients),
@@ -141,7 +172,7 @@ func New(cfg *Config, d Deps) (*Server, error) {
 	if s.rev, err = review.New(d.GitHub, rc, review.Options{}); err != nil {
 		return nil, err
 	}
-	for _, sub := range []string{"", "reviews", "jobs", "push"} {
+	for _, sub := range []string{"", "reviews", "jobs", "push", "automatic"} {
 		if err := mkdirs(filepath.Join(s.dir, sub)); err != nil {
 			return nil, fmt.Errorf("hub: state directory: %w", err)
 		}
@@ -159,7 +190,11 @@ func New(cfg *Config, d Deps) (*Server, error) {
 	s.push = &webpush.Sender{Key: s.vapid, Subject: cfg.Origin, Client: d.PushClient, Now: s.now, AllowAnyEndpoint: d.PushAnyEndpoint}
 	s.dash = newDashboard(s)
 	s.jobsCtx, s.jobsCancel = context.WithCancel(context.Background())
+	s.bgCtx, s.bgCancel = context.WithCancel(context.Background())
 	s.recoverJobs()
+	if err := s.loadAuto(); err != nil {
+		return nil, fmt.Errorf("hub: state directory: %w", err)
+	}
 	s.cleanup()
 	s.handler = s.routes()
 	return s, nil
@@ -215,8 +250,13 @@ func (s *Server) Run(ctx context.Context, srv *http.Server, serve func() error) 
 	if s.enrolOnly() {
 		s.logf("keisi-hub: enrol-only: not polling")
 	} else {
-		pollWG.Add(1)
+		pollWG.Add(2)
 		go func() { defer pollWG.Done(); s.dash.loop(pollCtx) }()
+		go func() { defer pollWG.Done(); s.candidateLoop(pollCtx) }()
+		for app := range s.auto {
+			pollWG.Add(1)
+			go func() { defer pollWG.Done(); s.autoLoop(pollCtx, app) }()
+		}
 	}
 
 	errc := make(chan error, 1)
@@ -238,8 +278,26 @@ func (s *Server) Run(ctx context.Context, srv *http.Server, serve func() error) 
 	return err
 }
 
-// Shutdown waits up to grace for running jobs, then cancels them.
+// addWork counts a job in, false if the hub is stopping. (jobsWG.Done ends
+// it.)
+func (s *Server) addWork() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return false
+	}
+	s.jobsWG.Add(1)
+	return true
+}
+
+// Shutdown stops the background reviews, waits up to grace for running jobs,
+// then cancels them.
 func (s *Server) Shutdown(grace time.Duration) {
+	s.mu.Lock()
+	s.closing = true
+	s.mu.Unlock()
+	s.bgCancel()
+	defer s.bgWG.Wait()
 	done := make(chan struct{})
 	go func() { s.jobsWG.Wait(); close(done) }()
 	select {

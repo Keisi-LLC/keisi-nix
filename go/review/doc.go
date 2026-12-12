@@ -19,6 +19,19 @@
 // identical, diverged or behind). --allow-large is PlanOptions.AllowLarge,
 // which the caller must set and show; the Review records it.
 //
+// # What the hub adds: default-branch builds
+//
+// An app may also ship builds of its default branch (App.Branch), which have
+// no tag: BranchHead, FindBranchBuild (the current head only), RecheckBranch
+// and FindChosenBranchBuild (a commit chosen earlier), BuildLabel (the label
+// such a build carries where a tag would be). PlanCommit reviews one, or
+// goes back to an earlier commit (Review.Rollback: the change is then shown
+// from the commit to what is live, which is what going back removes).
+// Review.Build with RecheckBuild and FindBuild check a stored review's build
+// again whichever it came from. ChangedFiles gives the changed files' full
+// content, for package checks and for an AI reviewer. Plan and
+// FindArtifact, for tags, are as they were.
+//
 // # Repo-controlled text
 //
 // App repos (their commits, messages, file names, file contents, tags) are
@@ -38,6 +51,9 @@
 //   - SensitiveEntry.OldMode, .OldType, .OldSHA, .NewMode, .NewType, .NewSHA,
 //     .Path, and every line of .Patch (file contents);
 //   - DiffLine.Text (every line of the diff) and DiffFile.Name;
+//   - FileChange.Name, FileContent.Name, LeftOut.Name. Their Path, and
+//     FileContent.Content, are NOT Text: they are raw, for code that reads
+//     them, and never shown;
 //   - the text a Refusal quotes (a scrubbed live reply, artifact entry
 //     names, a workflow path).
 //

@@ -3,7 +3,7 @@
 # The per-app-users version of a shell script (services.keisi.perAppUsers).
 #
 # keisi-deploy.sh and keisi-stage.sh are written for the shared `apps` user,
-# and with the option off they go into the store exactly as they are. With it
+# and with the option off they go into the store without these edits. With it
 # on, the package builds its text from the same file through `rewrite`: a
 # list of exact edits, each of which must still match the file the number of
 # times it says, or evaluation fails with the edit that no longer matches.

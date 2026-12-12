@@ -13,8 +13,9 @@
 <dt>Commit</dt><dd>{{$j.Commit}}</dd>
 <dt>Replaced</dt><dd>{{$j.Base}}</dd>
 <dt>Binary sha256</dt><dd>{{$j.SHA256}}</dd>
-<dt>Nonce</dt><dd>{{$j.Nonce}}</dd>
-<dt>Approved by</dt><dd>{{$j.Signer}}</dd>
+{{if .Automatic}}<dt>Approved by</dt><dd>nobody: automatic</dd>
+{{else}}<dt>Nonce</dt><dd>{{$j.Nonce}}</dd>
+<dt>Approved by</dt><dd>{{$j.Signer}}</dd>{{end}}
 <dt>Started</dt><dd>{{$j.Started.UTC.Format "2006-01-02 15:04:05 UTC"}}</dd>
 {{if not $j.Ended.IsZero}}<dt>Ended</dt><dd>{{$j.Ended.UTC.Format "2006-01-02 15:04:05 UTC"}}</dd>{{end}}
 </dl>
@@ -25,5 +26,5 @@
 {{if .Lost}}<p class="notice">The output was longer than 1 MiB; the rest is not kept.</p>{{end}}
 {{else}}<p class="mute">Nothing yet.</p>{{end}}
 </section>
-<p><a href="/review/{{.ReviewID}}">The review</a> · <a href="/history">History</a></p>
+<p>{{if not .Automatic}}<a href="/review/{{.ReviewID}}">The review</a> · {{end}}<a href="/history">History</a></p>
 {{end}}

@@ -21,6 +21,8 @@
 #        ─ on exit 0 ──────► /var/lib/keisi-ship-live/<app>, written by root:
 #                            <commit> <tag> <when> <release> <sha256>
 #
+# keisi-deploy's refusal to deploy without a backup (74) comes back as it is.
+#
 # The live record is the base of the operator's code review, so only the ship
 # key (through keisi-ship-deploy) and root write it; its commit and tag come
 # from the ship request only, never from the binary, GitHub or the apps. Its
@@ -56,8 +58,10 @@
 # keisi-hub's way onto the box: the `shiphub` user (keisi.shipHub). The hub,
 # a web service the operator uses from a phone, has a key that reaches
 # `shiphub`, whose forced command keisi-receive-hub answers `live <app>`
-# (exactly as for ship) and `nonce <app>` (a single-use nonce, recorded in
-# /var/lib/keisi-ship-hub/nonces), and passes `approved ...` requests,
+# (exactly as for ship), `build <app>` (the same, and the installed binary's
+# SHA-256), `backup <app>` (is the app's off-site backup proven:
+# services.keisi.backupCheck) and `nonce <app>` (a single-use nonce, recorded
+# in /var/lib/keisi-ship-hub/nonces), and passes `approved ...` requests,
 # through one sudoers rule, to keisi-hub-deploy. That verifies (as the
 # unprivileged user shiphub-verify) and before reading the binary, a
 # WebAuthn assertion by an enrolled key (keisi.shipHub.approvalKeys) over
@@ -70,10 +74,25 @@
 # above (lock, <expect> check, SHA-256, deploy, record), with the same
 # keisi-deploy: the binary runs, and its backup is made, as `apps` or (with
 # services.keisi.perAppUsers) as app-<app>, just as for ship. The hub key alone
-# can only ask `live` and `nonce`. The upload directory, the locks and the
+# can only ask `live`, `build`, `backup` and `nonce`. The upload directory, the locks and the
 # live records are shared by both users and exist when either is on. Off
 # until keisi.shipHub.keys is set; with both lists empty this module changes
 # nothing.
+#
+# Automatic deploys (keisi.shipHub.automatic, off by default; a tailnet-only
+# staging box only): one more request, answered on no other box,
+#
+#   ssh shiphub@box 'auto <app> <sha256> <commit> <tag> <expect>' < <app>.bin
+#        ─ sudo, a rule of its own ─► keisi-hub-auto-deploy  (as root: refuses
+#                            (79) while a production copy is on the box)
+#        ─ exec ───────────► keisi-ship-deploy  (a build of it that checks
+#                            for a production copy again, with the app's lock
+#                            held and once it has the upload)
+#
+# with no approval: there the hub key alone can deploy any binary to any of
+# the box's apps. So it does not evaluate on a box that looks like it runs
+# production apps, nor together with keisi.stagingCopy (assertions below), and
+# without it the scripts and the sudo rules have no trace of it.
 
 let
   inherit (lib) mkOption mkIf types;
@@ -111,9 +130,24 @@ let
     requireUserVerification = hub.requireUserVerification;
     target = config.networking.hostName;
   };
+  # keisi.shipHub.automatic: the unapproved path, with a keisi-ship-deploy of
+  # its own (the same but for its production-copy checks). Referenced only
+  # with the option on.
+  prodCopy = {
+    markerDir = keisiCfg.restrictedClients.prodCopyDir;
+    loadDir = "/var/lib/keisi-stage"; # keisi-stage's locks (pkgs/keisi-stage.nix)
+  };
+  keisi-hub-auto-deploy = pkgs.callPackage ../pkgs/keisi-hub-auto-deploy.nix {
+    apps = keisiCfg.apps;
+    inherit prodCopy;
+    keisi-ship-deploy = keisi-ship-deploy.override { inherit prodCopy; };
+  };
+  servesPublicly = import ../lib/serves-publicly.nix { inherit lib; } config.networking.firewall;
   keisi-receive-hub = pkgs.callPackage ../pkgs/keisi-receive-hub.nix {
     apps = keisiCfg.apps;
     inherit keisi-hub-deploy;
+    keisi-hub-auto-deploy = if hub.automatic then keisi-hub-auto-deploy else null;
+    inherit (keisiCfg) backupCheck;
     sudo = "${config.security.wrapperDir}/sudo";
   };
   receiveHubBin = "${keisi-receive-hub}/bin/keisi-receive-hub";
@@ -160,7 +194,8 @@ in
         description = ''
           SSH public keys of keisi-hub, as the `shiphub` user. Each one can
           only run keisi-receive-hub: ask which commit is live
-          (`live <app>`), or deploy a binary for one of services.keisi.apps
+          (`live <app>`), that and the binary's SHA-256 (`build <app>`) or
+          whether the off-site backup is proven (`backup <app>`), or deploy a binary for one of services.keisi.apps
           together with a valid, unexpired WebAuthn assertion by one of
           approvalKeys over a statement naming this box, the app and the
           binary's SHA-256, with a nonce this box issued (`nonce <app>`),
@@ -216,13 +251,81 @@ in
         description = ''
           Require the UV flag (the key's PIN or a biometric), not only user
           presence (a touch). On by default, so a found key plus the hub is
-          not enough to approve a deploy.
+          not enough to approve a deploy. Off, a touch is enough, and an
+          approval with the PIN is accepted too: turn it off on the boxes
+          before the hub stops asking for the PIN.
+        '';
+      };
+      automatic = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Let keisi-hub also deploy WITHOUT an approval
+          (`auto <app> <sha256> <commit> <tag> <expect>`), to any of
+          services.keisi.apps: the hub's key alone is then enough to run a
+          binary on this box. For a tailnet-only staging box (keisi-home)
+          whose data is test data. Everything else about a deploy stays: the
+          live commit must be the expected one, the SHA-256 must match, and a
+          failed health check rolls back.
+
+          Refuses to evaluate on a box that looks like it runs production
+          apps (keisi.tailnetOnly off, services.keisi.domains set, or HTTP or
+          HTTPS open beyond the tailnet) and together with
+          keisi.stagingCopy. At run time an automatic deploy is refused (79)
+          while a production copy is still on the box.
         '';
       };
     };
   };
 
   config = lib.mkMerge [
+    # Automatic deploys: only on a tailnet-only staging box without
+    # production copies. Outside the blocks below, so that turning it on
+    # without a hub key is refused too. The same traits keisi.stagingCopy
+    # refuses, except Litestream: a staging box may replicate its apps.
+    (mkIf hub.automatic {
+      assertions = [
+        {
+          assertion = hubOn;
+          message = "keisi.shipHub.automatic is on but keisi.shipHub.keys is empty: there is no hub to deploy automatically.";
+        }
+        {
+          assertion = !config.keisi.stagingCopy.enable;
+          message = ''
+            keisi.shipHub.automatic: keisi.stagingCopy is enabled. Code that
+            nobody approved would run where a copy of production data can be
+            loaded, and could read it. Turn one of them off; refusing.
+          '';
+        }
+        {
+          assertion = config.keisi.tailnetOnly.enable;
+          message = ''
+            keisi.shipHub.automatic: deploys without an approval are for a
+            tailnet-only staging box (keisi.tailnetOnly.enable); refusing.
+          '';
+        }
+        {
+          assertion = keisiCfg.domains == { };
+          message = ''
+            keisi.shipHub.automatic: this box serves apps on their own public
+            domains (services.keisi.domains: ${lib.concatStringsSep ", " (builtins.attrNames keisiCfg.domains)}),
+            so it runs production apps. Every deploy there needs an approval;
+            refusing.
+          '';
+        }
+        {
+          assertion = !servesPublicly;
+          message = ''
+            keisi.shipHub.automatic: this box has HTTP or HTTPS open beyond
+            the tailnet (networking.firewall.allowed*Ports, or on an interface
+            other than tailscale0 and lo), trusts such an interface, or has no
+            firewall, so it is a public box. Every deploy there needs an
+            approval; refusing.
+          '';
+        }
+      ];
+    })
+
     # Shared by the ship and shiphub users.
     (mkIf (shipOn || hubOn) {
       assertions = [
@@ -423,7 +526,14 @@ in
         users = [ "shiphub" ];
         runAs = "root";
         commands = [{ command = "${keisi-hub-deploy}/bin/keisi-hub-deploy"; options = [ "NOPASSWD" ]; }];
-      }];
+      }] ++ lib.optional hub.automatic {
+        # keisi.shipHub.automatic only: the deploy without an approval. Not
+        # keisi-ship-deploy itself, which would take <expect> none or unknown
+        # and the ship user's two-word form.
+        users = [ "shiphub" ];
+        runAs = "root";
+        commands = [{ command = "${keisi-hub-auto-deploy}/bin/keisi-hub-auto-deploy"; options = [ "NOPASSWD" ]; }];
+      };
     })
   ];
 }

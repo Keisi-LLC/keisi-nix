@@ -58,36 +58,18 @@ func (r *Reviewer) FindArtifact(ctx context.Context, app, tag, commit string) (A
 	repo := a.Repo
 	name := app + "-" + commit
 
-	var wf struct {
-		ID   json.RawMessage `json:"id"`
-		Path *string         `json:"path"`
+	wfID, err := r.workflowID(ctx, repo)
+	if err != nil {
+		return ArtifactRef{}, err
 	}
-	if err := r.getJSON(ctx, repo, "actions/workflows/release.yml", &wf); err != nil {
-		return ArtifactRef{}, refuseErr(CodeNoWorkflow, err, "%s has no %s workflow", repo, WorkflowPath)
-	}
-	if str(wf.Path) != WorkflowPath {
-		return ArtifactRef{}, refuse(CodeNoWorkflow, "workflow release.yml in %s has path '%s', expected %s", repo, scrubText(str(wf.Path)), WorkflowPath)
-	}
-	wfID, ok := count(wf.ID)
-	if !ok {
-		return ArtifactRef{}, refuse(CodeNoWorkflow, "bad workflow id '%s'", scrubText(string(wf.ID)))
-	}
-
 	// The query narrows the list; the checks below are the check.
-	var runs struct {
-		WorkflowRuns *[]map[string]any `json:"workflow_runs"`
-	}
-	rel := "actions/workflows/" + strconv.Itoa(wfID) + "/runs?head_sha=" + commit + "&event=push&status=success&per_page=100"
-	if err := r.getJSON(ctx, repo, rel, &runs); err != nil || runs.WorkflowRuns == nil {
-		return ArtifactRef{}, refuseErr(CodeNoRun, err, "cannot list release.yml runs for %s", commit)
+	runs, err := r.listRuns(ctx, repo, wfID, commit, "&status=success")
+	if err != nil {
+		return ArtifactRef{}, err
 	}
 	var runIDs []int64
-	for _, run := range *runs.WorkflowRuns {
-		if !(jsonEq(run["workflow_id"], float64(wfID)) && jsonEq(run["path"], WorkflowPath) &&
-			jsonEq(run["event"], "push") && jsonEq(run["status"], "completed") && jsonEq(run["conclusion"], "success") &&
-			jsonEq(run["head_sha"], commit) && jsonEq(run["head_branch"], tag) &&
-			// .head_repository.id == .repository.id: not from a fork.
-			sameRepo(run)) {
+	for _, run := range runs {
+		if !runOf(run, wfID, commit, tag) || !jsonEq(run["status"], "completed") || !jsonEq(run["conclusion"], "success") {
 			continue
 		}
 		id, ok := intOf(run["id"])
@@ -99,7 +81,55 @@ func (r *Reviewer) FindArtifact(ctx context.Context, app, tag, commit string) (A
 	if len(runIDs) == 0 {
 		return ArtifactRef{}, refuse(CodeNoRun, "no successful push run of %s for %s at %s; has the release build finished?", WorkflowPath, tag, commit)
 	}
+	return r.pickArtifact(ctx, repo, name, commit, runIDs, tag, "re-run release.yml for "+tag+" or tag a new release")
+}
 
+// workflowID is the id of the repo's release.yml workflow, its path checked.
+func (r *Reviewer) workflowID(ctx context.Context, repo string) (int, error) {
+	var wf struct {
+		ID   json.RawMessage `json:"id"`
+		Path *string         `json:"path"`
+	}
+	if err := r.getJSON(ctx, repo, "actions/workflows/release.yml", &wf); err != nil {
+		return 0, refuseErr(CodeNoWorkflow, err, "%s has no %s workflow", repo, WorkflowPath)
+	}
+	if str(wf.Path) != WorkflowPath {
+		return 0, refuse(CodeNoWorkflow, "workflow release.yml in %s has path '%s', expected %s", repo, scrubText(str(wf.Path)), WorkflowPath)
+	}
+	wfID, ok := count(wf.ID)
+	if !ok {
+		return 0, refuse(CodeNoWorkflow, "bad workflow id '%s'", scrubText(string(wf.ID)))
+	}
+	return wfID, nil
+}
+
+// listRuns is the workflow's push runs at commit, as GitHub filters them;
+// more narrows the query further.
+func (r *Reviewer) listRuns(ctx context.Context, repo string, wfID int, commit, more string) ([]map[string]any, error) {
+	var runs struct {
+		WorkflowRuns *[]map[string]any `json:"workflow_runs"`
+	}
+	rel := "actions/workflows/" + strconv.Itoa(wfID) + "/runs?head_sha=" + commit + "&event=push" + more + "&per_page=100"
+	if err := r.getJSON(ctx, repo, rel, &runs); err != nil || runs.WorkflowRuns == nil {
+		return nil, refuseErr(CodeNoRun, err, "cannot list release.yml runs for %s", commit)
+	}
+	return *runs.WorkflowRuns, nil
+}
+
+// runOf: a push run of the release.yml workflow, for this ref name at this
+// commit, of the repo itself. Whether it finished, and how, is the caller's.
+func runOf(run map[string]any, wfID int, commit, ref string) bool {
+	return jsonEq(run["workflow_id"], float64(wfID)) && jsonEq(run["path"], WorkflowPath) &&
+		jsonEq(run["event"], "push") && jsonEq(run["head_sha"], commit) && jsonEq(run["head_branch"], ref) &&
+		// .head_repository.id == .repository.id: not from a fork.
+		sameRepo(run)
+}
+
+// pickArtifact is the newest (highest id) artifact called name in the given
+// runs that is not expired and names, as its run, the run it was listed
+// under and the commit. what (the tag, or the branch) and again (what to do
+// about an expired one) are for the messages.
+func (r *Reviewer) pickArtifact(ctx context.Context, repo, name, commit string, runIDs []int64, what, again string) (ArtifactRef, error) {
 	type cand struct {
 		listedUnder int64
 		id          string
@@ -126,7 +156,7 @@ func (r *Reviewer) FindArtifact(ctx context.Context, app, tag, commit string) (A
 		}
 	}
 	if len(cands) == 0 {
-		return ArtifactRef{}, refuse(CodeNoArtifact, "no artifact named %s in the release.yml runs for %s", name, tag)
+		return ArtifactRef{}, refuse(CodeNoArtifact, "no artifact named %s in the release.yml runs for %s", name, what)
 	}
 	// The awk pick (lines 1277-1285).
 	var best ArtifactRef
@@ -149,7 +179,7 @@ func (r *Reviewer) FindArtifact(ctx context.Context, app, tag, commit string) (A
 	}
 	if !found {
 		if expired {
-			return ArtifactRef{}, refuse(CodeArtifactExpired, "artifact %s has expired (90-day retention); re-run release.yml for %s or tag a new release", name, tag)
+			return ArtifactRef{}, refuse(CodeArtifactExpired, "artifact %s has expired (90-day retention); %s", name, again)
 		}
 		return ArtifactRef{}, refuse(CodeArtifactForeign, "artifact %s is listed under a release.yml run it does not belong to; refusing", name)
 	}

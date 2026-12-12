@@ -2,11 +2,13 @@
 {{define "head"}}{{end}}
 {{define "body"}}
 <header class="bar"><h1>History</h1><a href="/">Dashboard</a></header>
-<p class="mute">Every ship through the hub that exited 0 and that its server's record named as live afterwards, or that the hub could not check afterwards (marked "not confirmed"). Ships from a Mac with keisi-ship are not here.</p>
+<p class="mute">Everything this hub deployed. "Not confirmed" means that the server could not be asked afterwards whether it is live. What was shipped from a Mac with keisi-ship is not here.</p>
 {{if .Damaged}}<p class="notice bad">history.jsonl has damaged lines: {{range .Damaged}}{{.}} {{end}}. They are not shown.</p>{{end}}
 <section class="card">
-{{if .Rows}}<table class="hist"><thead><tr><th>When</th><th>What</th></tr></thead><tbody>
-{{range .Rows}}<tr><td>{{.Time.UTC.Format "2006-01-02 15:04 UTC"}}</td><td>{{if .Unconfirmed}}<strong>Not confirmed:</strong> {{end}}{{.App}} {{.Tag}} to {{.Target}}, by {{.Signer}} (<a href="/job/{{.Job}}">job</a>)<br><span class="mono mute">{{.Commit}} replacing {{.Base}}</span><br><span class="mono mute">sha256 {{.SHA256}}</span></td></tr>{{end}}
+{{if .Rows}}<table class="hist"><tbody>
+{{range .Rows}}<tr><td>{{.Time.UTC.Format "2006-01-02 15:04 UTC"}}</td><td>{{if .Unconfirmed}}<strong>Not confirmed:</strong> {{end}}{{.App}} {{.Tag}} to {{.Target}}, {{if .Rollback}}going back, {{end}}{{.By}} (<a href="/job/{{.Job}}">job</a>)
+<details><summary class="mute">Exact build</summary><p class="mono mute">{{.Commit}}<br>replacing {{.Base}}<br>sha256 {{.SHA256}}</p></details>{{if .Back}}
+<form method="post" action="/back"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="job" value="{{.Job}}"><button type="submit" class="secondary small">Go back to this</button></form>{{end}}</td></tr>{{end}}
 </tbody></table>{{else}}<p class="mute">Nothing shipped through the hub yet.</p>{{end}}
 </section>
 {{end}}

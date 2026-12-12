@@ -24,6 +24,11 @@ type PlanOptions struct {
 	// (CodeDiffTooLong), counted before it is split: the hub keeps the whole
 	// diff, in memory and on disk, where keisi-ship pages it.
 	MaxDiffLines int
+	// AllowRollback is PlanCommit's only: go on when the commit is an
+	// ANCESTOR of what is live (the operator chose to go back), and make a
+	// Review that says so (Review.Rollback). Off, it is refused as keisi-ship
+	// refuses it (CodeNotAhead), so nothing goes back by accident.
+	AllowRollback bool
 }
 
 // Review is everything a keisi-ship run shows before its confirmation
@@ -66,6 +71,38 @@ type Review struct {
 	// everything was shown.
 	AllowLarge bool   `json:"allow_large"`
 	NotShown   string `json:"not_shown,omitempty"`
+
+	// Branch is the default branch Commit was built from; Tag is then the
+	// build's label (BuildLabel), not a git tag. Empty: Tag is a git tag.
+	// A later check of the same build goes through Build, which keeps the
+	// two apart.
+	Branch string `json:"branch,omitempty"`
+	// Rollback: Commit is an ancestor of Base, so shipping it goes BACK.
+	// Everything that shows a change (CompareURL, Compare, RangeTags,
+	// Sensitive, Diff) is then the other way round, from Commit to Base: what
+	// was added since Commit, and what going back REMOVES. A page must say
+	// so. (GitHub's own comparison Base...Commit is empty.)
+	Rollback bool `json:"rollback,omitempty"`
+}
+
+// Build is the build the review is of, for RecheckBuild and FindBuild.
+func (rv *Review) Build() Build { return Build{Commit: rv.Commit, Label: rv.Tag, Branch: rv.Branch} }
+
+// From and To are the ends of the change the review shows: Base and Commit,
+// or, for a rollback, Commit and Base.
+func (rv *Review) From() string {
+	if rv.Rollback {
+		return rv.Commit
+	}
+	return rv.Base
+}
+
+// To: see From.
+func (rv *Review) To() string {
+	if rv.Rollback {
+		return rv.Base
+	}
+	return rv.Commit
 }
 
 // Plan runs keisi-ship's sequence up to its confirmation prompt (tools/
@@ -89,28 +126,67 @@ func (r *Reviewer) Plan(ctx context.Context, app, target, tag string, live LiveS
 	if !ValidTag(tag) {
 		return nil, refuse(CodeBadTag, "bad tag '%s': expected vYYYY.MM.DD or vYYYY.MM.DD.N (N: 1 to 3 digits)", printableOr(tag))
 	}
-	if err := live.Validate(); err != nil {
+	if err := checkLive(app, target, live); err != nil {
 		return nil, err
 	}
-	switch live.Kind {
-	case LiveNone:
-		return nil, refuse(CodeLiveNone, "%s has never had %s deployed: a first release needs --first or --base; %s", target, app, terminalOnly)
-	case LiveUnknown:
-		return nil, refuse(CodeLiveUnknown, "%s has %s live but no record of which commit: that needs --base <sha>; %s", target, app, terminalOnly)
-	}
-	repo := a.Repo
-	rv := &Review{
-		Version: ReviewVersion, App: app, Repo: repo, Target: target, Tag: tag,
-		Base: live.Commit, BaseTag: live.Tag, BaseWhen: live.When, AllowLarge: o.AllowLarge,
-	}
-
 	// 1. resolve the tag once
-	sha, err := r.ResolveTag(ctx, repo, tag)
+	sha, err := r.ResolveTag(ctx, a.Repo, tag)
 	if err != nil {
 		return nil, err
 	}
-	rv.Commit = sha
-	rv.CompareURL = "https://github.com/" + repo + "/compare/" + rv.Base + "..." + sha
+	return r.plan(ctx, app, a, target, Build{Commit: sha, Label: tag}, live, o, false)
+}
+
+// PlanCommit is Plan for a build already chosen: a commit with its label,
+// from the default branch (b.Branch, which must be the one configured) or
+// from a tag (b.Branch empty; the tag must still name the commit). The build
+// is rechecked first (RecheckBuild); whether it exists is FindBuild's to say.
+//
+// Two things differ from Plan. With AllowRollback, a commit that is an
+// ancestor of the live one is reviewed, the change shown the other way round
+// (Review.Rollback). And an empty diff between commits whose files differ is
+// refused (CodeDiffUnavailable): no review may read as "no changes" unless
+// the two trees are the same.
+func (r *Reviewer) PlanCommit(ctx context.Context, app, target string, b Build, live LiveState, o PlanOptions) (*Review, error) {
+	a, err := r.cfg.app(app, target)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.Validate(); err != nil {
+		return nil, err
+	}
+	if err := checkLive(app, target, live); err != nil {
+		return nil, err
+	}
+	if err := r.RecheckBuild(ctx, app, b); err != nil {
+		return nil, err
+	}
+	return r.plan(ctx, app, a, target, b, live, o, true)
+}
+
+// checkLive refuses the live states only keisi-ship handles.
+func checkLive(app, target string, live LiveState) error {
+	if err := live.Validate(); err != nil {
+		return err
+	}
+	switch live.Kind {
+	case LiveNone:
+		return refuse(CodeLiveNone, "%s has never had %s deployed: a first release needs --first or --base; %s", target, app, terminalOnly)
+	case LiveUnknown:
+		return refuse(CodeLiveUnknown, "%s has %s live but no record of which commit: that needs --base <sha>; %s", target, app, terminalOnly)
+	}
+	return nil
+}
+
+// plan is the review itself, once the commit is known. chosen: for
+// PlanCommit, with what it adds to Plan.
+func (r *Reviewer) plan(ctx context.Context, app string, a App, target string, b Build, live LiveState, o PlanOptions, chosen bool) (*Review, error) {
+	repo, tag, sha := a.Repo, b.Label, b.Commit
+	rv := &Review{
+		Version: ReviewVersion, App: app, Repo: repo, Target: target, Tag: tag,
+		Commit: sha, Branch: b.Branch,
+		Base: live.Commit, BaseTag: live.Tag, BaseWhen: live.When, AllowLarge: o.AllowLarge,
+	}
 
 	// The "Commit:" line (lines 1186-1188).
 	var cm struct {
@@ -150,15 +226,27 @@ func (r *Reviewer) Plan(ctx context.Context, app, target, tag string, live LiveS
 	if err != nil {
 		return nil, err
 	}
+	if chosen && o.AllowRollback && cmp.Status == "behind" && cmp.AheadBy == 0 && cmp.BehindBy > 0 {
+		// Going back: GitHub's comparison is empty in this direction. Show
+		// the other one, from the commit to what is live.
+		rv.Rollback = true
+		if cmp, err = r.Compare(ctx, repo, sha, rv.Base); err != nil {
+			return nil, err
+		}
+	}
 	if cmp.Status != "ahead" {
 		return nil, refuse(CodeNotAhead, "the base %s is not an ancestor of %s, or is the same commit (%s: ahead %d, behind %d); %s",
 			rv.Base, sha, cmp.Status, cmp.AheadBy, cmp.BehindBy, terminalOnly)
 	}
 	rv.Compare = cmp
+	rv.CompareURL = "https://github.com/" + repo + "/compare/" + rv.From() + "..." + rv.To()
 	rv.RangeTags, rv.RangeTagsListed = r.RangeTags(ctx, repo, tag, cmp)
 	oldT, err := r.tree(ctx, repo, rv.Base)
 	if err != nil {
 		return nil, err
+	}
+	if rv.Rollback {
+		oldT, newT = newT, oldT
 	}
 	rv.Sensitive, err = r.sensitiveReport(ctx, repo, oldT, newT)
 	if err != nil {
@@ -181,9 +269,14 @@ func (r *Reviewer) Plan(ctx context.Context, app, target, tag string, live LiveS
 	}
 
 	// The full diff, for the per-file pages.
-	rv.Diff, err = r.fullDiff(ctx, repo, rv.Base, sha, o.MaxDiffLines)
+	rv.Diff, err = r.fullDiff(ctx, repo, rv.From(), rv.To(), o.MaxDiffLines)
 	if err != nil {
 		return nil, err
+	}
+	if chosen && len(rv.Diff.Files) == 0 {
+		if n := len(treeChanges(oldT, newT)); n > 0 {
+			return nil, refuse(CodeDiffUnavailable, "GitHub's diff is empty, but %d file(s) differ; read it at %s; %s", n, rv.CompareURL, terminalOnly)
+		}
 	}
 	return rv, nil
 }
@@ -230,6 +323,10 @@ func (rv *Review) check() error {
 		return bad("app, repo or target")
 	case !ValidTag(rv.Tag) || !ValidSHA(rv.Commit) || !ValidSHA(rv.Base) || !ValidTag(rv.BaseTag) || !ValidWhen(rv.BaseWhen):
 		return bad("tag, commit or base")
+	case rv.Branch != "" && (!ValidBranch(rv.Branch) || !IsBranchLabel(rv.Tag)):
+		return bad("branch")
+	case rv.Commit == rv.Base:
+		return bad("base")
 	case rv.Compare == nil || rv.Sensitive == nil || rv.Diff == nil:
 		return bad("structure")
 	case !printable(rv.CompareURL) || !printable(rv.NotShown):

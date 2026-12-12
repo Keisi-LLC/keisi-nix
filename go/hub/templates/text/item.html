@@ -3,7 +3,8 @@
 {{define "body"}}
 <header class="bar"><h1>{{if eq .Kind "file"}}File{{else}}Sensitive file{{end}} {{.N}} of {{.Count}}</h1><span class="mute">{{.Sub}}</span></header>
 <p class="mono">{{.Name}}</p>
-<p><a href="{{.ReviewRef}}">Back to the review</a> · {{.Review.App}} {{.Review.Tag}} to {{.Review.Target}}</p>
+<p><a href="{{.ReviewRef}}">Back to the list</a> · {{.Review.App}} {{.Review.Tag}} to {{.Review.Target}}</p>
+{{if .Review.Rollback}}<p class="notice"><strong>Read it the other way round:</strong> going back removes what is added here.</p>{{end}}
 {{with .Entry}}<section class="card"><dl class="facts">
 <dt>Change</dt><dd>{{.Status}}</dd>
 <dt>Before</dt><dd>{{.OldMode}} {{.OldType}} {{.OldSHA}} ({{.OldSize}} bytes)</dd>
@@ -15,11 +16,6 @@
 </section>{{end}}
 <div class="code">{{range .Lines}}<div class="l {{.Class}}"><span class="n">{{.N}}</span><span class="t">{{.Text}}</span></div>{{end}}</div>
 <p class="mute">End of {{if eq .Kind "file"}}file{{else}}sensitive file{{end}} {{.N}} of {{.Count}} · {{len .Lines}} lines</p>
-{{if .Marked}}
-<p><span class="pill ok">reviewed</span></p>
-{{if .NextHref}}<a class="btn big" href="{{.NextHref}}">Next {{if eq .Kind "file"}}file{{else}}sensitive file{{end}}</a>{{else}}<a class="btn big" href="{{.ReviewRef}}">Back to the review</a>{{end}}
-<form method="post" action="/review/{{.ID}}/{{.Kind}}/{{.N}}/unreviewed"><input type="hidden" name="csrf" value="{{.CSRF}}"><button type="submit" class="secondary">Unmark</button></form>
-{{else}}
-<form method="post" action="/review/{{.ID}}/{{.Kind}}/{{.N}}/reviewed"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="digest" value="{{.Digest}}"><button type="submit" class="big">Mark reviewed, next</button></form>
-{{end}}
+{{if .NextHref}}<a class="btn big" href="{{.NextHref}}">Next {{if eq .Kind "file"}}file{{else}}sensitive file{{end}}</a>{{else}}<a class="btn big" href="{{.ReviewRef}}">Back to the list</a>{{end}}
+{{if .PrevHref}}<p class="mid"><a href="{{.PrevHref}}">Previous</a></p>{{end}}
 {{end}}

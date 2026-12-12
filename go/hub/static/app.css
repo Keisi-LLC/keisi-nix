@@ -17,6 +17,7 @@
   }
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html { -webkit-text-size-adjust: 100%; }
 body {
   margin: 0; background: var(--bg); color: var(--fg);
@@ -48,7 +49,7 @@ form.inline { display: inline; margin: 0; }
 .pill.ok { color: var(--ok); border-color: var(--ok); }
 .pill.warn { color: var(--warn); border-color: var(--warn); }
 .pill.bad { color: var(--bad); border-color: var(--bad); }
-.notice { border-left: 4px solid var(--warn); background: var(--card); padding: 12px 14px; border-radius: 6px; }
+.notice { overflow-wrap: anywhere; border-left: 4px solid var(--warn); background: var(--card); padding: 12px 14px; border-radius: 6px; }
 .notice.bad { border-left-color: var(--bad); }
 .notice.ok { border-left-color: var(--ok); }
 .pre { white-space: pre-wrap; font-family: var(--mono); font-size: 14px; overflow-wrap: anywhere; margin: 0; }
@@ -73,8 +74,24 @@ dl.facts dd { margin: 0; font-family: var(--mono); font-size: 14px; overflow-wra
 .steps .done { color: var(--ok); font-weight: 600; }
 .steps .fail { color: var(--bad); font-weight: 600; }
 .steps .unsure { color: var(--warn); font-weight: 600; }
-.progress { height: 8px; border-radius: 4px; background: var(--secondary); overflow: hidden; }
-.progress span { display: block; height: 100%; background: var(--ok); }
+.fact { display: flex; justify-content: space-between; align-items: baseline; gap: 14px; padding: 9px 0; border-top: 1px solid var(--border); }
+.fact:first-of-type { border-top: 0; }
+.fact:last-child { padding-bottom: 0; }
+.fact span:last-child { text-align: right; overflow-wrap: anywhere; }
+.flag { border-top: 1px solid var(--border); padding: 11px 0; }
+.flag:last-child { padding-bottom: 0; }
+.flag p { overflow-wrap: anywhere; }
+.flag .what { font-weight: 600; }
+.good { color: var(--ok); font-weight: 600; }
+.look, .note { color: var(--warn); font-weight: 600; }
+.wait { color: var(--muted); font-weight: 600; }
+span.bad { color: var(--bad); font-weight: 600; }
+.small { font-size: 13px; }
+.by { margin-top: 6px; }
+.mid { text-align: center; }
+button.small { padding: 6px 14px; min-height: 36px; margin-top: 6px; font-size: 14px; }
+summary { cursor: pointer; }
+details p { margin-top: 10px; }
 #msg:empty { display: none; }
 input[type=text] { font: inherit; padding: 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--fg); width: 100%; }
 label { display: block; margin-bottom: 6px; }
