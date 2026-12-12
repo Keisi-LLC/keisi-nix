@@ -27,6 +27,8 @@
 #   exit 76   the app's state is not <expect>; nothing read, nothing deployed
 #   exit 75   a deploy of this app is already under way, or the deploy could
 #             not be prepared; nothing deployed
+#   exit 74   keisi-deploy refused: there is no backup of the app's data to go
+#             back to; nothing deployed, the old version never stopped
 #   exit 2    bad arguments; nothing read, nothing deployed
 #   other     keisi-deploy's own status (0: live), except that 2, 75, 76, 97
 #             and 255 become 1, so those always mean "nothing deployed" (or,

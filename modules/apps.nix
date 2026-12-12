@@ -215,12 +215,14 @@ in
         # SQLite-only box's keisi-deploy gains no dependency.
         postgresqlPackage =
           if cfg.postgres.databases != [ ] then config.services.postgresql.finalPackage else null;
+        # Apps it deploys only over a proven off-site copy (requireForDeploy).
+        inherit (cfg) backupCheck;
       } // optionalAttrs cfg.perAppUsers {
         # Data work as app-<app>; apps without a user refused.
         perAppUsers = true;
         apps = cfg.apps;
       });
-      defaultText = lib.literalExpression "pkgs.callPackage ../pkgs/keisi-deploy.nix { postgresqlPackage = …; perAppUsers = …; apps = …; }";
+      defaultText = lib.literalExpression "pkgs.callPackage ../pkgs/keisi-deploy.nix { postgresqlPackage = …; backupCheck = …; perAppUsers = …; apps = …; }";
       description = "The keisi-deploy package (replaceable in tests).";
     };
 
@@ -708,7 +710,13 @@ in
       }];
 
       # `keisi-deploy` on PATH; deploy user runs it via (passwordless) sudo.
-      environment.systemPackages = [ cfg.package pkgs.sqlite ];
+      # keisi-deploy-without-backup: root by hand, one deploy past its refusal
+      # (exit 74) to deploy without a backup.
+      environment.systemPackages = [
+        cfg.package
+        (pkgs.callPackage ../pkgs/keisi-deploy-without-backup.nix { inherit (cfg) apps; })
+        pkgs.sqlite
+      ];
 
       # Start every deployed app at boot. Template instances (app@<name>)
       # can't be persistently `systemctl enable`d without an [Install]
