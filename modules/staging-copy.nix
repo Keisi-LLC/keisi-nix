@@ -90,11 +90,13 @@ let
 
   # Litestream entries name a database (path) or a directory of them (dir).
   litestreamPaths =
-    if config.services.litestream.enable
+    (if config.services.litestream.enable
     then
       lib.concatMap (d: lib.filter (p: p != null) [ (d.path or null) (d.dir or null) ])
         (config.services.litestream.settings.dbs or [ ])
-    else [ ];
+    else [ ])
+    # The apps another module runs Litestream for.
+    ++ map (app: "/var/lib/apps/${app}/${app}.db") (builtins.attrNames keisiCfg.litestreamInstances);
   # p covers app's data if it is inside /var/lib/apps/<app>/ or above it.
   covers = app: p:
     let

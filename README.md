@@ -41,7 +41,7 @@ can pin it. Lives here only as the authoring home.
 | `checks.<sys>.keisi-stage-guard` | `keisi.stagingCopy` refuses to evaluate on a production box (evaluation only) |
 | `checks.<sys>.rustfs` | NixOS VM test of `services.keisi.rustfs` and `services.keisi.listeners`: RustFS on loopback with keys made on the box, each app's bucket, bucket-scoped user and env file, a real `app@` start reading it, S3 and STS through Caddy (the user's and the session policy enforced, no anonymous access, no admin API), a dropped app disabled, RustFS down and a reboot, the second listener refused to restricted clients (IPv4, IPv6, uppercase Host), and apps using neither left on the plain template (needs KVM) |
 | `checks.<sys>.postgres` | NixOS VM test of `services.keisi.postgres` beside a SQLite app, `keisi-deploy`'s pre-swap `pg_dump`, and the backups against a MinIO node: first-boot stanza, full backup and dump, encrypted WAL archiving, and the check passing when healthy and failing on a down bucket or a stale backup (needs KVM) |
-| `checks.<sys>.backup-check` | NixOS VM test of no deploy without a backup: `services.keisi.backupCheck` with a real Litestream and S3 bucket (proven, stopped, bucket down, stamps that prove nothing), `keisi-deploy`'s refusals (74) with the old version still running, `keisi-deploy-without-backup` for one deploy, and `build`/`backup` as `shiphub`; `….backup-check-per-app-users` is the same with `perAppUsers` (needs KVM) |
+| `checks.<sys>.backup-check` | NixOS VM test of no deploy without a backup: `services.keisi.backupCheck` with a real Litestream and S3 bucket (proven, stopped, bucket down, stamps that prove nothing), `keisi-deploy`'s refusals (74) with the old version still running, `keisi-deploy-without-backup` for one deploy, and `build`/`backup` as `shiphub`; `….backup-check-per-app-users` is the same with `perAppUsers`, `….backup-check-litestream-instances` also with a Litestream per app (`services.keisi.litestreamInstances`) and a second checked app, whose restored copy and credentials the first one's restore cannot read (needs KVM) |
 | `checks.<sys>.per-app-users` | NixOS VM test of `services.keisi.perAppUsers` and `dataWriters`: a box switched on and back off with data and a running Litestream, each app kept from the other's files, processes, environment and socket, keisi-deploy's backup, rollback and refusals as the app's user (needs KVM) |
 | `checks.<sys>.keisi-stage-per-app-users`, `….postgres-per-app-users`, `….egress-per-app-users`, `….rustfs-per-app-users` | the `keisi-stage`, `postgres`, `egress` and `rustfs` tests with `perAppUsers` on; the others run with it off (needs KVM) |
 | `checks.<sys>.per-app-users-guard` | `perAppUsers` and `dataWriters` refuse bad configurations, each with its message; a box without the option keeps `apps` and the plain template; the env-file lock step skips a file that vanished and fails on any other error (evaluation, and the step run against a directory of its own) |
@@ -706,7 +706,8 @@ bresson-prod fail all five):
 - HTTP or HTTPS (80/443, TCP or UDP, ports or ranges) open globally or on any
   interface but `tailscale0` and `lo`, a trusted interface other than those,
   or no firewall;
-- Litestream replicating a staging app's database or a directory holding it
+- Litestream (`services.litestream` or `services.keisi.litestreamInstances`)
+  replicating a staging app's database or a directory holding it
   (that is where production lives, and the bucket would keep the copy after
   the reset).
 
@@ -1219,8 +1220,25 @@ services.keisi.backupCheck.purse = {
 services.litestream.settings.dbs = [{ path = "/var/lib/apps/purse/purse.db"; replicas = [ … ]; }];
 ```
 
+A box that runs an app's Litestream some other way than through
+`services.litestream` (a unit and user per app, say) declares it, and the
+check reads the copy from there:
+
+```nix
+services.keisi.litestreamInstances.purse = {
+  package = pkgs.litestream;                        # the one that writes the copy
+  configFile = "/etc/litestream/purse.yml";         # with an entry for /var/lib/apps/purse/purse.db; no credentials in it
+  environmentFile = "/run/secrets/litestream-env";  # the bucket's credentials; a path outside the Nix store
+  unit = "litestream-purse.service";                # what replicates it
+};
+```
+
+That runs no Litestream and turns no check on, so a module can declare every
+app it replicates. An app with both this and a `services.litestream` entry is
+refused: which copy counts would be a guess.
+
 `keisi-backup-check-<app>` restores the off-site copy (`litestream restore
--integrity-check full`, with the credentials in
+-integrity-check full`, with the credentials in that `environmentFile`, or
 `services.litestream.environmentFile`) and compares everything it holds with a
 fresh copy of the live database, taken before and, if they differ, after. Only
 a match is a proof. It tries up to five times, ten seconds apart (the copy
@@ -1250,9 +1268,14 @@ It exits non-zero if any of them failed, and says why.
 - **Who reads what.** The live database is read as the app's own data user
   (`apps`, or `app-<app>`), never as root and never written. The restore runs
   as `keisi-backup-check`, a user of its own, because an app could look into a
-  process of its own user and find the bucket's credentials. Both copies are
-  on disk in directories only those users can open, and are removed whatever
-  happens; the check needs about twice the database's size in `/var/lib`.
+  process of its own user and find the bucket's credentials. With
+  `perAppUsers` it runs as `restore-<app>`, a user per app (so the app's name
+  has at most 23 characters): what it opens was written by the app, and a flaw
+  exploited that way reaches no other app's restored copy or restore. It does
+  reach the credentials that app's restore gets, so one key for every app's
+  bucket is still one key. Both copies are on disk in directories only those
+  users can open, and are removed whatever happens; the check needs about
+  twice the database's size in `/var/lib`.
 - **What it cannot do.** An app that writes several times a second without a
   pause may never match. A `dir` entry of Litestream's is not enough, the
   database needs a `path` of its own. PostgreSQL has its own check (below).
