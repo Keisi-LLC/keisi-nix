@@ -26,7 +26,8 @@ can pin it. Lives here only as the authoring home.
 | `packages.<sys>.keisi-deploy` | the on-box deploy tool |
 | `checks.<sys>.keisi-ship` | NixOS VM test of the `ship` user (`nix flake check`; needs KVM) |
 | `checks.<sys>.keisi-ship-hub` | NixOS VM test of the `shiphub` user: nonces, approved deploys, replays, every refusal, and the `ship` user beside it (needs KVM) |
-| `checks.<sys>.keisi-ship-hub-guard` | `keisi.shipHub` refuses bad configurations (evaluation, and `check-keys` on a point off the curve) |
+| `checks.<sys>.keisi-ship-hub-auto` | NixOS VM test of `keisi.shipHub.automatic`: deploys without an approval on a staging box, their refusals, and none while a production copy is on the box (needs KVM) |
+| `checks.<sys>.keisi-ship-hub-guard` | `keisi.shipHub` refuses bad configurations, and `keisi.shipHub.automatic` a production box (evaluation, and `check-keys` on a point off the curve) |
 | `nixosModules.hub` | `services.keisi-hub` (`modules/hub.nix`) — keisi-hub itself, on its own host: the phone web app that reviews a build and approves its deploy with a security key; behind Caddy with a Tailscale certificate |
 | `packages.<sys>.keisi-hub` | the hub (`go/hub`, `go/cmd/keisi-hub`); its build runs the unit tests of every package it is made from |
 | `checks.<sys>.keisi-hub` | NixOS VM test of keisi-hub end to end: sign-in, review, marks, approval and a real `shiphub` deploy over ssh, with a fake GitHub over TLS (needs KVM) |
@@ -119,7 +120,8 @@ second non-wheel user, and that user alone cannot deploy anything. A deploy
 needs an approval: a WebAuthn assertion, made with an enrolled security key
 (a touch, and by default its PIN), over a statement that names this box,
 the app, the binary and a nonce the box issued. The box checks the approval
-itself, before it reads the binary.
+itself, before it reads the binary. (A staging box can also take deploys
+without one: [below](#automatic-deploys-on-a-staging-box-keisishiphubautomatic).)
 
 ```
 ssh shiphub@box 'live <app>'                   as shiphub, no sudo, stdin not read: the same line as for ship
@@ -197,8 +199,9 @@ then allows up to 900 seconds for the binary to arrive, holding the app's
 lock. So a deploy can complete up to 15 minutes after its approval was
 accepted.
 
-**What this guarantees, and what it does not.** No deploy goes through
-`shiphub` without a fresh touch of an enrolled key. Each touch is good for
+**What this guarantees, and what it does not.** Unless the box has
+`keisi.shipHub.automatic` (below), no deploy goes through `shiphub` without
+a fresh touch of an enrolled key. Each touch is good for
 one statement, once, within 15 minutes of the box issuing its nonce, and
 only on top of the live commit it names. A stolen hub key alone can ask
 `live` and `nonce`, and nothing more. A stolen hub key plus a captured,
@@ -249,14 +252,85 @@ keisi.shipHub = {
   rpId = "keisi-hub.taila70b3f.ts.net";
   origin = "https://keisi-hub.taila70b3f.ts.net";
   # requireUserVerification = true;  (the default: the key's PIN as well as a touch)
+  # automatic = true;  (off by default; a tailnet-only staging box only: see below)
 };
 ```
+
+With `requireUserVerification = false` a touch is enough. Such a box still
+accepts an approval made with the PIN, so when dropping the PIN, rebuild the
+boxes first and the hub, which then stops asking for it, last.
 
 `shipHub` works with or without `keisi.shipKeys`; the upload directory,
 the locks and the live records are shared and exist when either is set.
 With `keys = [ ]` (the default) nothing changes on the box. A box with only
 the hub cannot make a first release: someone has to ship it from the
 terminal (or write its record as root) before the hub can deploy on it.
+
+### Automatic deploys on a staging box (`keisi.shipHub.automatic`)
+
+On keisi-home the hub deploys every merge, with no approval. The box has to
+allow that (off by default):
+
+```nix
+keisi.shipHub.automatic = true;
+```
+
+`shiphub` then takes one more request:
+
+```
+ssh shiphub@box 'auto <app> <sha256> <commit> <tag> <expect>' < <app>.bin
+  sshd ─ forced command ─► keisi-receive-hub        as shiphub: checks the request's syntax
+       ─ sudo (a rule of its own) ─► keisi-hub-auto-deploy
+                                                    as root, stdin untouched: checks the fields again,
+                                                    refuses (79) while a production copy is on the box
+       ─ exec ───────────► keisi-ship-deploy        as for an approved deploy: lock, <expect>, SHA-256,
+                                                    deploy (backup, health check, rollback), record
+```
+
+The fields are as above, and `<expect>` must be a commit: a first release,
+or an app whose state is unknown, is shipped from the terminal. Exit
+statuses: 2 malformed, or not allowed on this box (nothing read); 79 a
+production copy is on the box, or that could not be determined; otherwise
+keisi-ship-deploy's own (76, 75, 97, keisi-deploy's, 0). Each one is in
+`journalctl -t keisi-hub` as `automatic deploy of …`.
+
+**What it gives away.** On such a box the hub's key alone is enough to run
+any binary as any of the box's apps. Whoever has that key, or the hub, or
+can get code merged that the hub then deploys, has what
+[a leaked ship key](#keisi-ships-ship-user) has: the app's data and keys
+(every app's, without `services.keisi.perAppUsers`, which this option does
+not require) and the network. So it is for a box whose data is test data.
+It gives nothing on any other box: approvals there are checked as before.
+
+**Where it cannot be on.** The configuration does not evaluate:
+
+- without `keisi.shipHub.keys`;
+- together with `keisi.stagingCopy`: code nobody approved must not run where
+  production data can be loaded;
+- on a box that looks like it runs production apps, with the checks
+  `keisi.stagingCopy` makes: `keisi.tailnetOnly` off, `services.keisi.domains`
+  set, or HTTP or HTTPS open beyond the tailnet (`lib/serves-publicly.nix`).
+  Like those, they read the NixOS options, not hand-written firewall rules.
+  Litestream is allowed here.
+
+A box without the option has no sudo rule for it, and its scripts are built
+without a line of it (`pkgs/automatic-lines.nix`): `auto` is a malformed
+request there.
+
+**Production copies.** As a backstop, for a copy loaded before the box was
+switched over, an automatic deploy is refused (79) while any
+`/var/lib/keisi-staging/prodcopy-*` exists, for any app and whatever it is
+(a dangling symlink counts), while `keisi-stage-load` still holds one of its
+locks in `/var/lib/keisi-stage` (its marker is yet to come), and when either
+directory cannot be read. A directory that does not exist is fine. This is
+checked before anything is read; again with the app's lock held, which
+`keisi-stage-load` takes too; and again when the upload is complete, just
+before the deploy (then 79 means nothing deployed, though the upload was
+read). Reset a loaded copy (`keisi-stage-reset <app>`) **before** turning
+`keisi.stagingCopy` off: the command, and the timer that resets expired
+copies, go with the option. (If it was forgotten, switch back to
+`stagingCopy`, reset, and switch again.) Approved deploys and `ship` are not
+affected by a copy.
 
 ### keisi-hub itself (`services.keisi-hub`)
 
