@@ -154,6 +154,25 @@ func scrubText(s string) Text {
 	return Text(strings.ReplaceAll(string(out), "\n", " | "))
 }
 
+// CleanText is s as one Text of at most max characters (more: cut, "..."):
+// control and format characters and everything outside printable ASCII become
+// '?', white space a space. For text another package quotes from a repo.
+func CleanText(s string, max int) Text {
+	s = jqCtl(strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' || r == '\r' {
+			return ' '
+		}
+		return r
+	}, s))
+	s = jqCut(s, max)
+	return Text(strings.Map(func(r rune) rune {
+		if r < 0x20 || r > 0x7e {
+			return '?'
+		}
+		return r
+	}, s))
+}
+
 // scrubLines is Scrub(in, prefix, wrap) as one Text per output line.
 func scrubLines(in []byte, prefix string, wrap bool) []Text {
 	out := Scrub(in, prefix, wrap)
