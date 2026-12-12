@@ -5,7 +5,8 @@
 # standard library only; templates, scripts and styles are embedded.
 #
 # The check phase runs the unit tests of every package keisi-hub is built
-# from (go/approve, go/github, go/review, go/hub), not only of cmd/keisi-hub.
+# from (go/approve, go/github, go/review, go/checks, go/hub), not only of
+# cmd/keisi-hub.
 buildGoModule {
   pname = "keisi-hub";
   version = "1";
@@ -14,6 +15,7 @@ buildGoModule {
     fileset = lib.fileset.unions [
       ../go/go.mod
       ../go/approve
+      ../go/checks
       ../go/github
       ../go/review
       ../go/hub
@@ -27,7 +29,7 @@ buildGoModule {
   ldflags = [ "-s" "-w" ];
   checkPhase = ''
     runHook preCheck
-    go test -count=1 ./approve/... ./github/... ./review/... ./hub/...
+    go test -count=1 ./approve/... ./github/... ./review/... ./checks/... ./hub/...
     runHook postCheck
   '';
   meta.mainProgram = "keisi-hub";
