@@ -51,6 +51,7 @@ const (
 	IDHosts        = "hosts"
 	IDDependencies = "dependencies"
 	IDSensitive    = "sensitive"
+	IDGenerated    = "generated"
 )
 
 // Flag is one thing to know.
@@ -110,7 +111,7 @@ func Run(in Input) []Flag {
 	}
 	c := newChange(in)
 	for _, check := range []func(*change) *Flag{
-		incomplete, secrets, hiddenText, migrations, auth, process, hosts, dependencies, sensitive,
+		incomplete, secrets, hiddenText, migrations, auth, process, hosts, dependencies, sensitive, generated,
 	} {
 		if f := check(c); f != nil {
 			out = append(out, *f)

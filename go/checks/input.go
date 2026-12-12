@@ -13,7 +13,8 @@ import (
 type AIInput struct {
 	// Diff is the change as a unified diff, printable ASCII: other characters
 	// are "?", a tab two spaces, a run of 33 spaces or more "[N spaces]". A
-	// file kept back has a line saying so in place of its hunks.
+	// file kept back has a line saying so in place of its hunks, and so has
+	// one in Generated.
 	Diff string `json:"diff"`
 	// Files are the changed files in full, as they are in the new build.
 	Files []AIFile `json:"files"`
@@ -23,6 +24,13 @@ type AIInput struct {
 	// LeftOut are the files whose full content is missing for another reason
 	// (too large, binary). Their diff is in Diff.
 	LeftOut []review.LeftOut `json:"left_out"`
+	// Generated are the generated files whose change was left out too,
+	// because the diff with them is over maxBytes: not reviewed by any AI,
+	// and the page must say so.
+	Generated []review.Text `json:"generated"`
+	// Shown is how many of the diff's files are in Diff with their change. 0:
+	// there is nothing to ask a reviewer about.
+	Shown int `json:"shown"`
 }
 
 // AIFile is one file's content. Path is printable ASCII.
@@ -43,8 +51,10 @@ type WithheldFile struct {
 // also what is removed), is in neither Diff nor Files.
 //
 // maxBytes, if not 0, bounds Diff and Files together: files whose content
-// does not fit any more are named in LeftOut. The diff is never cut; if it
-// alone is larger, it is for the caller to see (len(Diff)) and not to send.
+// does not fit any more are named in LeftOut, generated ones first. If the
+// diff alone is larger, the changes of generated files are left out of it
+// (Generated). Otherwise the diff is never cut; if it is still larger, it is
+// for the caller to see (len(Diff)) and not to send.
 //
 // Commit messages, tags and names of people are never in it.
 func ReviewInput(rv *review.Review, fs *review.FileSet, maxBytes int) (*AIInput, error) {
@@ -54,7 +64,7 @@ func ReviewInput(rv *review.Review, fs *review.FileSet, maxBytes int) (*AIInput,
 	if len(rv.Diff.Preamble) > 0 {
 		return nil, fmt.Errorf("checks: the diff has lines that belong to no file")
 	}
-	out := &AIInput{Files: []AIFile{}, Withheld: []WithheldFile{}, LeftOut: []review.LeftOut{}}
+	out := &AIInput{Files: []AIFile{}, Withheld: []WithheldFile{}, LeftOut: []review.LeftOut{}, Generated: []review.Text{}}
 	c := newChange(Input{Review: rv, Files: fs})
 
 	// First who is kept back, by path, so that each half knows of the other.
@@ -103,16 +113,64 @@ func ReviewInput(rv *review.Review, fs *review.FileSet, maxBytes int) (*AIInput,
 		out.Withheld = append(out.Withheld, WithheldFile{review.CleanText(k, 200), held[k]})
 	}
 
-	var b strings.Builder
-	for i, f := range c.files {
-		if !keep[i] {
-			first := "diff --git"
-			if len(f.lines) > 0 {
-				first = f.lines[0].text
+	dropped := func(*file) bool { return false }
+	out.Diff, out.Shown = diffText(c, keep, dropped)
+	if maxBytes > 0 && len(out.Diff) > maxBytes {
+		dropped = func(f *file) bool { return generatedFrom(f.name()) != "" }
+		out.Diff, out.Shown = diffText(c, keep, dropped)
+		for i, f := range c.files {
+			if keep[i] && dropped(f) {
+				out.Generated = append(out.Generated, review.CleanText(f.name(), 200))
 			}
+		}
+	}
+	if fs == nil {
+		return out, nil
+	}
+	total := len(out.Diff)
+	for _, made := range []bool{false, true} {
+		if made && len(out.Generated) > 0 {
+			continue
+		}
+		for _, f := range fs.Files {
+			if held[key(f.Path)] != "" || (generatedFrom(f.Path) != "") != made {
+				continue
+			}
+			if maxBytes > 0 && total+len(f.Name)+len(f.Content) > maxBytes {
+				out.LeftOut = append(out.LeftOut, review.LeftOut{Path: f.Path, Name: f.Name, Reason: review.LeftTotal})
+				continue
+			}
+			total += len(f.Name) + len(f.Content)
+			out.Files = append(out.Files, AIFile{string(f.Name), f.Content})
+		}
+	}
+	for _, l := range fs.LeftOut {
+		if held[key(l.Path)] == "" && (len(out.Generated) == 0 || generatedFrom(l.Path) == "") {
+			out.LeftOut = append(out.LeftOut, l)
+		}
+	}
+	return out, nil
+}
+
+// diffText is the diff for a reviewer, and how many files it shows the
+// change of.
+func diffText(c *change, keep []bool, dropped func(*file) bool) (string, int) {
+	var b strings.Builder
+	shown := 0
+	for i, f := range c.files {
+		first := "diff --git"
+		if len(f.lines) > 0 {
+			first = f.lines[0].text
+		}
+		if !keep[i] {
 			fmt.Fprintf(&b, "%s\n[kept back: this file looks like it holds secrets; %d line(s) added, %d removed]\n", first, len(f.added), len(f.removed))
 			continue
 		}
+		if dropped(f) {
+			fmt.Fprintf(&b, "%s\n[left out: generated code; %d line(s) added, %d removed]\n", first, len(f.added), len(f.removed))
+			continue
+		}
+		shown++
 		for _, l := range f.lines {
 			switch l.kind {
 			case 'a':
@@ -126,26 +184,5 @@ func ReviewInput(rv *review.Review, fs *review.FileSet, maxBytes int) (*AIInput,
 			b.WriteByte('\n')
 		}
 	}
-	out.Diff = b.String()
-	if fs == nil {
-		return out, nil
-	}
-	total := len(out.Diff)
-	for _, f := range fs.Files {
-		if held[key(f.Path)] != "" {
-			continue
-		}
-		if maxBytes > 0 && total+len(f.Name)+len(f.Content) > maxBytes {
-			out.LeftOut = append(out.LeftOut, review.LeftOut{Path: f.Path, Name: f.Name, Reason: review.LeftTotal})
-			continue
-		}
-		total += len(f.Name) + len(f.Content)
-		out.Files = append(out.Files, AIFile{string(f.Name), f.Content})
-	}
-	for _, l := range fs.LeftOut {
-		if held[key(l.Path)] == "" {
-			out.LeftOut = append(out.LeftOut, l)
-		}
-	}
-	return out, nil
+	return b.String(), shown
 }
