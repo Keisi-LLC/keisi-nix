@@ -69,7 +69,6 @@ let
   cfg = config.keisi.stagingCopy;
   keisiCfg = config.services.keisi;
   rc = keisiCfg.restrictedClients;
-  fw = config.networking.firewall;
 
   keisi-stage = pkgs.callPackage ../pkgs/keisi-stage.nix {
     systemd = config.systemd.package;
@@ -86,19 +85,8 @@ let
     perAppUsers = keisiCfg.perAppUsers;
   };
 
-  # The tailnet is the only way in; loopback is harmless.
-  privateIfs = [ "tailscale0" "lo" ];
-  publicPorts = [ 80 443 ];
-  inRanges = port: lib.any (r: r.from <= port && port <= r.to);
-  opens = f: port:
-    builtins.elem port (f.allowedTCPPorts or [ ]) || inRanges port (f.allowedTCPPortRanges or [ ])
-    || builtins.elem port (f.allowedUDPPorts or [ ]) || inRanges port (f.allowedUDPPortRanges or [ ]);
-  publicIfs = lib.filter (i: !(builtins.elem i privateIfs)) (builtins.attrNames fw.interfaces);
-  servesPublicly =
-    !fw.enable
-    || lib.any (opens fw) publicPorts
-    || lib.any (i: lib.any (opens fw.interfaces.${i}) publicPorts) publicIfs
-    || lib.any (i: !(builtins.elem i privateIfs)) fw.trustedInterfaces;
+  # HTTP or HTTPS open beyond the tailnet (keisi.shipHub.automatic asks too).
+  servesPublicly = import ../lib/serves-publicly.nix { inherit lib; } config.networking.firewall;
 
   # Litestream entries name a database (path) or a directory of them (dir).
   litestreamPaths =

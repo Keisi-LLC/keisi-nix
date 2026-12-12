@@ -37,10 +37,21 @@
 # nothing run. `live` is computed by keisi-ship-state.sh, the code
 # keisi-receive (the `ship` user) and keisi-ship-deploy use.
 #
+#auto# #
+#auto# # This box has keisi.shipHub.automatic on, so one more request is accepted:
+#auto# #
+#auto# #   auto <app> <sha256> <commit> <tag> <expect>
+#auto# #                  a deploy nobody approved; the fields as above
+#auto# #
+#auto# # It is passed on, with stdin untouched, to keisi-hub-auto-deploy, as root
+#auto# # through a sudoers rule of its own; that checks everything again and refuses
+#auto# # (79) while a production copy is on the box.
+#auto# #
 # The values below are filled in by keisi-receive-hub.nix.
 apps=(@apps@)
 hub_deploy=@hubDeploy@
 sudo=@sudo@
+#auto# auto_deploy=@autoDeploy@
 nonce_dir=@nonceDir@
 nonce_ttl=900
 max_nonces=64
@@ -49,6 +60,7 @@ max_nonces=64
 
 refuse() {
   printf 'keisi-receive-hub: refused: %s (expected "live <app>", "nonce <app>" or "approved <app> <sha256> <commit> <tag> <expect> <notafter> <nonce> <credid> <authdata> <clientdata> <sig>")\n' "$1" >&2
+#auto#   printf 'keisi-receive-hub: this box also takes "auto <app> <sha256> <commit> <tag> <expect>"\n' >&2
   exit 2
 }
 
@@ -108,6 +120,9 @@ b64='([A-Za-z0-9_-]+)'
 approved_req="^approved ($app_re) ($sha_re) ($commit_re) ($tag_re) ($commit_re) ([1-9][0-9]{9}) ([0-9a-f]{32}) $b64 $b64 $b64 $b64\$"
 # The same, with expect none or unknown: refused, with a reason.
 terminal_req="^approved ($app_re) ($sha_re) ($commit_re) ($tag_re) (none|unknown) "
+#auto# # BASH_REMATCH: 1 app, 2 sha256, 3 commit, 4 tag, 5 (tag's suffix), 6 expect.
+#auto# auto_req="^auto ($app_re) ($sha_re) ($commit_re) ($tag_re) ($commit_re)\$"
+#auto# auto_terminal_req="^auto ($app_re) ($sha_re) ($commit_re) ($tag_re) (none|unknown)\$"
 
 if [[ $req =~ $live_req ]]; then
   app=${BASH_REMATCH[1]}
@@ -131,6 +146,13 @@ elif [[ $req =~ $approved_req ]]; then
   # fields[4] is the tag's optional suffix group.
   exec "$sudo" -n -- "$hub_deploy" "${fields[0]}" "${fields[1]}" "${fields[2]}" "${fields[3]}" \
     "${fields[5]}" "${fields[6]}" "${fields[7]}" "${fields[8]}" "${fields[9]}" "${fields[10]}" "${fields[11]}"
+#auto# elif [[ $req =~ $auto_req ]]; then
+#auto#   fields=("${BASH_REMATCH[@]:1}")
+#auto#   is_app "${fields[0]}" || refuse "${fields[0]} is not an app on this box"
+#auto#   # fields[4] is the tag's optional suffix group.
+#auto#   exec "$sudo" -n -- "$auto_deploy" "${fields[0]}" "${fields[1]}" "${fields[2]}" "${fields[3]}" "${fields[5]}"
+#auto# elif [[ $req =~ $auto_terminal_req ]]; then
+#auto#   refuse "expect ${BASH_REMATCH[6]}: a first release or an unknown base is shipped from the terminal (keisi-ship), not the hub"
 elif [[ $req =~ $terminal_req ]]; then
   refuse "expect ${BASH_REMATCH[6]}: a first release or an unknown base is shipped from the terminal (keisi-ship), not the hub"
 fi

@@ -7,6 +7,8 @@
 # live commit it replaces and a nonce this box issued, used once; everything
 # else is refused, before a byte of the binary is read.
 # The `ship` user (keisi.shipKeys) on the same box keeps working as before.
+# Neither box has keisi.shipHub.automatic (tests/keisi-ship-hub-auto.nix), so
+# both refuse a deploy without an approval.
 #
 #   nix build .#checks.x86_64-linux.keisi-ship-hub -L
 #
@@ -647,6 +649,11 @@ pkgs.testers.runNixOSTest {
             f"demo {good_sha}",
             f"demo {good_sha} {COMMIT_A} v2026.12.15 {COMMIT_E}",
             f"live demo {good_sha}",
+            # A deploy without an approval: not on a box without
+            # keisi.shipHub.automatic.
+            f"auto demo {good_sha} {COMMIT_A} v2026.12.15 {COMMIT_E}",
+            f"auto demo {good_sha} {COMMIT_A} v2026.12.15.101 {COMMIT_E}",
+            f"auto demo {good_sha} {COMMIT_A} v2026.12.15 none",
         ]
         for cmd in malformed:
             refused(cmd, stdin="/root/good.bin")
@@ -671,6 +678,9 @@ pkgs.testers.runNixOSTest {
         assert not stub_ran()
         no_temp_dirs()
         clear_nonces()
+        # There is no trace of automatic deploys in what this box runs.
+        box.fail(f"grep -il 'auto' {receive_hub} {hub_deploy} {ship_deploy}")
+        box.fail("grep keisi-hub-auto-deploy /etc/sudoers")
 
     with subtest("the ship user cannot send an approval or ask for a nonce"):
         reset_stub()
@@ -727,17 +737,31 @@ pkgs.testers.runNixOSTest {
                           stdin="/root/solo.bin", m=hubonly)
         assert status == 0 and f"keisi-ship: recorded {COMMIT_B} v2026.12.10 as live for solo" in out, (status, out)
         assert_live("solo", COMMIT_B, "v2026.12.10", solo_sha, m=hubonly)
+        # UV set (the PIN was asked for too): accepted as well, so the boxes
+        # can stop requiring it before the hub stops asking.
+        status, out = ssh(approved("solo", solo_sha, COMMIT_C, "v2026.12.11", COMMIT_B, m=hubonly, opts="-flags 5"),
+                          stdin="/root/solo.bin", m=hubonly)
+        assert status == 0, (status, out)
+        assert_live("solo", COMMIT_C, "v2026.12.11", solo_sha, m=hubonly)
+        # No touch, with or without the PIN: refused.
+        for flags in ("0", "4"):
+            status, out = ssh(approved("solo", solo_sha, COMMIT_D, "v2026.12.12", COMMIT_C, m=hubonly, opts=f"-flags {flags}"),
+                              stdin="/root/solo.bin", m=hubonly)
+            assert status == 77 and "user presence flag not set" in out, (flags, status, out)
+        # No approval at all: refused (no keisi.shipHub.automatic here either).
+        refused(f"auto solo {solo_sha} {COMMIT_D} v2026.12.12 {COMMIT_C}", stdin="/root/solo.bin", m=hubonly)
+        assert_live("solo", COMMIT_C, "v2026.12.11", solo_sha, m=hubonly)
         listing = hubonly.succeed("sudo -u shiphub /run/wrappers/bin/sudo -n -l")
         assert [l for l in listing.splitlines() if "NOPASSWD" in l][0].strip().endswith("/bin/keisi-hub-deploy"), listing
 
     with subtest("an approval that cannot be checked is refused (78), its nonce kept"):
         # Without its user, keisi-approve-verify cannot run.
         hubonly.succeed("userdel shiphub-verify")
-        req = approved("solo", solo_sha, COMMIT_C, "v2026.12.11", COMMIT_B, m=hubonly)
+        req = approved("solo", solo_sha, COMMIT_D, "v2026.12.12", COMMIT_C, m=hubonly)
         status, out = ssh(req, stdin="/root/solo.bin", m=hubonly)
         assert status == 78 and "keisi-hub-deploy: the approval could not be checked; nothing deployed" in out, (status, out)
         hubonly.succeed(f"test -f {NONCES}/solo.{req.split(' ')[7]}")
-        assert_live("solo", COMMIT_B, "v2026.12.10", solo_sha, m=hubonly)
+        assert_live("solo", COMMIT_C, "v2026.12.11", solo_sha, m=hubonly)
 
     with subtest("the Match block forces keisi-receive-hub even for a key without restrict"):
         box.succeed(
