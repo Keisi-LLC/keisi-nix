@@ -550,7 +550,7 @@ password or key is blanked out, and the code around it is sent. A file is
 left out if its name says it holds secrets (`.env`), or if it isn't certain
 where its secret starts and ends; so are the changes of generated files (templ's `_templ.go`)
 when the change is too large with them. The review page lists them, and they
-count as a missing review. A change that is still over `inputLimit` is not
+count as a missing review. This is a best effort, not a guarantee (see below). A change that is still over `inputLimit` is not
 sent at all ("Not reviewed: too large").
 
 Each review asks every reviewer once, and the summarizer once more: with two
@@ -599,6 +599,15 @@ unfree (`nixpkgs.config.allowUnfreePredicate`). The other options are
   and its own empty directory. What a model writes is cut to printable ASCII
   with its web addresses broken up, and a reply holding a piece of a
   credential is thrown away.
+- **Secrets are filtered as well as a program can tell them.** Found are the
+  known forms of keys and tokens, logins in addresses, long random strings,
+  and what a setting called `password`, `token`, `apiKey` and the like is
+  given, unless that is clearly something else: a label, a name, a
+  placeholder, a path. Not found, for instance: a password under a name that
+  doesn't say so, in a sentence of a comment or document, shorter than six
+  characters, or one that reads like a name or a message (`my-secret`). A
+  password in the code can reach the providers, and everyone who reads the
+  repository has it anyway: keep them out of the code.
 - A model can still miss things, or be talked out of mentioning them by the
   code it reads. It is a second opinion, not a check.
 
