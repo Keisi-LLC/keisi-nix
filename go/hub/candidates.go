@@ -26,7 +26,8 @@ import (
 // The hub decides both from what the servers say and from its own history;
 // the browser names an app and a target, or a history entry, and nothing
 // else. At prepare everything is asked again (stillOffered), and the binary
-// must be the one the hub sent before, by its SHA-256.
+// must be, by its SHA-256, the one the automatic target says it runs, or the
+// one the hub sent when the release was live before.
 
 // candidate is what the hub knows about one (app, target) of an automatic
 // app, in memory: the pair of commits it last looked at, and the review of
@@ -171,12 +172,7 @@ func (s *Server) candidateStep(ctx context.Context, app, target string) {
 			}
 			return
 		}
-		c.Review = ""
-	}
-	if id := s.openCandidate(app, target, home.Commit, prod.Commit); id != "" {
-		s.cands.set(app, target, candidate{Commit: c.Commit, Base: c.Base, Review: id, Next: now.Add(recheckReview)})
-		s.reviewInBackground(id)
-		return
+		c = candidate{Commit: c.Commit, Base: c.Base} // gone, or over: look again now
 	}
 	if now.Before(c.Next) {
 		return
@@ -184,13 +180,18 @@ func (s *Server) candidateStep(ctx context.Context, app, target string) {
 	c.Making = true
 	s.cands.set(app, target, c)
 	c.Making = false
-	id, code, msg, passing := s.makeCandidate(ctx, app, target, home, prod)
+	// What prepare would refuse whatever the review says is not offered.
+	id, code, msg, passing := "", "", "", true
+	if _, prob := s.installed(ctx, app, auto.Target, liveOf(home)); prob != nil {
+		code, msg = prob.code, prob.msg
+	} else if id = s.openCandidate(app, target, home.Commit, prod.Commit); id == "" {
+		id, code, msg, passing = s.makeCandidate(ctx, app, target, home, prod)
+	}
 	if ctx.Err() != nil {
 		return
 	}
 	if id != "" {
 		s.cands.set(app, target, candidate{Commit: c.Commit, Base: c.Base, Review: id, Next: now.Add(recheckReview)})
-		s.logf("keisi-hub: review %s: %s %s is ready to look at for %s (live there: %s)", id, app, home.Tag, target, prod.Commit)
 		s.reviewInBackground(id)
 		return
 	}
@@ -210,7 +211,7 @@ func liveOf(c cellState) review.LiveState {
 }
 
 // makeCandidate reviews home's live build against prod's. passing: the
-// refusal is trouble reaching GitHub, worth another try soon.
+// refusal is trouble that may pass, worth another try soon.
 func (s *Server) makeCandidate(ctx context.Context, app, target string, home, prod cellState) (id, code, msg string, passing bool) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
@@ -233,7 +234,6 @@ func (s *Server) makeCandidate(ctx context.Context, app, target string, home, pr
 		return "", code, msg, false
 	}
 	m := &reviewMeta{Kind: reviewCandidate, Home: home.Target, HomeWhen: home.When}
-	_, m.HomeSent = s.sentBuild(app, home.Target, home.Commit, home.When)
 	if id, err = s.storeReview(rv, m); err != nil {
 		if errors.Is(err, errReviewTooLarge) {
 			return "", "too-large", tooLargeText(), false
@@ -241,6 +241,7 @@ func (s *Server) makeCandidate(ctx context.Context, app, target string, home, pr
 		s.logf("keisi-hub: cannot store a review: %v", err)
 		return "", "internal", "The review could not be saved on the hub.", true
 	}
+	s.logf("keisi-hub: review %s: %s %s is ready to look at for %s (live there: %s)", id, app, home.Tag, target, prod.Commit)
 	return id, "", "", false
 }
 
@@ -378,16 +379,50 @@ func (s *Server) approvable(m *reviewMeta) *offerProblem {
 	return nil
 }
 
+// askTrouble is why a server did not say what it runs.
+func askTrouble(home string, err error) *offerProblem {
+	switch {
+	case errors.Is(err, ErrRemote):
+		return &offerProblem{code: "unreachable", msg: home + " can't be reached, so it can't say which build it runs. Only the build that runs there can be shipped. Try again when it can be reached."}
+	case errors.Is(err, ErrOldServer):
+		return &offerProblem{code: "old-server", msg: home + " needs an update first: it can't say yet exactly which build it runs. Update that server, then try again."}
+	}
+	return &offerProblem{code: "bad-reply", msg: home + " gave an unexpected answer when asked which build it runs. Look at that server."}
+}
+
+// installed asks the automatic target exactly which binary it runs, and
+// returns its SHA-256. It must be the build that live, the same server's
+// answer to `live`, names; and the one the hub sent there, if the hub knows
+// what it sent. Without a clear answer there is nothing to ship: the same
+// commit can be built twice, and only one of the two was tried.
+func (s *Server) installed(ctx context.Context, app, home string, live review.LiveState) (string, *offerProblem) {
+	refuse := func(code, msg string) (string, *offerProblem) { return "", &offerProblem{code: code, msg: msg} }
+	build, sha, err := askBuild(ctx, s.remote, home, app)
+	switch {
+	case err != nil:
+		return "", askTrouble(home, err)
+	case live.Kind != review.LiveCommit || build.Kind != review.LiveCommit:
+		return refuse("unknown", home+" doesn't know which build of "+app+" it runs: something was changed there by hand. Ship "+app+" to it once with keisi-ship.")
+	case build != live:
+		return refuse("moved", home+" changed while it was being asked. Try again in a minute.")
+	}
+	if sent, known := s.sentBuild(app, home, live.Commit, live.When); known && sent != sha {
+		s.logf("keisi-hub: %s: %s runs %s with SHA-256 %s, but the hub sent %s", app, home, live.Commit, sha, sent)
+		return refuse("mismatch", home+" runs another build than the one the hub sent there. The next merge makes a build that can be shipped.")
+	}
+	return sha, nil
+}
+
 // stillOffered asks the automatic target again, right before an approval is
-// prepared: the build on offer must be what is live there this moment.
-// sent is the SHA-256 the binary must have ("": unknown, the hub did not
-// send it there, which the pages say).
-func (s *Server) stillOffered(ctx context.Context, m *reviewMeta) (sent string, prob *offerProblem) {
+// prepared and once more before it is sent: the build on offer must be what
+// runs there this moment. sha is the SHA-256 the binary must have ("": a
+// tag's, which has nothing to be compared with).
+func (s *Server) stillOffered(ctx context.Context, m *reviewMeta) (sha string, prob *offerProblem) {
 	switch m.Kind {
 	case reviewBack:
 		h := s.historyEntry(m.BackTo)
 		if h == nil || !goBackTo(h, m.App, m.Target) || h.Commit != m.Commit {
-			return "", &offerProblem{code: "history", msg: "The hub's history no longer says this release was live on " + m.Target + ". Nothing was prepared."}
+			return "", &offerProblem{code: "history", msg: "The hub's history no longer says this release was live on " + m.Target + "."}
 		}
 		return h.SHA256, nil
 	case reviewCandidate:
@@ -401,13 +436,20 @@ func (s *Server) stillOffered(ctx context.Context, m *reviewMeta) (sent string, 
 	live, err := askLive(ctx, s.remote, home, m.App)
 	s.dash.setLive(m.App, home, live, err)
 	if err != nil {
-		return "", &offerProblem{code: "unreachable", msg: home + " could not be asked which build it runs. Only a build that runs there can be shipped, so nothing was prepared."}
+		return "", askTrouble(home, err)
 	}
-	if live.Kind != review.LiveCommit || live.Commit != m.Commit {
-		return "", &offerProblem{code: "superseded", superseded: true, msg: home + " runs another build now. Nothing was prepared. Look at the dashboard for the new review."}
+	if live.Kind == review.LiveCommit && live.Commit != m.Commit {
+		return "", &offerProblem{code: "superseded", superseded: true, msg: home + " runs another build now. Look at the dashboard for the new review."}
 	}
-	sent, _ = s.sentBuild(m.App, home, live.Commit, live.When)
-	return sent, nil
+	return s.installed(ctx, m.App, home, live)
+}
+
+// endReview ends a review whose offer is over.
+func (s *Server) endReview(m *reviewMeta) {
+	m.Superseded = s.now().UTC()
+	s.saveMeta(m)
+	s.stopRuns(m.ID)
+	s.kickCandidates()
 }
 
 // cellsMoved: what the hub last heard from the servers already says that

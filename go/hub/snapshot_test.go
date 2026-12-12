@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"keisi.dev/keisi-nix/go/aireview/client"
 	"keisi.dev/keisi-nix/go/internal/fakegithub"
@@ -101,6 +102,31 @@ func TestSnapshots(t *testing.T) {
 	b.merge("Next", map[string]string{"main.go": "package main\n"})
 	b.step()
 	save("auto-review-superseded", bc.do("GET", "/review/"+old, nil, nil))
+
+	// Backups that stopped, no good backup for a deploy, and a reviewer
+	// without a key.
+	n := newAutoEnv(t, func(e *env) {
+		ai := twoReviewers(nil)
+		ai.List.Reviewers = ai.List.Reviewers[:1]
+		e.deps.Reviewers, e.cfg.ReviewExpected = ai, []string{"Claude", "GPT"}
+		e.rm.backup = map[string]string{testApp + " " + prod: "bad 2026-12-03T04:00:00Z", testApp + " " + home: "ok " + e.when(2*time.Hour)}
+	})
+	nc := n.login()
+	nid := n.ship()
+	n.backups(1)
+	n.look()
+	save("backups-dashboard", nc.do("GET", "/", nil, nil))
+	save("no-key-review", nc.do("GET", "/review/"+nid, nil, nil))
+	n.gh.Rebuild(fakegithub.Release, "again")
+	nc.prepare(nid)
+	save("rebuilt-review", nc.do("GET", "/review/"+nid, nil, nil))
+	n.merge("No backup", map[string]string{"main.go": "package main\n"})
+	n.remote(func(f *fakeRemote) { f.autoExit, f.backupErr = exitNoBackup, map[string]error{prod: ErrRemote} })
+	nst := n.step()
+	n.backups(26)
+	n.s.dash.pollLive(t.Context())
+	save("no-backup-dashboard", nc.do("GET", "/", nil, nil))
+	save("no-backup-job", nc.do("GET", "/job/"+nst.Job, nil, nil))
 
 	// A first install: no key enrolled.
 	e.cfg.EnrolledKeysFile = ""

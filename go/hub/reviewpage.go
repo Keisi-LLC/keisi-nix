@@ -92,6 +92,8 @@ func (s *Server) getReview(w http.ResponseWriter, r *http.Request, sess *session
 	v.Reload = v.Open && v.Verdict.Running
 	v.CanAsk = v.Open && s.canAsk(m, v.Verdict)
 	if m.Kind == reviewCandidate {
+		// Whoever shipped it there: a server records a build as live only
+		// after its health check passed.
 		v.Home = m.Home
 		if t, err := time.Parse(time.RFC3339, m.HomeWhen); err == nil {
 			v.HomeSince = utc(t) + " (" + since(t, s.now()) + ")"

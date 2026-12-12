@@ -102,6 +102,7 @@ const (
 	wordFailedHealth
 	wordFailedRefused
 	wordFailedDamaged
+	wordFailedBackup
 	wordFailedDiffers
 	wordFailedUnknown
 	wordFailedTries
@@ -128,6 +129,7 @@ var autoWords = [...]string{
 	wordFailedHealth:  "The new version failed and was undone",
 	wordFailedRefused: "This server refused the new version",
 	wordFailedDamaged: "The upload arrived damaged",
+	wordFailedBackup:  "Not deployed: there is no good backup",
 	wordFailedDiffers: "Deployed, but something else is live",
 	wordFailedUnknown: "The last deploy did not go live",
 	wordFailedTries:   "Gave up after several tries",
@@ -203,6 +205,13 @@ type dashCellView struct {
 	HasJob bool
 	Job    safe.ID
 
+	// The app's backups there: when they were last proven, and how long ago
+	// that is; when the server last answered about them.
+	Backup      backupState
+	BackupWhen  safe.Time
+	BackupAgo   safe.Built
+	BackupAsked safe.Time
+
 	// For an automatic app: Home is its automatic target. Any other cell has
 	// an Offer, and Only if it is the only one ("Production").
 	Home, Only bool
@@ -244,8 +253,6 @@ type approveView struct {
 	// whether some are still being written.
 	Flags, Missing int
 	Running        bool
-	// NotCompared: the hub did not send this build to the automatic target.
-	NotCompared bool
 	// Back: this goes back to an earlier release. Tagged: Tag is a git tag.
 	Back, Tagged bool
 	// Over: superseded, or not shipped this way any more. Shipped: done.

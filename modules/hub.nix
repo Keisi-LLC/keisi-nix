@@ -92,6 +92,7 @@ let
     # "" without reviewers: every page then says that none are set up.
     reviewSocket = if cfg.review.socket == null then "" else cfg.review.socket;
     reviewInputLimit = if cfg.review.socket == null then 0 else cfg.review.inputLimit;
+    reviewExpected = cfg.review.expected;
     targets = lib.mapAttrs (n: t: { inherit (t) host; knownHostsFile = "${knownHosts n t}"; }) cfg.targets;
     ssh = "${pkgs.openssh}/bin/ssh";
     sshKeyFile = "${credDir}/ssh-key";
@@ -108,6 +109,7 @@ let
 in
 {
   # services.keisi-hub.review: AI models' second opinion, off by default.
+  # (Its `expected` is the hub's own: it counts without any reviewer too.)
   imports = [ ./hub-review.nix ];
 
   options.services.keisi-hub = {
@@ -446,6 +448,10 @@ in
       {
         assertion = lib.all (o: builtins.match "[A-Za-z0-9-]+" o != null) (lib.attrNames cfg.githubTokenFiles);
         message = "services.keisi-hub.githubTokenFiles: keys are GitHub owner names.";
+      }
+      {
+        assertion = lib.length cfg.review.expected <= 8 && lib.allUnique cfg.review.expected;
+        message = "services.keisi-hub.review.expected: at most 8 names, each once.";
       }
       {
         assertion = test.testGitHubBaseURL == null || lib.hasPrefix "https://" test.testGitHubBaseURL;

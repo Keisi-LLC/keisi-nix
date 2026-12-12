@@ -34,6 +34,15 @@ type cellState struct {
 	Tag     string    `json:"tag"`
 	When    string    `json:"when"`
 	Err     int       `json:"err"` // cellErr
+
+	// Backups (backups.go): the last answer to `backup`, "ok", "bad" or ""
+	// (none, or not checked there), since when ("": never proven), when it
+	// came, and when the operator was last told that something is wrong
+	// (zero: nothing to take back).
+	Backup      string    `json:"backup,omitempty"`
+	BackupWhen  string    `json:"backupWhen,omitempty"`
+	BackupAsked time.Time `json:"backupAsked,omitzero"`
+	BackupTold  time.Time `json:"backupTold,omitzero"`
 }
 
 type tagState struct {
@@ -86,7 +95,7 @@ func newDashboard(s *Server) *dashboard {
 
 func (f *dashFile) valid() bool {
 	for _, c := range f.Cells {
-		if c == nil || !approve.ValidTarget(c.Target) || c.Kind < 0 || c.Kind > 3 || c.Err < 0 || c.Err > 2 {
+		if c == nil || !approve.ValidTarget(c.Target) || c.Kind < 0 || c.Kind > 3 || c.Err < 0 || c.Err > 2 || !c.backupValid() {
 			return false
 		}
 		if _, err := ParseAppName(c.App); err != nil {
@@ -315,16 +324,17 @@ func (d *dashboard) pollTags(ctx context.Context) {
 	}
 }
 
-// loop polls until ctx ends: servers every PollSeconds, GitHub every
-// GitHubPollSeconds, or at once when kicked.
+// loop polls until ctx ends: servers every PollSeconds (their backups every
+// hour), GitHub every GitHubPollSeconds, or at once when kicked.
 func (d *dashboard) loop(ctx context.Context) {
 	live := time.NewTicker(time.Duration(d.s.cfg.PollSeconds) * time.Second)
 	gh := time.NewTicker(time.Duration(d.s.cfg.GitHubPollSeconds) * time.Second)
-	clean := time.NewTicker(time.Hour)
+	hourly := time.NewTicker(backupEvery)
 	defer live.Stop()
 	defer gh.Stop()
-	defer clean.Stop()
+	defer hourly.Stop()
 	d.pollLive(ctx)
+	d.pollBackups(ctx)
 	d.pollTags(ctx)
 	d.notify(ctx)
 	for {
@@ -341,8 +351,9 @@ func (d *dashboard) loop(ctx context.Context) {
 			d.pollLive(ctx)
 			d.pollTags(ctx)
 			d.notify(ctx)
-		case <-clean.C:
+		case <-hourly.C:
 			d.s.cleanup()
+			d.pollBackups(ctx)
 		}
 	}
 }
@@ -365,6 +376,7 @@ func (d *dashboard) refresh(ctx context.Context) {
 	d.pollLive(ctx)
 	d.pollTags(ctx)
 	d.notify(ctx)
+	d.pollBackups(ctx)
 }
 
 // ---- Web Push ------------------------------------------------------------------------
@@ -696,6 +708,8 @@ func (s *Server) dashApps(now time.Time) (safe.Time, []dashAppView) {
 					cv.LiveNewer = !cv.UpToDate && !cv.CanReview
 				}
 			}
+			cv.Backup, cv.BackupWhen, cv.BackupAsked = c.backups(now), c.provenAt(), safe.At(c.BackupAsked)
+			cv.BackupAgo = safe.Ago(cv.BackupWhen, now)
 			if j, busy := s.appTargetBusy(app, tg); busy {
 				cv.HasJob = true
 				cv.Job, _ = safe.ParseID(j)
@@ -724,7 +738,7 @@ func (s *Server) autoView(a *autoApp) autoView {
 	waits := map[string]autoWord{whyNone: wordSoon, whyUnreachable: wordUnreachable, whyBadReply: wordBadReply, whyBusy: wordBusy,
 		whyMoved: wordSoon, whyCopy: wordCopy, whyLost: wordLost, whyDownload: wordDownload}
 	fails := map[string]autoWord{whyUnusable: wordBuildUnusable, whyRefused: wordFailedRefused, whyDamaged: wordFailedDamaged,
-		whyHealth: wordFailedHealth, whyDiffers: wordFailedDiffers, whyUnknown: wordFailedUnknown, whyTries: wordFailedTries, whyState: wordState}
+		whyHealth: wordFailedHealth, whyBackup: wordFailedBackup, whyDiffers: wordFailedDiffers, whyUnknown: wordFailedUnknown, whyTries: wordFailedTries, whyState: wordState}
 	switch st.Phase {
 	case autoWaiting:
 		v.Word = wordBuilding

@@ -60,7 +60,7 @@
 </section>
 <section class="card">
 <h2>Notifications</h2>
-<p class="mute">A notification when something is ready to ship, or an automatic deploy failed. On an iPhone, add this page to the Home Screen first, and turn them on from there.</p>
+<p class="mute">A notification when something is ready to ship, an automatic deploy failed, or backups stopped. On an iPhone, add this page to the Home Screen first, and turn them on from there.</p>
 <p id="pushmsg" class="mute" role="status"></p>
 <p><button id="pushon" type="button" class="secondary" hidden>Turn on notifications</button>
 <button id="pushoff" type="button" class="secondary" hidden>Turn off notifications</button></p>
@@ -72,4 +72,7 @@
 {{end}}
 {{define "live"}}{{if eq .State 1}}live: {{.Tag}} <code>{{.Commit.Short}}</code>, since {{.When}}{{else if eq .State 2}}live: none. Ship once from a Mac with keisi-ship.{{else if eq .State 3}}live: unknown. Ship once from a Mac with keisi-ship.{{else}}not asked yet{{end}}{{end}}
 {{define "trouble"}}{{if eq .Err 1}}<br><span class="pill bad">cannot reach {{.Target}}</span>{{else if eq .Err 2}}<br><span class="pill bad">{{.Target}} gave an answer keisi-ship would refuse</span>{{end}}
-{{if .Stale}}<br><span class="pill warn">not current: last answer {{.Checked}}</span>{{end}}{{end}}
+{{if .Stale}}<br><span class="pill warn">not current: last answer {{.Checked}}</span>{{end}}
+{{if eq .Backup 1}}<br><span class="mute">Backups checked {{.BackupAgo}}</span>
+{{else if eq .Backup 2}}<br><span class="bad">Backups: {{if .BackupWhen.IsZero}}never proven{{else}}not proven since {{.BackupWhen.Day}}{{end}}</span><br><span class="mute">On {{.Target}}, <code>sudo keisi-backup-check</code> says what's wrong.</span>
+{{else if eq .Backup 3}}<br><span class="bad">Backups: can't tell whether they run</span><br><span class="mute">No answer from {{.Target}} about them since {{.BackupAsked}}.</span>{{end}}{{end}}

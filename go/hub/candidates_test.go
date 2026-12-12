@@ -12,6 +12,7 @@ import (
 	"keisi.dev/keisi-nix/go/approve"
 	"keisi.dev/keisi-nix/go/internal/fakegithub"
 	"keisi.dev/keisi-nix/go/internal/softauthn"
+	"keisi.dev/keisi-nix/go/review"
 )
 
 // Merge, automatic deploy, review, approval, production.
@@ -29,7 +30,7 @@ func TestShipToProduction(t *testing.T) {
 
 	id := e.ship()
 	m, _ := e.s.loadMeta(id)
-	if m.Kind != reviewCandidate || m.Target != prod || m.Commit != fakegithub.Release || m.Base != fakegithub.Base || !m.HomeSent || m.Home != home {
+	if m.Kind != reviewCandidate || m.Target != prod || m.Commit != fakegithub.Release || m.Base != fakegithub.Base || m.Home != home {
 		t.Fatalf("%+v", m)
 	}
 	if again := e.look(); again != id {
@@ -41,7 +42,7 @@ func TestShipToProduction(t *testing.T) {
 	}
 	page := c.page("/review/" + id)
 	wantIn(t, "review", page, "Ship demo to production?", "1 commit since what is live there", "On home", "Passed", `href="/review/`+id+`/approve"`, "/review/"+id+"/diff")
-	wantNot(t, "review", page, "can&#39;t be compared", "<script")
+	wantNot(t, "review", page, "<script")
 
 	ap := c.page("/review/" + id + "/approve")
 	wantIn(t, "approve", ap, `id="prepare"`, "<span>Flags</span>")
@@ -136,7 +137,7 @@ func TestMismatchIsRefused(t *testing.T) {
 	if m := c.prepare(id); m["code"] != "mismatch" || e.rm.nonceN != 0 {
 		t.Fatal(m)
 	}
-	wantIn(t, "review", c.page("/review/"+id), "is not the one the hub sent to home", e.gh.BinarySHA256(fakegithub.Release))
+	wantIn(t, "review", c.page("/review/"+id), "GitHub&#39;s build of this version is not the one that runs on home", "The next merge makes a build that can be.")
 	if d, _ := filepath.Glob(filepath.Join(e.s.reviewDir(id), "dl-*")); len(d) != 0 {
 		t.Fatal("the download was kept")
 	}
@@ -145,38 +146,166 @@ func TestMismatchIsRefused(t *testing.T) {
 	}
 }
 
-// A build keisi-ship put on the automatic target can be shipped, and says
-// that it cannot be compared: on the review page, the approve page, and in
-// the number of flags.
+// The hub's history is gone and GitHub has built the same commit again: the
+// staging server still says which of the two binaries it runs, and only that
+// one can be shipped.
+func TestRebuiltWithoutHistory(t *testing.T) {
+	e := newAutoEnv(t, nil)
+	c := e.login()
+	id := e.ship()
+	if err := os.Remove(filepath.Join(e.cfg.StateDir, "history.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	e.gh.Rebuild(fakegithub.Release, "built again")
+	if m := c.prepare(id); m["code"] != "mismatch" || e.rm.nonceN != 0 {
+		t.Fatal(m)
+	}
+	wantIn(t, "review", c.page("/review/"+id), "is not the one that runs on home")
+	wantIn(t, "approve", c.page("/review/"+id+"/approve"), `id="prepare"`)
+	// The build that runs there is fine, with or without the history.
+	e.gh.Rebuild(fakegithub.Release, "")
+	if j := c.approveIt(id); !jobConfirmed(j) || j.SHA256 != e.rm.sha[testApp+" "+home] {
+		t.Fatalf("%+v", j)
+	}
+}
+
+// Whoever shipped it to staging: what counts is the binary that is there.
 func TestNotSentByTheHub(t *testing.T) {
 	e := newAutoEnv(t, nil)
 	c := e.login()
 	e.gh.SetBranch(fakegithub.Release, "")
 	e.rm.setLive(testApp, home, fakegithub.Release, fakegithub.ReleaseTag)
 	id := e.look()
-	m, _ := e.s.loadMeta(id)
-	if m == nil || m.HomeSent {
-		t.Fatalf("%+v", m)
-	}
-	const say = "This build wasn&#39;t sent to home by the hub, so it can&#39;t be compared"
-	wantIn(t, "review", c.page("/review/"+id), say, "Not seen by the hub")
-	wantIn(t, "approve", c.page("/review/"+id+"/approve"), "can't be compared")
 	if j := c.approveIt(id); !jobConfirmed(j) {
 		t.Fatalf("%+v", j)
 	}
 
-	// The hub sent it, then keisi-ship shipped the same commit again: what
-	// runs there now is not known to be the hub's.
+	// Another build of the same commit, long after the hub's.
 	e = newAutoEnv(t, nil)
 	c = e.login()
 	id = e.ship()
-	wantNot(t, "review", c.page("/review/"+id), say)
 	e.clk.add(time.Hour)
-	e.rm.setLive(testApp, home, fakegithub.Release, fakegithub.ReleaseTag)
-	if m := c.prepare(id); m["ok"] != true {
+	e.rm.setBuild(testApp, home, fakegithub.Release, fakegithub.ReleaseTag, strings.Repeat("a", 64))
+	if m := c.prepare(id); m["code"] != "mismatch" || e.rm.nonceN != 0 {
 		t.Fatal(m)
 	}
-	wantIn(t, "approve", c.page("/review/"+id+"/approve"), "can't be compared")
+}
+
+// What the hub knows it sent must be what the server says it runs.
+func TestHistoryMustAgree(t *testing.T) {
+	e := newAutoEnv(t, nil)
+	c := e.login()
+	id := e.ship()
+	p := filepath.Join(e.cfg.StateDir, "history.jsonl")
+	b, _ := os.ReadFile(p)
+	os.WriteFile(p, []byte(strings.ReplaceAll(string(b), e.gh.BinarySHA256(fakegithub.Release), strings.Repeat("a", 64))), 0o600)
+	if m := c.prepare(id); m["code"] != "mismatch" || e.rm.nonceN != 0 {
+		t.Fatal(m)
+	}
+	wantIn(t, "review", c.page("/review/"+id), "home runs another build than the one the hub sent there")
+}
+
+// Without a clear answer about the binary on staging nothing is prepared, and
+// nothing new is offered; both say why.
+func TestNoClearAnswerAboutTheBuild(t *testing.T) {
+	c40, a64, when := fakegithub.Release, strings.Repeat("a", 64), "2026-12-01T10:00:00Z"
+	for name, cs := range map[string]struct {
+		build string
+		err   error
+		code  string
+		say   string
+	}{
+		"an old server":    {err: ErrOldServer, code: "old-server", say: "home needs an update first"},
+		"unreachable":      {err: ErrRemote, code: "unreachable", say: "home can&#39;t be reached"},
+		"none":             {build: "keisi-build demo none\n", code: "unknown", say: "home doesn&#39;t know which build of demo it runs"},
+		"unknown":          {build: "keisi-build demo unknown\n", code: "unknown", say: "Ship demo to it once with keisi-ship."},
+		"garbage":          {build: "hello\n", code: "bad-reply", say: "home gave an unexpected answer"},
+		"without the hash": {build: "keisi-build demo " + c40 + " v2026.12.10 " + when + "\n", code: "bad-reply", say: "home gave an unexpected answer"},
+		"another commit":   {build: "keisi-build demo " + fakegithub.Base + " v2026.12.10 " + when + " " + a64 + "\n", code: "moved", say: "home changed while it was being asked"},
+		"another deploy":   {build: "keisi-build demo " + c40 + " v2026.12.10 " + when + " " + a64 + "\n", code: "moved", say: "Try again in a minute."},
+	} {
+		t.Run(name, func(t *testing.T) {
+			broken := func(f *fakeRemote) { f.build, f.buildErr = map[string]string{home: cs.build}, cs.err }
+			e := newAutoEnv(t, nil)
+			c := e.login()
+			id := e.ship()
+			e.remote(broken)
+			if m := c.prepare(id); m["code"] != cs.code || e.rm.nonceN != 0 {
+				t.Fatal(m)
+			}
+			wantIn(t, "review", c.page("/review/"+id), cs.say, "Nothing was shipped.")
+			// It passes: the same review can be approved.
+			e.remote(func(f *fakeRemote) { f.build, f.buildErr = nil, nil })
+			if m := c.prepare(id); m["ok"] != true {
+				t.Fatal(m)
+			}
+
+			e = newAutoEnv(t, nil)
+			c = e.login()
+			e.remote(broken)
+			e.step()
+			if id := e.look(); id != "" {
+				t.Fatal("offered what prepare refuses")
+			}
+			wantIn(t, "dashboard", c.page("/"), "/offer/demo/prod")
+			wantIn(t, "offer", c.page("/offer/demo/prod"), cs.say)
+			e.remote(func(f *fakeRemote) { f.build, f.buildErr = nil, nil })
+			e.clk.add(2 * time.Minute)
+			if id := e.look(); id == "" {
+				t.Fatal("not looked at again")
+			}
+		})
+	}
+}
+
+func TestParseBuild(t *testing.T) {
+	a, sha, when := strings.Repeat("a", 40), strings.Repeat("b", 64), "2026-12-01T10:00:00Z"
+	good := "keisi-build demo " + a + " v2026.12.10.2 " + when + " " + sha + "\n"
+	if l, s, err := parseBuild("demo", []byte(good)); err != nil || s != sha ||
+		l != (review.LiveState{Kind: review.LiveCommit, Commit: a, Tag: "v2026.12.10.2", When: when}) {
+		t.Fatalf("%+v %s %v", l, s, err)
+	}
+	for r, k := range map[string]review.LiveKind{"keisi-build demo none\n": review.LiveNone, "keisi-build demo unknown\n": review.LiveUnknown} {
+		if l, s, err := parseBuild("demo", []byte(r)); err != nil || s != "" || l != (review.LiveState{Kind: k}) {
+			t.Fatalf("%q: %+v %s %v", r, l, s, err)
+		}
+	}
+	for _, bad := range []string{"", "\n", strings.TrimSuffix(good, "\n"), good + "\n", good + good, " " + good, strings.Replace(good, "demo", "other", 1),
+		strings.Replace(good, "demo ", "demo  ", 1), strings.Replace(good, "build", "live", 1), strings.ToUpper(good), strings.Replace(good, "bb", "b", 1),
+		strings.Replace(good, sha, sha+"b", 1), strings.Replace(good, "v2026.12.10.2", "v2026.12.10.", 1), strings.Replace(good, when, "2026-12-01 10:00:00Z", 1),
+		strings.Replace(good, "\n", "\r\n", 1), strings.Replace(good, "\n", " x\n", 1), "keisi-build demo none " + sha + "\n", "keisi-build demo none", "keisi-build demo\n"} {
+		if l, s, err := parseBuild("demo", []byte(bad)); err == nil || s != "" || l != (review.LiveState{}) {
+			t.Errorf("%q: accepted", bad)
+		}
+	}
+}
+
+// An approval that an older hub prepared, perhaps without comparing the
+// binary, can't be used; nor can such a hub's review make trouble.
+func TestOlderHubsApproval(t *testing.T) {
+	for _, extra := range []string{"", ` "uncompared": true,`} {
+		e := newAutoEnv(t, nil)
+		c := e.login()
+		id := e.ship()
+		m := c.prepare(id)
+		p := e.s.pendingPath(id)
+		b, _ := os.ReadFile(p)
+		old := strings.Replace(string(b), `"version": 2,`, `"version": 1,`+extra, 1)
+		if old == string(b) {
+			t.Fatal(old)
+		}
+		os.WriteFile(p, []byte(old), 0o600)
+		mp := filepath.Join(e.s.reviewDir(id), "meta.json")
+		mb, _ := os.ReadFile(mp)
+		os.WriteFile(mp, []byte(strings.Replace(string(mb), `"home":`, `"homeSent": true, "home":`, 1)), 0o600)
+		wantNot(t, "approve", c.page("/review/"+id+"/approve"), `id="approve"`)
+		if r := c.approve(id, sign(e.key, b64d(t, m["challenge"].(string)), softauthn.Options{})); r.Code != http.StatusConflict || len(e.rm.deploys) != 0 {
+			t.Fatal(r.Code, r.Body)
+		}
+		if j := c.approveIt(id); !jobConfirmed(j) {
+			t.Fatalf("%+v", j)
+		}
+	}
 }
 
 // A newer build on the automatic target, or another release in production,
@@ -204,7 +333,7 @@ func TestSuperseded(t *testing.T) {
 	}
 	page := c.page("/review/" + id)
 	wantIn(t, "review", page, "This is out of date")
-	wantNot(t, "review", page, "/approve\"", "can&#39;t be compared")
+	wantNot(t, "review", page, "/approve\"")
 	wantNot(t, "approve", c.page("/review/"+id+"/approve"), `id="prepare"`, `id="approve"`)
 
 	// Home is rolled back by hand: the servers are asked at prepare.
@@ -248,6 +377,49 @@ func TestSupersededAtApprove(t *testing.T) {
 	}
 	if r := c.approve(id, sign(e.key, ch, softauthn.Options{})); r.Code != http.StatusConflict || len(e.rm.deploys) != 0 {
 		t.Fatal("still usable")
+	}
+}
+
+// Something else is shipped to staging between the prepare and the touch, and
+// the hub has not looked since: it asks once more before it sends anything.
+func TestStagingChangesBeforeTheTouch(t *testing.T) {
+	for name, cs := range map[string]struct {
+		change func(e *env)
+		code   string
+		over   bool
+	}{
+		"another commit": {func(e *env) { e.rm.setLive(testApp, home, fakegithub.Base, fakegithub.BaseTag) }, "superseded", true},
+		"another build of it": {func(e *env) {
+			e.clk.add(time.Minute) // in the history's reach: it disagrees
+			e.rm.setBuild(testApp, home, fakegithub.Release, fakegithub.ReleaseTag, strings.Repeat("a", 64))
+		}, "mismatch", false},
+		"another build of it, no history": {func(e *env) {
+			os.Remove(filepath.Join(e.cfg.StateDir, "history.jsonl"))
+			e.rm.setBuild(testApp, home, fakegithub.Release, fakegithub.ReleaseTag, strings.Repeat("a", 64))
+		}, "mismatch", false},
+		"gone": {func(e *env) { e.remote(func(f *fakeRemote) { f.down[home] = true }) }, "unreachable", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newAutoEnv(t, nil)
+			c := e.login()
+			id := e.ship()
+			m := c.prepare(id)
+			if m["ok"] != true {
+				t.Fatal(m)
+			}
+			cs.change(e)
+			a := sign(e.key, b64d(t, m["challenge"].(string)), softauthn.Options{})
+			if r := c.approve(id, a); r.Code != http.StatusForbidden || r.json(t)["code"] != cs.code {
+				t.Fatal(r.Code, r.Body)
+			}
+			wantIn(t, "review", c.page("/review/"+id), "Nothing was shipped, and the approval is used up.")
+			if r := c.approve(id, a); r.Code != http.StatusConflict || len(e.rm.deploys) != 0 {
+				t.Fatal("still usable")
+			}
+			if m, _ := e.s.loadMeta(id); m.Superseded.IsZero() == cs.over {
+				t.Fatalf("%+v", m)
+			}
+		})
 	}
 }
 

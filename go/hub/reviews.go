@@ -73,7 +73,7 @@ type reviewMeta struct {
 	// live there.
 	Home     string `json:"home,omitempty"`
 	HomeWhen string `json:"homeWhen,omitempty"`
-	// HomeSent: the hub sent it there itself, so its SHA-256 is known.
+	// HomeSent is an older hub's, read and not used.
 	HomeSent bool `json:"homeSent,omitempty"`
 	// OnBranch, of a tag for production: onBranchYes or onBranchNo, whether
 	// its commit is on the repository's default branch; "": not known.

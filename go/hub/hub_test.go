@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -820,7 +821,7 @@ func TestJobStates(t *testing.T) {
 		return r.json(t)["job"].(string)
 	}
 	for code, words := range map[int]string{76: "changed while you were reviewing", 75: "is busy: another deploy", 77: "its nonce is unknown, expired or already used", 78: "could not check the approval",
-		97: "arrived damaged", 2: "refused the request", 1: "is NOT confirmed live"} {
+		74: "There was no good backup of demo on box, so nothing was deployed", 97: "arrived damaged", 2: "refused the request", 1: "is NOT confirmed live"} {
 		e.rm.exit = code
 		j := e.waitJob(ship())
 		if j.State != jobFailed || j.Exit != code {
@@ -994,9 +995,12 @@ func TestConfig(t *testing.T) {
 		"bad host": mut(func(c map[string]any) {
 			c["targets"] = map[string]any{"box": map[string]any{"host": "-oProxyCommand=x", "knownHostsFile": "/k"}}
 		}),
-		"trailing data": append(append([]byte{}, b...), []byte(" {}")...),
-		"wrong type":    mut(func(c map[string]any) { c["allowLarge"] = "yes" }),
-		"missing links": mut(func(c map[string]any) { delete(c, "links") }),
+		"missing expected":   mut(func(c map[string]any) { delete(c, "reviewExpected") }),
+		"bad expected name":  mut(func(c map[string]any) { c["reviewExpected"] = []string{"<b>"} }),
+		"the same one twice": mut(func(c map[string]any) { c["reviewExpected"] = []string{"GPT", "GPT"} }),
+		"trailing data":      append(append([]byte{}, b...), []byte(" {}")...),
+		"wrong type":         mut(func(c map[string]any) { c["allowLarge"] = "yes" }),
+		"missing links":      mut(func(c map[string]any) { delete(c, "links") }),
 		"link label": mut(func(c map[string]any) {
 			c["links"] = []any{map[string]any{"name": "App Shelf", "host": "a.ts.net", "port": 0}}
 		}),
@@ -1074,6 +1078,33 @@ func TestSSHArguments(t *testing.T) {
 		out.String() != "auto demo "+req.SHA256+" "+req.Commit+" "+req.Tag+" "+req.Expect+"\nbinary\n" {
 		t.Fatalf("%d %v %q", code, err, out.String())
 	}
+	// The requests without input: one argument, and the server's status kept
+	// apart from ssh's.
+	asks := map[string]func() ([]byte, error){
+		"live":   func() ([]byte, error) { return r.Live(t.Context(), "box", "demo") },
+		"build":  func() ([]byte, error) { return r.Build(t.Context(), "box", "demo") },
+		"backup": func() ([]byte, error) { return r.Backup(t.Context(), "box", "demo") },
+	}
+	for verb, ask := range asks {
+		if b, err := ask(); err != nil || string(b) != verb+" demo\n" {
+			t.Errorf("%s: %q %v", verb, b, err)
+		}
+	}
+	ssh := r.SSH
+	for status, want := range map[string]error{"2": ErrOldServer, "1": ErrRemote, "255": ErrRemote} {
+		r.SSH = filepath.Join(t.TempDir(), "ssh")
+		os.WriteFile(r.SSH, []byte("#!/bin/sh\necho keisi-build demo none\nexit "+status+"\n"), 0o700)
+		for verb, ask := range asks {
+			want := want
+			if verb == "live" {
+				want = ErrRemote
+			}
+			if b, err := ask(); !errors.Is(err, want) || b != nil {
+				t.Errorf("%s, exit %s: %q %v", verb, status, b, err)
+			}
+		}
+	}
+	r.SSH = ssh
 	other := req
 	other.App = "other"
 	for name, f := range map[string]func() (int, error){

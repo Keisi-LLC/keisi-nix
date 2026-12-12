@@ -391,7 +391,11 @@ The hub runs on its own small host on the tailnet (import
 2. **Dashboard**: for each app and server, what the server's record says is
    live (`live <app>` over ssh), and what there is to ship. `links` adds
    plain links to other tailnet tools (AppShelf, for iPhone and Mac builds);
-   the hub never contacts them.
+   the hub never contacts them. Every hour each server is also asked whether
+   the app's off-site backups were proven to be good lately (`backup <app>`),
+   if it checks them: "Backups checked 2 h ago", or in red since when they
+   are not. A server that has answered before and can't be asked for a day
+   counts as a problem too.
 3. **Look**: the review page says what changed (an AI's summary), every flag
    that the fixed checks (`go/checks`) or the [AI reviewers](#ai-reviewers-serviceskeisi-hubreview)
    raised and who raised it, and what each of them said: *No concerns*, *2
@@ -425,18 +429,25 @@ two after its build has finished.
 - Each commit is deployed **once**, and that is written down before anything
   is sent. Roll the staging box back by hand and it stays there until the
   next merge. A deploy that failed (health check, damaged upload, refused)
-  is not tried again by itself: the dashboard offers *Try again*. A server
+  is not tried again by itself: the dashboard offers *Try again*. Nor is one
+  that the server refused because there is no good backup (exit 74): the old
+  version keeps running, the job page says what to do, and *Try again* is
+  enough once the backup is good again. A server
   that is busy, unreachable or holds a production copy ("Paused") is waited
   for. After a stop in the middle of a deploy, the hub asks the server what
   is live before it does anything else.
 - **Production is offered exactly one thing**: the build that is live on the
   staging box now, if production runs something older. The server side of the
-  hub decides that; the browser only names the app and the server. At
-  approval the staging box is asked once more, and GitHub's build must have
-  the SHA-256 of the binary the hub sent there, or nothing can be approved.
-  (A build that reached the staging box with keisi-ship can be shipped too;
-  the page then says that it can't be compared.) As soon as the staging box
-  gets a newer build, the review is out of date and can't be approved.
+  hub decides that; the browser only names the app and the server. Before an
+  approval the staging box is asked for the SHA-256 of the binary it runs
+  (`build <app>`), and GitHub's build must be that very binary, or nothing is
+  prepared: the same commit can be built twice, and only one of the two was
+  tried. What the hub knows it sent there must agree too, and the box is
+  asked once more after the touch. So a box that can't be reached, can't say
+  what it runs, or is from before that request ships nothing to production;
+  the page says which it is and what to do. It doesn't matter who shipped
+  the build to the staging box. As soon as the box gets a newer build, the
+  review is out of date and can't be approved.
 - The review is made in the background: its fixed checks, the AI reviewers,
   and one notification when they are done, or after 20 minutes without them
   ("waitlist is ready for production: 2 flags"; never a word of a repo or a
@@ -450,7 +461,8 @@ two after its build has finished.
   says so.
 - Notifications (Web Push; on an iPhone, add the page to the Home Screen
   first): ready for production, build failed, deploy failed, nothing for two
-  hours. Each once.
+  hours, each once; and an app's backups: when they are no longer proven, once
+  a day while that lasts, and when they are good again.
 - GitHub requests: one a minute per app when nothing is new, four while its
   build runs (seven apps: 420 an hour, at the very worst 1,680; a token may
   make 5,000), plus about ten and one per changed file for a new review.
@@ -557,6 +569,14 @@ services.keisi-hub.review = {
   summarizer = "claude";
 };
 ```
+
+`expected = [ "Claude" "GPT" ]` names the reviewers every review should have.
+One that isn't in `reviewers`, because its key was never set up, is then
+listed all the same ("Not reviewed: no key set up") and counts as a missing
+review on every page and in the notification, also when there is no reviewer
+at all. It is empty by default. A review keeps whom it was made with: a key
+set up later counts from the next one, or from "Ask the AI reviewers again"
+if nobody had answered.
 
 `kind = "claude-code"` runs the unmodified Claude Code program with your
 own Claude subscription, through a token from `claude setup-token`; it is
