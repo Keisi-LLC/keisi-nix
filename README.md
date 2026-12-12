@@ -499,8 +499,8 @@ security concerns from each, and a plain-language summary from one. It
 never approves anything. The diff and the changed files are sent to the
 providers named here, without commit messages or authors. What looks like a
 password or key is blanked out, and the code around it is sent. A file is
-left out only if its name says it holds secrets (`.env`), or its secret has
-several lines; so are the changes of generated files (templ's `_templ.go`)
+left out if its name says it holds secrets (`.env`), or if it isn't certain
+where its secret starts and ends; so are the changes of generated files (templ's `_templ.go`)
 when the change is too large with them. The review page lists them, and they
 count as a missing review. A change that is still over `inputLimit` is not
 sent at all ("Not reviewed: too large").

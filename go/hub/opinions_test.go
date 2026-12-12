@@ -114,15 +114,14 @@ func TestNoAnswerIsNeverAPass(t *testing.T) {
 		if n := strings.Count(page, "No concerns"); n != 1 {
 			t.Errorf("%s: %d times \"No concerns\"", code, n)
 		}
-		// What may pass is asked again, three times at most; the rest once. A
-		// limit ends it for this time.
+		// What may pass is asked again, three times at most; the rest once.
 		n := 0
 		for _, r := range ai.Requests() {
 			if r.Reviewer == "gpt" {
 				n++
 			}
 		}
-		if want := map[bool]int{true: runMaxAttempts, false: 1}[again(code) && code != client.CodeLimit]; n != want {
+		if want := map[bool]int{true: runMaxAttempts, false: 1}[again(code)]; n != want {
 			t.Errorf("%s: asked %d times, want %d", code, n, want)
 		}
 		if p := e.pushes(); len(p) != 1 || !strings.Contains(p[0], "flags, 1 review missing | Tap to look at it. |") {
@@ -405,10 +404,10 @@ func TestLimitIsNotFinal(t *testing.T) {
 	}
 	for range runMaxAttempts + 1 {
 		hour()
-		if got := len(ai.Requests()); got != n+2 {
-			t.Fatalf("%d requests after another hour, want %d", got, n+2)
+		if got := len(ai.Requests()); got != n+2*runMaxAttempts {
+			t.Fatalf("%d requests after another hour, want %d", got, n+2*runMaxAttempts)
 		}
-		n += 2
+		n += 2 * runMaxAttempts
 		if r := e.rows(id); r["GPT"] != rowNot || r["Claude"] != rowNot {
 			t.Fatal(r)
 		}

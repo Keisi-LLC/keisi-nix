@@ -3,6 +3,7 @@ package checks
 import (
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -60,11 +61,20 @@ var (
 )
 
 // eachSecret calls f with where each thing that looks like a credential is in
-// text, until f returns false. sums: the file is a list of checksums, where
-// only the sure forms count.
-func eachSecret(text string, sums bool, f func(from, to int) bool) {
+// text, until f returns false. clean: text[from:to] is all of it, and can be
+// nothing else (code, an address), so that it alone can be blanked out. sums:
+// the file is a list of checksums, where only the sure forms count.
+func eachSecret(text string, sums bool, f func(from, to int, clean bool) bool) {
+	after := func(i int) byte {
+		if i < len(text) {
+			return text[i]
+		}
+		return '\n'
+	}
 	for _, m := range secretTokens.FindAllStringIndex(text, -1) {
-		if !f(m[0], secretEnd(text, m[1])) { // some forms are only the start of one
+		// Some forms are only the start of one; half of a pair is not alone.
+		clean := !tokenMoreRE.MatchString(string(after(m[1]))) && !pairedRE.MatchString(text[m[0]:m[1]])
+		if !f(m[0], m[1], clean) {
 			return
 		}
 	}
@@ -72,74 +82,101 @@ func eachSecret(text string, sums bool, f func(from, to int) bool) {
 		return
 	}
 	for _, m := range urlLoginRE.FindAllStringSubmatchIndex(text, -1) {
-		if v := text[m[2]:m[3]]; v != hidden && !filledRE.MatchString(v) && !f(m[2], m[3]) {
+		v := text[m[2]:m[3]]
+		if v == hidden || filledRE.MatchString(v) {
+			continue
+		}
+		rest := text[m[1]:]
+		if i := strings.IndexAny(rest, "/ \t\r\n\"'`"); i >= 0 {
+			rest = rest[:i]
+		}
+		if !f(m[2], m[3], valueRE.MatchString(v) && !strings.Contains(rest, "@")) {
 			return
 		}
 	}
 	for _, m := range secretAssignRE.FindAllStringSubmatchIndex(text, -1) {
 		v, quoted := text[m[4]:m[5]], m[2] != m[3]
-		if (quoted && random(v, 8, 2.5) || !quoted && random(v, 12, 3) && !isCodeWord(v)) && !f(m[4], secretEnd(text, m[5])) {
+		if !(quoted && random(v, 8, 2.5) || !quoted && random(v, 12, 3) && !isCodeWord(v)) {
+			continue
+		}
+		end := strings.IndexByte(" \t\r\n", after(m[5])) >= 0
+		if quoted {
+			end = after(m[5]) == text[m[2]]
+		}
+		if !f(m[4], m[5], end && valueRE.MatchString(v)) {
 			return
 		}
 	}
 	for _, m := range secretPairRE.FindAllStringSubmatchIndex(text, -1) {
-		if random(text[m[2]:m[3]], 8, 2.5) && !f(m[2], m[3]) {
+		if v := text[m[2]:m[3]]; random(v, 8, 2.5) && !f(m[2], m[3], valueRE.MatchString(v)) {
 			return
 		}
 	}
 	for _, m := range anyAssignRE.FindAllStringSubmatchIndex(text, -1) {
 		v := text[m[2]:m[3]]
-		if !sriRE.MatchString(v) && mixed(v) && random(v, 32, 4.2) && strings.Count(v, "/") < 4 && strings.Count(v, ".") < 3 && strings.Count(v, "-") < 4 && !f(m[2], m[3]) {
+		if !sriRE.MatchString(v) && mixed(v) && random(v, 32, 4.2) && strings.Count(v, "/") < 4 && strings.Count(v, ".") < 3 && strings.Count(v, "-") < 4 &&
+			!f(m[2], m[3], valueRE.MatchString(v)) {
 			return
 		}
 	}
 }
 
-// secretEnd goes on from i to where a value surely ends. Not past a
-// parenthesis: code must not be taken for the rest of a password.
-func secretEnd(text string, i int) int {
-	for i < len(text) && !strings.ContainsRune(" \t\r\n\"'`()", rune(text[i])) {
-		i++
-	}
-	return i
-}
+var (
+	// What a credential alone looks like. No dot, so no address; nothing that
+	// code needs.
+	valueRE = regexp.MustCompile(`^[A-Za-z0-9+/=_~-]+$`)
+	// After a sure form: it goes on.
+	tokenMoreRE = regexp.MustCompile(`^[A-Za-z0-9+/=_.~$\\-]`)
+	// An AWS key id: the secret half is near, and looks like nothing.
+	pairedRE = regexp.MustCompile(`^(?:AKIA|ASIA|ABIA|ACCA)`)
+)
 
 // holdsSecret: the text holds what looks like a credential.
 func holdsSecret(text string, sums bool) bool {
 	found := false
-	eachSecret(text, sums, func(int, int) bool { found = true; return false })
+	eachSecret(text, sums, func(int, int, bool) bool { found = true; return false })
 	return found
 }
 
 // hidden is what stands in for a credential in what an AI reviewer gets.
 const hidden = "[hidden]"
 
-// secretBlockRE: a credential of several lines, which hideSecrets can't find
-// the end of.
-var secretBlockRE = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY|\bPuTTY-User-Key-File-`)
-
 // hideSecrets blanks out what looks like a credential in the lines, in place,
-// and leaves the rest of each line. n is in how many lines. ok is false if
-// something is left that still looks like one (it has several lines, or is
-// put together from pieces): then the lines must not be sent at all.
+// and leaves the rest of each line. n is in how many lines. ok is false if it
+// can't be sure of blanking out all of one and nothing but it (it has several
+// lines, is put together from pieces, or runs on into something else): then
+// the lines must not be sent at all. Both mistakes matter: what is left goes
+// to the AI providers, and what is blanked out no reviewer sees.
 func hideSecrets(lines []string, sums bool) (n int, ok bool) {
 	for i, l := range lines {
-		if secretBlockRE.MatchString(l) {
+		var at [][2]int
+		ok = true
+		eachSecret(l, sums, func(from, to int, clean bool) bool {
+			at = append(at, [2]int{from, to})
+			ok = clean
+			return clean
+		})
+		if !ok {
 			return n, false
 		}
-		was := l
-		for range 100 { // one at a time, from the front: they may overlap
-			from, to := -1, -1
-			eachSecret(l, sums, func(a, b int) bool { from, to = a, b; return false })
-			if from < 0 {
-				break
+		if len(at) == 0 {
+			continue
+		}
+		slices.SortFunc(at, func(a, b [2]int) int { return a[0] - b[0] })
+		var b strings.Builder
+		end := 0
+		for k, x := range at {
+			if k > 0 && x[0] < end { // the same one, found twice
+				end = max(end, x[1])
+				continue
 			}
-			l = l[:from] + hidden + l[to:]
+			b.WriteString(l[end:x[0]])
+			b.WriteString(hidden)
+			end = x[1]
 		}
-		if l != was {
-			lines[i] = l
-			n++
-		}
+		b.WriteString(l[end:])
+		lines[i] = b.String()
+		n++
 	}
 	return n, !holdsSecretPlainly(strings.Join(lines, "\n"), sums)
 }

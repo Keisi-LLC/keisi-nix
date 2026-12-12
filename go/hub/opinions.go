@@ -309,10 +309,13 @@ func (s *Server) canAsk(m *reviewMeta, v *verdict) bool {
 		m.Superseded.IsZero() && !s.cellsMoved(m) && !s.reviewDeployed(m) && s.approvable(m) == nil
 }
 
-// resumeReviews goes on, after a start, with the reviews that were not
-// finished.
+// resumeReviews goes on, after a start and every recheckReview, with the
+// reviews that were not finished. Nobody waits for a tag's after a day.
 func (s *Server) resumeReviews() {
 	s.eachMeta(func(m *reviewMeta) {
+		if m.Kind == reviewTag && s.now().Sub(m.Created) > 24*time.Hour {
+			return
+		}
 		if m.Superseded.IsZero() && !s.reviewDeployed(m) && s.approvable(m) == nil {
 			s.reviewInBackground(m.ID)
 		}
@@ -513,6 +516,14 @@ func (s *Server) opinionInput(ctx context.Context, m *reviewMeta, needChecks, as
 		case len(in.Diff) > s.cfg.ReviewInputLimit:
 			f.Skip, req = skipTooLarge, nil
 		default:
+			// Somebody may have answered already, about an input in which other
+			// files were missing: what one of them did not see stays said.
+			if old, err := s.loadAsked(m); err == nil && old.Skip == "" {
+				f.Withheld = union(old.Withheld, f.Withheld)
+				f.Hidden = union(old.Hidden, f.Hidden)
+				f.LeftOut = union(old.LeftOut, f.LeftOut)
+				f.Generated = union(old.Generated, f.Generated)
+			}
 			if err := req.Validate(); err != nil {
 				s.logf("keisi-hub: review %s: %v", m.ID, err)
 				f.Skip, req = skipInput, nil
@@ -525,9 +536,20 @@ func (s *Server) opinionInput(ctx context.Context, m *reviewMeta, needChecks, as
 	return req
 }
 
+func union[T comparable](a, b []T) []T {
+	out := slices.Clone(a)
+	for _, x := range b {
+		if !slices.Contains(out, x) {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
 // askReviewer asks one reviewer until it answers, at most runMaxAttempts
 // times, counted on disk before each: a hub that keeps restarting does not
-// keep asking. A limit ends it for now (candidateStep tries again in an hour).
+// keep asking. A limit is not counted: after the same waits it is over for
+// now, and resumeReviews comes back to it every hour.
 func (s *Server) askReviewer(ctx context.Context, m *reviewMeta, req client.Request) {
 	f, err := s.loadRun(m, req.Kind, req.Reviewer)
 	if err != nil {
@@ -544,8 +566,8 @@ func (s *Server) askReviewer(ctx context.Context, m *reviewMeta, req client.Requ
 		}
 		return true
 	}
-	for first := true; !f.final(); first = false {
-		if !first && !sleep(ctx, runWaits[min(f.Attempts-1, len(runWaits)-1)]) {
+	for try := 0; !f.final(); try++ {
+		if try > len(runWaits) || try > 0 && !sleep(ctx, runWaits[try-1]) {
 			return
 		}
 		f.Attempts++
@@ -564,7 +586,7 @@ func (s *Server) askReviewer(ctx context.Context, m *reviewMeta, req client.Requ
 		if f.limited() {
 			f.Attempts--
 		}
-		if !save() || f.limited() {
+		if !save() {
 			return
 		}
 	}

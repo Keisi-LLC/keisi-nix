@@ -117,11 +117,16 @@ func (s *Server) notTried(app, commit string) []string {
 // is woken after every look at the servers and after every deploy.
 func (s *Server) candidateLoop(ctx context.Context) {
 	s.resumeReviews()
+	resumed := s.now()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-s.cands.kick:
+		}
+		if s.now().Sub(resumed) >= recheckReview {
+			resumed = s.now()
+			s.resumeReviews()
 		}
 		for app := range s.auto {
 			for _, t := range s.otherTargets(app) {
