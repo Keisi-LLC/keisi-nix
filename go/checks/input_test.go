@@ -193,7 +193,7 @@ func TestReviewInput(t *testing.T) {
 func TestHideSecrets(t *testing.T) {
 	for name, s := range madeUp {
 		lines := []string{"before()", s + " ; evil()", "after()"}
-		n, ok := hideSecrets(lines, false)
+		n, ok := hideSecrets(lines, codeFile)
 		if name == "pem" || name == "aws" { // several lines; half of a pair
 			if ok {
 				t.Errorf("%s was blanked out", name)
@@ -203,7 +203,7 @@ func TestHideSecrets(t *testing.T) {
 		if !ok || n != 1 || lines[0] != "before()" || lines[2] != "after()" || !strings.HasSuffix(lines[1], " ; evil()") || !strings.Contains(lines[1], hidden) {
 			t.Errorf("%s: %d %v %q", name, n, ok, lines)
 		}
-		if holdsSecretPlainly(strings.Join(lines, "\n"), false) {
+		if holdsSecretPlainly(strings.Join(lines, "\n"), codeFile) {
 			t.Errorf("%s: %q", name, lines)
 		}
 	}
@@ -215,7 +215,7 @@ func TestHideSecrets(t *testing.T) {
 		{`nothing here`, `nothing here`},
 	} {
 		lines := []string{tc[0]}
-		if _, ok := hideSecrets(lines, false); !ok || lines[0] != tc[1] {
+		if _, ok := hideSecrets(lines, codeFile); !ok || lines[0] != tc[1] {
 			t.Errorf("%q: %v, want %q", tc[0], lines, tc[1])
 		}
 	}
@@ -235,19 +235,19 @@ func TestHideSecrets(t *testing.T) {
 		`postgres://app:` + `abc@Def9secretTail@db.example/x`,
 		`creds("` + madeUp["aws"] + `", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYzzzzzzzzzz")`,
 	} {
-		if _, ok := hideSecrets(strings.Split(s, "\n"), false); ok {
+		if _, ok := hideSecrets(strings.Split(s, "\n"), codeFile); ok {
 			t.Errorf("%q was blanked out", s)
 		}
 	}
 	// Many on a line take no longer than few.
 	long := strings.Split(strings.Repeat(strings.Repeat(`"`+madeUp["github"]+`", `, 99)+"\n", 100), "\n")
 	start := time.Now()
-	if n, ok := hideSecrets(long, false); n != 100 || !ok || time.Since(start) > 10*time.Second {
+	if n, ok := hideSecrets(long, codeFile); n != 100 || !ok || time.Since(start) > 10*time.Second {
 		t.Errorf("%d %v after %s", n, ok, time.Since(start))
 	}
 	for _, s := range harmless {
 		lines := strings.Split(s, "\n")
-		if n, ok := hideSecrets(lines, false); n != 0 || !ok || strings.Join(lines, "\n") != s {
+		if n, ok := hideSecrets(lines, codeFile); n != 0 || !ok || strings.Join(lines, "\n") != s {
 			t.Errorf("%q: %q", s, lines)
 		}
 	}

@@ -8,8 +8,10 @@ import (
 )
 
 // What looks like a password, key or token. Used twice: to tell the operator
-// one was added, and to keep a file that holds one from the AI providers. No
-// flag ever quotes what was found.
+// one was added, and to keep it from the AI providers. No flag ever quotes
+// what was found. This is a best effort: no rules can know every password, and
+// one that reads like a name or a message is taken for that (notSecret), or
+// the reviewers would get little to read.
 
 // secretTokens are forms only a credential has.
 var secretTokens = regexp.MustCompile(strings.Join([]string{
@@ -46,7 +48,8 @@ var secretTokens = regexp.MustCompile(strings.Join([]string{
 var (
 	// A password in an address: scheme://user:password@host.
 	urlLoginRE = regexp.MustCompile(`://[^\s/:@"'\x60<>]*:([^\s/@"'\x60<>]{3,})@`)
-	// <something secret> = "value", in Go, JSON, YAML, env files, HTML...
+	// <something secret> = "a value that looks random", in Go, JSON, YAML, env
+	// files, HTML... Those that don't are in assigned.go.
 	secretAssignRE = regexp.MustCompile(`(?i)[\w.-]*(?:secret|token|passw(?:or)?d|pwd|passphrase|pepper|api[_-]?key|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|auth[_-]?key|hmac[_-]?key|credential)[\w.-]*["'\x60]?\]?[ \t]*(?::=|=>|==|=|:)[ \t]*(?:\[\]byte[ \t]*\([ \t]*)?(["'\x60]?)([^\s"'\x60,;<>]{8,})`)
 	// Setenv("..._SECRET", "value").
 	secretPairRE = regexp.MustCompile(`(?i)["'][\w.-]*(?:secret|token|passw(?:or)?d|passphrase|api[_-]?key|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|credential)[\w.-]*["'][ \t]*,[ \t]*["']([^\s"']{8,})["']`)
@@ -60,11 +63,15 @@ var (
 	filledRE   = regexp.MustCompile(`\$\{|\{\{|\$\(|\(|%[sdvq]|^[$%{<]|^os\.|^process\.env`)
 )
 
-// eachSecret calls f with where each thing that looks like a credential is in
+// eachSecret calls found with where each thing that looks like a credential is in
 // text, until f returns false. clean: text[from:to] is all of it, and can be
-// nothing else (code, an address), so that it alone can be blanked out. sums:
-// the file is a list of checksums, where only the sure forms count.
-func eachSecret(text string, sums bool, f func(from, to int, clean bool) bool) {
+// nothing else (code, an address), so that it alone can be blanked out.
+func eachSecret(text string, kind fileKind, found func(from, to int, clean bool) bool) {
+	seen := map[[2]int]bool{}
+	f := func(from, to int, clean bool) bool {
+		seen[[2]int{from, to}] = true
+		return found(from, to, clean)
+	}
 	after := func(i int) byte {
 		if i < len(text) {
 			return text[i]
@@ -78,12 +85,12 @@ func eachSecret(text string, sums bool, f func(from, to int, clean bool) bool) {
 			return
 		}
 	}
-	if sums {
+	if kind == sumsFile {
 		return
 	}
 	for _, m := range urlLoginRE.FindAllStringSubmatchIndex(text, -1) {
 		v := text[m[2]:m[3]]
-		if v == hidden || filledRE.MatchString(v) {
+		if v == hidden || strings.TrimSpace(fillRE.ReplaceAllString(v, "")) == "" || varRE.MatchString(v) {
 			continue
 		}
 		rest := text[m[1]:]
@@ -119,6 +126,9 @@ func eachSecret(text string, sums bool, f func(from, to int, clean bool) bool) {
 			return
 		}
 	}
+	eachAssigned(text, kind, func(from, to int, clean bool) bool {
+		return seen[[2]int{from, to}] || found(from, to, clean)
+	})
 }
 
 var (
@@ -132,9 +142,9 @@ var (
 )
 
 // holdsSecret: the text holds what looks like a credential.
-func holdsSecret(text string, sums bool) bool {
+func holdsSecret(text string, kind fileKind) bool {
 	found := false
-	eachSecret(text, sums, func(int, int, bool) bool { found = true; return false })
+	eachSecret(text, kind, func(int, int, bool) bool { found = true; return false })
 	return found
 }
 
@@ -147,11 +157,11 @@ const hidden = "[hidden]"
 // lines, is put together from pieces, or runs on into something else): then
 // the lines must not be sent at all. Both mistakes matter: what is left goes
 // to the AI providers, and what is blanked out no reviewer sees.
-func hideSecrets(lines []string, sums bool) (n int, ok bool) {
+func hideSecrets(lines []string, kind fileKind) (n int, ok bool) {
 	for i, l := range lines {
 		var at [][2]int
 		ok = true
-		eachSecret(l, sums, func(from, to int, clean bool) bool {
+		eachSecret(l, kind, func(from, to int, clean bool) bool {
 			at = append(at, [2]int{from, to})
 			ok = clean
 			return clean
@@ -178,17 +188,17 @@ func hideSecrets(lines []string, sums bool) (n int, ok bool) {
 		lines[i] = b.String()
 		n++
 	}
-	return n, !holdsSecretPlainly(strings.Join(lines, "\n"), sums)
+	return n, !holdsSecretPlainly(strings.Join(lines, "\n"), kind)
 }
 
 // holdsSecretPlainly is holdsSecret of the text as it is, and with its
 // strings put together.
-func holdsSecretPlainly(text string, sums bool) bool {
-	if holdsSecret(text, sums) {
+func holdsSecretPlainly(text string, kind fileKind) bool {
+	if holdsSecret(text, kind) {
 		return true
 	}
 	p := plainText(text)
-	return p != text && holdsSecret(p, sums)
+	return p != text && holdsSecret(p, kind)
 }
 
 // random: at least n characters, letters and digits both, and at least bits
@@ -264,7 +274,7 @@ func Withhold(path, content string) string {
 	if secretName(path) {
 		return WithheldName
 	}
-	if holdsSecretPlainly(content, isSums(path)) {
+	if holdsSecretPlainly(content, kindOf(path)) {
 		return WithheldContent
 	}
 	return ""
@@ -280,7 +290,7 @@ func secrets(c *change) *Flag {
 			byName = append(byName, f.new)
 		}
 		added := strings.Join(f.added, "\n")
-		if !holdsSecretPlainly(added, f.any(isSums)) {
+		if !holdsSecretPlainly(added, kindOf(f.paths()...)) {
 			continue
 		}
 		if f.isTest() || isOtherTest(f.new) {

@@ -56,7 +56,8 @@ type WithheldFile struct {
 // removed), and the code around it stays: one made-up key must not be enough
 // to keep a file from every reviewer. Only a file whose name, before or after,
 // says it holds secrets, or whose secret can't be blanked out for sure, is
-// kept back: it is in neither Diff nor Files.
+// kept back: it is in neither Diff nor Files. What is found is a best effort
+// (eachSecret): that none is in the result is likely and not certain.
 //
 // maxBytes, if not 0, bounds Diff and Files together: files whose content
 // does not fit any more are named in LeftOut, generated ones first. If the
@@ -93,7 +94,7 @@ func ReviewInput(rv *review.Review, fs *review.FileSet, maxBytes int) (*AIInput,
 				why = WithheldName
 			} else {
 				lines := strings.Split(f.Content, "\n")
-				n, ok := hideSecrets(lines, isSums(f.Path))
+				n, ok := hideSecrets(lines, kindOf(f.Path))
 				if !ok {
 					why = WithheldContent
 				}
@@ -128,7 +129,7 @@ func ReviewInput(rv *review.Review, fs *review.FileSet, maxBytes int) (*AIInput,
 					at, lines = append(at, j), append(lines, l.text)
 				}
 			}
-			n, ok := hideSecrets(lines, f.any(isSums))
+			n, ok := hideSecrets(lines, kindOf(f.paths()...))
 			if !ok {
 				why = WithheldContent
 			}
