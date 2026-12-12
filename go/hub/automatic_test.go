@@ -238,6 +238,40 @@ func TestAutomaticFailureIsFinal(t *testing.T) {
 	}
 }
 
+// No good backup on the server: nothing was deployed, which is said, with
+// what to do; and "Try again" is enough once the backup is good again.
+func TestAutomaticWithoutABackup(t *testing.T) {
+	e := newAutoEnv(t, nil)
+	e.remote(func(f *fakeRemote) { f.autoExit, f.autoVerified = exitNoBackup, true })
+	st := e.step()
+	if st.Phase != autoFailed || st.Reason != whyBackup {
+		t.Fatalf("%+v", st)
+	}
+	// It does not go round by itself, also not after a restart.
+	for range 3 {
+		e.clk.add(time.Hour)
+		e.step()
+	}
+	e.start()
+	e.step()
+	if p := e.pushes(); len(e.sent()) != 1 || len(p) != 1 ||
+		p[0] != "demo: deploy failed | There is no good backup, so home keeps the old version. Tap to see what to do. | /job/"+st.Job {
+		t.Fatalf("%d sent, %q", len(e.sent()), p)
+	}
+	c := e.login()
+	wantIn(t, "dashboard", c.page("/"), "Not deployed: there is no good backup", "Try again")
+	wantIn(t, "job", c.page("/job/"+st.Job), "There was no good backup of demo on home, so nothing was deployed and the old version kept running.",
+		"On home, sudo keisi-backup-check says what&#39;s wrong.", "tap &#34;Try again&#34; on the dashboard",
+		"sudo keisi-deploy-without-backup demo there allows one deploy")
+	e.remote(func(f *fakeRemote) { f.autoExit = 0 })
+	if r := c.form("/app/demo/retry", nil); r.Code != http.StatusSeeOther {
+		t.Fatal(r.Code)
+	}
+	if st := e.step(); st.Phase != autoLive || len(e.sent()) != 2 {
+		t.Fatalf("%+v", st)
+	}
+}
+
 // The next merge goes on after a failure by itself.
 func TestNewMergeAfterFailure(t *testing.T) {
 	e := newAutoEnv(t, nil)

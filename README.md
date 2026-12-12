@@ -355,7 +355,11 @@ The hub runs on its own small host on the tailnet (import
 2. **Dashboard**: for each app and server, what the server's record says is
    live (`live <app>` over ssh), and what there is to ship. `links` adds
    plain links to other tailnet tools (AppShelf, for iPhone and Mac builds);
-   the hub never contacts them.
+   the hub never contacts them. Every hour each server is also asked whether
+   the app's off-site backups were proven to be good lately (`backup <app>`),
+   if it checks them: "Backups checked 2 h ago", or in red since when they
+   are not. A server that has answered before and can't be asked for a day
+   counts as a problem too.
 3. **Look**: the review page says what changed (an AI's summary), every flag
    that the fixed checks (`go/checks`) or the [AI reviewers](#ai-reviewers-serviceskeisi-hubreview)
    raised and who raised it, and what each of them said: *No concerns*, *2
@@ -389,7 +393,10 @@ two after its build has finished.
 - Each commit is deployed **once**, and that is written down before anything
   is sent. Roll the staging box back by hand and it stays there until the
   next merge. A deploy that failed (health check, damaged upload, refused)
-  is not tried again by itself: the dashboard offers *Try again*. A server
+  is not tried again by itself: the dashboard offers *Try again*. Nor is one
+  that the server refused because there is no good backup (exit 74): the old
+  version keeps running, the job page says what to do, and *Try again* is
+  enough once the backup is good again. A server
   that is busy, unreachable or holds a production copy ("Paused") is waited
   for. After a stop in the middle of a deploy, the hub asks the server what
   is live before it does anything else.
@@ -418,7 +425,8 @@ two after its build has finished.
   says so.
 - Notifications (Web Push; on an iPhone, add the page to the Home Screen
   first): ready for production, build failed, deploy failed, nothing for two
-  hours. Each once.
+  hours, each once; and an app's backups: when they are no longer proven, once
+  a day while that lasts, and when they are good again.
 - GitHub requests: one a minute per app when nothing is new, four while its
   build runs (seven apps: 420 an hour, at the very worst 1,680; a token may
   make 5,000), plus about ten and one per changed file for a new review.

@@ -24,8 +24,8 @@ import (
 // state.json before anything is sent, so neither a restart nor a second look
 // deploys it again: after an operator has rolled keisi-home back by hand, it
 // stays rolled back until the next merge. A deploy that failed (health
-// check, damaged upload, refused) is not tried again on its own either; the
-// dashboard offers "Try again". What is only in the way (the server cannot
+// check, damaged upload, refused, no good backup) is not tried again on its
+// own either; the dashboard offers "Try again". What is only in the way (the server cannot
 // be reached, is busy, holds a production copy) is waited out.
 //
 // One goroutine per app (autoLoop) runs autoStep, which is the only writer of
@@ -58,6 +58,7 @@ const (
 	whyUnusable    = "unusable"    // the build is not one keisi-ship would take
 	whyRefused     = "refused"     // exit 2
 	whyDamaged     = "damaged"     // exit 97
+	whyBackup      = "backup"      // there was no good backup, so nothing was deployed (74)
 	whyHealth      = "health"      // any other status: keisi-deploy failed and rolled back
 	whyDiffers     = "differs"     // exit 0, but the server says something else is live
 	whyUnknown     = "unknown"     // the outcome could not be learned
@@ -69,7 +70,7 @@ var autoPhases = map[string]bool{autoIdle: true, autoWaiting: true, autoBuildFai
 	autoSending: true, autoUnsure: true, autoLive: true, autoFailed: true}
 
 var autoReasons = map[string]bool{whyNone: true, whyUnreachable: true, whyBadReply: true, whyBusy: true, whyMoved: true, whyCopy: true,
-	whyLost: true, whyDownload: true, whyExpired: true, whyUnusable: true, whyRefused: true, whyDamaged: true, whyHealth: true,
+	whyLost: true, whyDownload: true, whyExpired: true, whyUnusable: true, whyRefused: true, whyDamaged: true, whyBackup: true, whyHealth: true,
 	whyDiffers: true, whyUnknown: true, whyTries: true, whyState: true}
 
 const (
@@ -407,7 +408,11 @@ func (s *Server) autoEnd(ctx context.Context, a *autoApp, st *autoState, phase, 
 		if st.Job != "" {
 			url = "/job/" + st.Job
 		}
-		s.pushAll(ctx, a.app+": deploy failed", "The new build is not live on "+st.Target+". Tap to see why.", url)
+		body := "The new build is not live on " + st.Target + ". Tap to see why."
+		if why == whyBackup {
+			body = "There is no good backup, so " + st.Target + " keeps the old version. Tap to see what to do."
+		}
+		s.pushAll(ctx, a.app+": deploy failed", body, url)
 	}
 }
 
@@ -620,6 +625,8 @@ func (s *Server) autoSend(ctx context.Context, a *autoApp, st *autoState, expect
 		s.autoEnd(ctx, a, st, autoFailed, whyRefused)
 	case j.Exit == 97:
 		s.autoEnd(ctx, a, st, autoFailed, whyDamaged)
+	case j.Exit == exitNoBackup:
+		s.autoEnd(ctx, a, st, autoFailed, whyBackup)
 	default:
 		s.autoEnd(ctx, a, st, autoFailed, whyHealth)
 	}

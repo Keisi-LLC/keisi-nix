@@ -13,8 +13,9 @@
 # The default branch (nodes autohub, home, prod): a merge goes to the staging
 # box by itself, its review for production is made with the fixed checks and
 # two (fake) AI reviewers, the operator approves it with a touch and no PIN,
-# and goes back to it later; a failed build, a failed deploy, a production
-# copy on the staging box, and a rollback there by hand.
+# and goes back to it later; a failed build, a failed deploy, one refused for
+# want of a backup, a production copy on the staging box, and a rollback there
+# by hand.
 #
 #   nix build .#checks.x86_64-linux.keisi-hub -L
 #
@@ -685,15 +686,28 @@ pkgs.testers.runNixOSTest {
         assert runs(home) == 2 and live(home)[0] == c1, live(home)
         assert autohub.succeed("journalctl -u keisi-hub --no-pager").count("demo: deploy failed") == 1
 
+    with subtest("no good backup on home: nothing is deployed, what to do is said, and it does not go round"):
+        home.succeed("echo 74 >/var/lib/keisi-stub/rc")
+        curl("POST", "/app/demo/retry", data={"csrf": csrf}, expect=303)
+        page = wait_page("/", "Not deployed: there is no good backup")
+        _, jp, _ = curl("GET", "/job/" + first(r"/job/([0-9a-f]{32})\">See it", page), expect=200)
+        assert "(exit 74)" in jp and "There was no good backup of demo on home" in jp and "sudo keisi-deploy-without-backup demo" in jp, jp
+        home.succeed("rm /var/lib/keisi-stub/rc")
+        refresh()
+        node.sleep(3)
+        assert runs(home) == 3 and live(home)[0] == c1, live(home)
+        # These servers check no off-site backups: nothing is said about any.
+        assert "Backups" not in page, page
+
     with subtest("a production copy on home: paused, not failed"):
         home.succeed("mkdir -m 0755 -p /var/lib/keisi-staging && touch /var/lib/keisi-staging/prodcopy-demo")
         curl("POST", "/app/demo/retry", data={"csrf": csrf}, expect=303)
         wait_page("/", "Paused: a production copy is here")
-        assert runs(home) == 2
+        assert runs(home) == 3
         home.succeed("rm /var/lib/keisi-staging/prodcopy-demo")
         curl("POST", "/app/demo/retry", data={"csrf": csrf}, expect=303)
         home.wait_until_succeeds(f"grep -q '^{c3} ' {LIVE_DIR}/demo", timeout=90)
-        assert autohub.succeed("journalctl -u keisi-hub --no-pager").count("demo: deploy failed") == 1
+        assert autohub.succeed("journalctl -u keisi-hub --no-pager").count("demo: deploy failed") == 2
 
     with subtest("reviewers that decline are missing, not content; and nobody is stopped"):
         rid3 = ready()

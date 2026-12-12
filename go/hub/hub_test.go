@@ -821,7 +821,7 @@ func TestJobStates(t *testing.T) {
 		return r.json(t)["job"].(string)
 	}
 	for code, words := range map[int]string{76: "changed while you were reviewing", 75: "is busy: another deploy", 77: "its nonce is unknown, expired or already used", 78: "could not check the approval",
-		97: "arrived damaged", 2: "refused the request", 1: "is NOT confirmed live"} {
+		74: "There was no good backup of demo on box, so nothing was deployed", 97: "arrived damaged", 2: "refused the request", 1: "is NOT confirmed live"} {
 		e.rm.exit = code
 		j := e.waitJob(ship())
 		if j.State != jobFailed || j.Exit != code {

@@ -7,6 +7,7 @@ self.addEventListener('push', function (event) {
   try { if (event.data) d = event.data.json(); } catch (e) { /* keep the default */ }
   event.waitUntil(self.registration.showNotification(String(d.title || 'keisi-hub'), {
     body: String(d.body || ''), icon: '/static/icon-192.png', tag: String(d.title || 'keisi-hub'),
+    renotify: true, // the same news again (a daily reminder) is heard again
     data: String(d.url || '/')
   }));
 });

@@ -38,6 +38,9 @@ const (
 // "automatic". Records from before it, and approved deploys, have none.
 const kindAutomatic = "automatic"
 
+// exitNoBackup is keisi-deploy's refusal to deploy without a good backup.
+const exitNoBackup = 74
+
 // jobRecord is a deploy. An automatic one has no review, nonce, signer or
 // notAfter.
 type jobRecord struct {
@@ -529,6 +532,15 @@ func exitMeaning(j *jobRecord) string {
 		return "NOT confirmed live (" + j.Note + "). Check the server."
 	case j.State == jobLive:
 		return j.App + " " + j.Tag + " (" + j.Commit + ") is live on " + j.Target + "."
+	}
+	if j.Exit == exitNoBackup {
+		again := "approve it again."
+		if j.Kind == kindAutomatic {
+			again = "tap \"Try again\" on the dashboard."
+		}
+		return "There was no good backup of " + j.App + " on " + j.Target + ", so nothing was deployed and the old version kept running. " +
+			"On " + j.Target + ", sudo keisi-backup-check says what's wrong. Once the backup is good again, " + again +
+			" In an emergency, sudo keisi-deploy-without-backup " + j.App + " there allows one deploy without a backup within the hour."
 	}
 	if j.Kind == kindAutomatic {
 		switch j.Exit {
