@@ -59,6 +59,9 @@ let
     "Litestream replicating a staging app" = {
       services.litestream = { enable = true; settings.dbs = [{ path = "/var/lib/apps/demo/demo.db"; }]; };
     };
+    "a staging app with a Litestream of its own" = {
+      services.keisi.litestreamInstances.demo = { package = pkgs.litestream; configFile = "/etc/litestream/demo.yml"; unit = "litestream-demo.service"; };
+    };
     "a staging app the box does not run" = { lib, ... }: { keisi.stagingCopy.apps = lib.mkForce [ "demo" "nope" ]; };
     "no staging apps" = { lib, ... }: { keisi.stagingCopy.apps = lib.mkForce [ ]; };
   };

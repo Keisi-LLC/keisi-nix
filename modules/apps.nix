@@ -217,12 +217,13 @@ in
           if cfg.postgres.databases != [ ] then config.services.postgresql.finalPackage else null;
         # Apps it deploys only over a proven off-site copy (requireForDeploy).
         inherit (cfg) backupCheck;
+        litestreamUnits = lib.mapAttrs (_: i: i.unit) (builtins.intersectAttrs cfg.backupCheck cfg.litestreamInstances);
       } // optionalAttrs cfg.perAppUsers {
         # Data work as app-<app>; apps without a user refused.
         perAppUsers = true;
         apps = cfg.apps;
       });
-      defaultText = lib.literalExpression "pkgs.callPackage ../pkgs/keisi-deploy.nix { postgresqlPackage = …; backupCheck = …; perAppUsers = …; apps = …; }";
+      defaultText = lib.literalExpression "pkgs.callPackage ../pkgs/keisi-deploy.nix { postgresqlPackage = …; backupCheck = …; litestreamUnits = …; perAppUsers = …; apps = …; }";
       description = "The keisi-deploy package (replaceable in tests).";
     };
 

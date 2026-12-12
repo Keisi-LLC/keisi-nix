@@ -65,6 +65,7 @@
       # keisi-ship-hub, keisi-hub, egress, staging-access, keisi-stage,
       # postgres, backup-check and rustfs run; with it on, as
       # egress-per-app-users, backup-check-per-app-users,
+      # backup-check-litestream-instances,
       # keisi-ship-hub-per-app-users, keisi-stage-per-app-users,
       # postgres-per-app-users and rustfs-per-app-users run, and
       # per-app-users-guard checks the option's refusals (evaluation only).
@@ -94,6 +95,9 @@
         # Litestream and bucket, keisi-deploy's refusals, the way past them.
         backup-check = import ./tests/backup-check.nix { inherit pkgs self sops-nix; };
         backup-check-per-app-users = import ./tests/backup-check.nix { inherit pkgs self sops-nix; perAppUsers = true; };
+        # …and with a Litestream per app (services.keisi.litestreamInstances)
+        # instead of services.litestream.
+        backup-check-litestream-instances = import ./tests/backup-check.nix { inherit pkgs self sops-nix; perAppUsers = true; litestreamInstances = true; };
         rustfs = import ./tests/rustfs.nix { inherit pkgs self sops-nix; };
         rustfs-per-app-users = import ./tests/rustfs.nix { inherit pkgs self sops-nix; perAppUsers = true; };
         per-app-users = import ./tests/per-app-users.nix { inherit pkgs self sops-nix; };

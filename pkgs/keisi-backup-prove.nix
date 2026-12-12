@@ -1,8 +1,8 @@
 { lib, writeShellApplication, coreutils, findutils, sqlite, util-linux
-, litestream  # services.litestream.package: the version that writes the copy
+, litestream  # the version that writes the copy
 , checks      # services.keisi.backupCheck
 , dataUser    # app: the user that owns its data (apps, or app-<app>)
-, checkUser   # the user the restore runs as
+, checkUser   # the user the restore runs as (keisi-backup-check, or restore-<app>)
 , config      # Litestream's configuration file
 }:
 

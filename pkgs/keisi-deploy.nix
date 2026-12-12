@@ -14,6 +14,9 @@
   # services.keisi.backupCheck: the apps whose off-site copy is checked, and
   # which of them are deployed only while it is proven (requireForDeploy).
 , backupCheck ? { }
+  # The unit that replicates each of those apps, where it is not
+  # litestream.service (services.keisi.litestreamInstances): a refusal names it.
+, litestreamUnits ? { }
   # services.keisi.perAppUsers: each app's data work as its own user,
   # app-<app>, and only for the apps in `apps` (services.keisi.apps), the
   # ones that have such a user. Off (the default): no edits to the script.
@@ -116,6 +119,9 @@ let
   ] script;
 
   script = builtins.readFile ./keisi-deploy.sh;
+  litestreamUnit = if litestreamUnits == { } then "litestream.service" else "\${litestream_unit[$app]:-litestream.service}";
+  declareUnits = lib.optionalString (litestreamUnits != { })
+    "\ndeclare -A litestream_unit=(${lib.concatStringsSep " " (lib.mapAttrsToList (app: unit: "[${lib.escapeShellArg app}]=${lib.escapeShellArg unit}") litestreamUnits)})";
   required = lib.attrNames (lib.filterAttrs (_: c: c.requireForDeploy) backupCheck);
 in
 writeShellApplication {
@@ -124,9 +130,9 @@ writeShellApplication {
   runtimeInputs = [ sqlite curl coreutils findutils util-linux systemd ]
     # psql + pg_dump for the pre-swap snapshot of a PostgreSQL app.
     ++ lib.optional (postgresqlPackage != null) postgresqlPackage;
-  text = builtins.replaceStrings [ "@backupState@" ] [ ''
+  text = builtins.replaceStrings [ "@litestreamUnit@" "@backupState@" ] [ litestreamUnit (''
     ${import ./keisi-backup-state.nix { inherit lib; } backupCheck}
     # The apps with services.keisi.backupCheck.<app>.requireForDeploy.
-    declare -A backup_required=(${lib.concatMapStringsSep " " (app: "[${lib.escapeShellArg app}]=1") required})'' ]
+    declare -A backup_required=(${lib.concatMapStringsSep " " (app: "[${lib.escapeShellArg app}]=1") required})'' + declareUnits) ]
     (if perAppUsers then perAppUsersText else script);
 }

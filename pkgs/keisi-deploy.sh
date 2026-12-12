@@ -162,7 +162,7 @@ if [ -n "${backup_required[$app]-}" ]; then
       say "the off-site backup of $app was proven at $backup_when"
     else
       no_backup "the off-site backup of $app is not proven to be good (last: $backup_when; at most ${backup_max_age[$app]} hours ago is required)" \
-        "see what sudo keisi-backup-check $app says (is litestream.service running?), then deploy again"
+        "see what sudo keisi-backup-check $app says (is @litestreamUnit@ running?), then deploy again"
     fi
   elif [ -e "$backup_dir/$app" ]; then
     no_backup "$data/$app.db is not there, though its off-site backup was proven before" \

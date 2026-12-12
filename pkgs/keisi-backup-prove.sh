@@ -23,7 +23,7 @@
 # user, never as root; that also makes what SQLite leaves beside it (-shm,
 # -wal) the app's to open. The bucket's credentials are in this unit's
 # environment, and the restore gets them as a user of its own,
-# keisi-backup-check: a process of the app's user could be looked into by the
+# @checkUser@: a process of the app's user could be looked into by the
 # app. What runs as the app's user gets an empty environment. The stamp is root's, in a
 # directory only root can write, so no app can make one.
 #
