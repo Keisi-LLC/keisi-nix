@@ -779,6 +779,10 @@ services.keisi.dataWriters.purse = [ "litestream" ];   # only if something else 
   app's data. It can still read the files in `/run/apps/<app>`, which hold
   only the sockets, and any file in `/etc/apps` given to an app's group
   (`root:app-<app>`, 0640): every app's, since it is in every group.
+  On a shared box (`wildcardDomain`) its admin API moves from localhost:2019
+  to a unix socket only Caddy and root can open: there, any app could read
+  the DNS token and route another app's domain to itself. The switch
+  restarts Caddy.
 - **The switch.** Turning it on (or off) starts every deployed app, also
   one that was stopped on purpose. On
   its first start as a new user, systemd changes the owner of everything

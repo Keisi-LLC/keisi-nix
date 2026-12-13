@@ -324,6 +324,8 @@ pkgs.testers.runNixOSTest {
         out = can("alpha", f"cat /proc/{main_pid('app@beta.service')}/environ | tr '\\0' '\\n'")
         assert "SECRET=beta-secret-value" in out, out
         can("alpha", f"ls {D}/beta")
+        # And Caddy's whole configuration, which it could also replace.
+        box.succeed("runuser -u apps -- curl -sf --max-time 5 http://localhost:2019/config/ >/dev/null")
 
     with subtest("off: nested data in alpha, and Litestream's own directory beside the database"):
         for i in range(3):
@@ -516,6 +518,18 @@ pkgs.testers.runNixOSTest {
         for app in ["alpha", "beta"]:
             json.loads(via_caddy(app))
 
+    with subtest("no app reaches Caddy's admin API, which could re-route another app's domain; Caddy still reloads"):
+        box.fail("ss -ltn | grep -E ':2019 '")
+        box.succeed("curl -sf --unix-socket /run/caddy/admin.sock http://localhost/config/ >/dev/null")  # root
+        for user in ["app-alpha", "app-beta"]:
+            box.fail(f"runuser -u {user} -- curl -s --max-time 5 http://localhost:2019/config/")
+            box.fail(f"runuser -u {user} -- curl -s --max-time 5 --unix-socket /run/caddy/admin.sock http://localhost/config/")
+        before = main_pid("caddy.service")
+        box.succeed("systemctl reload caddy.service")
+        assert main_pid("caddy.service") == before
+        for app in ["alpha", "beta"]:
+            json.loads(via_caddy(app))
+
     with subtest("Caddy cannot see /var/lib/apps"):
         pid = main_pid("caddy.service")
         # As root, in Caddy's mount namespace: an empty, inaccessible directory.
@@ -650,6 +664,8 @@ pkgs.testers.runNixOSTest {
         note("alpha", "off-again")
         replicated("off-again")
         assert json.loads(via_caddy("alpha"))["user"] == "apps"
+        box.succeed("systemctl reload caddy.service")
+        assert json.loads(via_caddy("beta"))["user"] == "apps"
         nothing_failed("switched back off")
   '';
 }
