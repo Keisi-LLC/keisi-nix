@@ -2,7 +2,7 @@
   description = "keisi pattern for Go web apps on NixOS: managed static-binary app boxes + a git-push dev/prod workflow.";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     sops-nix.url = "github:Mic92/sops-nix";
     sops-nix.inputs.nixpkgs.follows = "nixpkgs";
   };
@@ -10,9 +10,16 @@
   outputs = { self, nixpkgs, sops-nix, ... }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
-      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      # With this flake's overlay, as mkHost gives the boxes.
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system:
+        f (nixpkgs.legacyPackages.${system}.extend self.overlays.default));
     in
     {
+      # Packages nixpkgs does not have new enough yet. mkHost applies it; a
+      # host built with a plain nixosSystem that wants PostgreSQL backups has
+      # to set nixpkgs.overlays itself (postgres-backup.nix asserts it).
+      overlays.default = import ./overlays/pgbackrest.nix;
+
       # ── Reusable NixOS pieces (imported by box configs) ──────────────────
       nixosModules = {
         base = import ./modules/base.nix; # ssh/firewall/deploy-user/gc/sops age; keisi.tailnetOnly, keisi.healthcheck

@@ -40,7 +40,7 @@ can pin it. Lives here only as the authoring home.
 | `checks.<sys>.keisi-stage` | NixOS VM test of `keisi.stagingCopy` (needs KVM) |
 | `checks.<sys>.keisi-stage-guard` | `keisi.stagingCopy` refuses to evaluate on a production box (evaluation only) |
 | `checks.<sys>.rustfs` | NixOS VM test of `services.keisi.rustfs` and `services.keisi.listeners`: RustFS on loopback with keys made on the box, each app's bucket, bucket-scoped user and env file, a real `app@` start reading it, S3 and STS through Caddy (the user's and the session policy enforced, no anonymous access, no admin API), a dropped app disabled, RustFS down and a reboot, the second listener refused to restricted clients (IPv4, IPv6, uppercase Host), and apps using neither left on the plain template (needs KVM) |
-| `checks.<sys>.postgres` | NixOS VM test of `services.keisi.postgres` beside a SQLite app, `keisi-deploy`'s pre-swap `pg_dump`, and the backups against a MinIO node: first-boot stanza, full backup and dump, encrypted WAL archiving, and the check passing when healthy and failing on a down bucket or a stale backup (needs KVM) |
+| `checks.<sys>.postgres` | NixOS VM test of `services.keisi.postgres` beside a SQLite app, `keisi-deploy`'s pre-swap `pg_dump`, and the backups against a RustFS node: first-boot stanza, full backup and dump, encrypted WAL archiving, and the check passing when healthy and failing on a down bucket or a stale backup (needs KVM) |
 | `checks.<sys>.backup-check` | NixOS VM test of no deploy without a backup: `services.keisi.backupCheck` with a real Litestream and S3 bucket (proven, stopped, bucket down, stamps that prove nothing), `keisi-deploy`'s refusals (74) with the old version still running, `keisi-deploy-without-backup` for one deploy, and `build`/`backup` as `shiphub`; `….backup-check-per-app-users` is the same with `perAppUsers`, `….backup-check-litestream-instances` also with a Litestream per app (`services.keisi.litestreamInstances`) and a second checked app, whose restored copy and credentials the first one's restore cannot read (needs KVM) |
 | `checks.<sys>.per-app-users` | NixOS VM test of `services.keisi.perAppUsers` and `dataWriters`: a box switched on and back off with data and a running Litestream, each app kept from the other's files, processes, environment and socket, keisi-deploy's backup, rollback and refusals as the app's user (needs KVM) |
 | `checks.<sys>.keisi-stage-per-app-users`, `….postgres-per-app-users`, `….egress-per-app-users`, `….rustfs-per-app-users` | the `keisi-stage`, `postgres`, `egress` and `rustfs` tests with `perAppUsers` on; the others run with it off (needs KVM) |
@@ -1289,7 +1289,7 @@ A box that sets nothing here has none of this.
 ## PostgreSQL (opt-in, per app)
 
 SQLite stays the default. An app that has outgrown it is listed, and the box
-grows a PostgreSQL 17 server for it — on the same box, reached over the unix
+grows a PostgreSQL 19 server for it — on the same box, reached over the unix
 socket, with no password and no TCP listener:
 
 ```nix
@@ -1318,7 +1318,7 @@ PostgreSQL apps can share a box.
 | Option (`services.keisi.postgres.…`) | Default | |
 |---|---|---|
 | `databases` | `[ ]` | apps on PostgreSQL; empty = no PostgreSQL at all |
-| `package` | `pkgs.postgresql_17` | pinned here, not left to `system.stateVersion` |
+| `package` | `pkgs.postgresql_19` | pinned here, not left to `system.stateVersion` |
 | `initdbArgs` | UTF-8, builtin `C.UTF-8` collation, data checksums | applied once, at cluster creation — text sorts by code point, as in SQLite, and does not depend on glibc |
 | `sharedBuffers` | `256MB` | memory settings assume a 2 GB box that also runs the app |
 | `effectiveCacheSize` | `768MB` | planner hint; allocates nothing |
@@ -1332,6 +1332,30 @@ into `/var/lib/apps/<app>/backups/<app>-<ts>.dump` (owned by the app's user,
 ones. It logs in as the app's own role through the peer map, not as the
 superuser. Without a dump there is no deploy (74), as with the SQLite
 snapshot, nor when PostgreSQL does not answer.
+
+### Moving to a new PostgreSQL major
+
+Each major has its own data directory, so changing `package` on a box that
+already has a cluster starts a new, **empty** one beside it. The default moved
+from 17 to 19 in 2026-12: **a box with a 17 cluster sets
+`services.keisi.postgres.package = pkgs.postgresql_17;` before it takes this
+keisi-nix**, and moves in a sitting of its own:
+
+1. Stop the app, then `sudo -u postgres pg_dump -Fc -h /run/postgresql <db>`
+   to a file, copied off the box.
+2. Change `package` and rebuild. The old data directory stays where it is.
+   `keisi-pg-stanza` fails until step 4: expected, the repository still
+   describes the old cluster.
+3. `sudo -u postgres pg_restore --clean --if-exists --no-owner --role=<db>
+   --exit-on-error -h /run/postgresql -d <db>` from that file.
+4. `sudo keisi-pgbackrest stanza-upgrade`, then `sudo systemctl start
+   pgbackrest-default-full`. Backups from before cannot restore the new
+   cluster, and nothing else takes the new one's first.
+5. Start the app, then `sudo systemctl start keisi-pg-backup-check`.
+
+To go back before step 5, restore the old `package` and rebuild. PostgreSQL 19
+needs pgBackRest 2.59 or newer: `overlays.default` brings it (mkHost applies
+it), and the module refuses to build without.
 
 ### Backups (`services.keisi.postgres.backup`)
 

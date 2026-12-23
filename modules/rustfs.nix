@@ -164,20 +164,36 @@ let
   # Each app's bucket, user, policy and env file. Every step is idempotent,
   # so it runs again on each switch and at every boot (/run is empty then).
   # Runs as root: it reads the root pair, which no app has. The root pair
-  # reaches mc through MC_HOST_local, in this process's environment (root's
-  # alone), and app secrets through stdin: neither is on a command line.
+  # reaches rc (RustFS's own client) through RC_HOST_local, in this
+  # process's environment (root's alone), and app secrets go to curl's
+  # stdin: neither is on a command line.
   wanted = builtins.attrNames cfg.apps;
   provision = pkgs.writeShellScript "keisi-rustfs-apps" ''
     set -eu -o pipefail
     umask 077
-    PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.curl pkgs.jq pkgs.minio-client ]}
+    PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.curl pkgs.jq pkgs.rustfs-cli ]}
     ${genFn}
 
-    MC_CONFIG_DIR="$(mktemp -d)"
-    HOME="$MC_CONFIG_DIR" # mc wants one even with MC_CONFIG_DIR
-    export MC_CONFIG_DIR HOME
-    MC_HOST_local="http://$(cat ${stateDir}/root-access-key):$(cat ${stateDir}/root-secret-key)@127.0.0.1:${toString cfg.port}"
-    export MC_HOST_local
+    RC_CONFIG_DIR="$(mktemp -d)"
+    trap 'rm -rf "$RC_CONFIG_DIR"' EXIT
+    HOME="$RC_CONFIG_DIR"
+    export RC_CONFIG_DIR HOME
+    root_access="$(cat ${stateDir}/root-access-key)"
+    root_secret="$(cat ${stateDir}/root-secret-key)"
+    RC_HOST_local="http://$root_access:$root_secret@127.0.0.1:${toString cfg.port}"
+    export RC_HOST_local
+
+    # `add_user <name> <secret>`: make the user, or set its secret. rc takes
+    # a new user's secret as an argument, which any process on the box could
+    # read, so this one call goes to RustFS's admin API with curl: the root
+    # pair and the secret both come from the shell's own printf.
+    add_user() {
+      printf '{"secretKey":"%s","status":"enabled"}' "$2" |
+        curl -sS --fail-with-body --max-time 30 -o /dev/null \
+          -K <(printf 'user = "%s:%s"\n' "$root_access" "$root_secret") \
+          --aws-sigv4 aws:amz:us-east-1:s3 -X PUT --data-binary @- \
+          "${local}/rustfs/admin/v3/add-user?accessKey=$1"
+    }
 
     # RustFS may still be starting (or restarting). Give it a minute, then
     # fail with a message: app@<app> wants this unit but does not require
@@ -185,7 +201,7 @@ let
     # start that waits on it.
     ready= last=
     for _ in $(seq 1 60); do
-      if last="$(mc admin user list local 2>&1 >/dev/null)"; then ready=1; break; fi
+      if last="$(rc admin user ls local 2>&1 >/dev/null)"; then ready=1; break; fi
       sleep 1
     done
     if [ -z "$ready" ]; then
@@ -198,15 +214,15 @@ let
       # ${app}
       [ -s ${secretsDir}/${app}.secret ] || gen ${secretsDir}/${app}.secret 40 'A-Za-z0-9'
       app_secret="$(cat ${secretsDir}/${app}.secret)"
-      mc -q mb --ignore-existing local/${escapeShellArg a.bucket} >/dev/null
-      mc -q admin policy create local ${userOf app} ${policyFile app a} >/dev/null
-      printf '%s' "$app_secret" | mc -q admin user add local ${userOf app} >/dev/null
-      mc -q admin user enable local ${userOf app} >/dev/null
-      mc -q admin policy attach local ${userOf app} --user ${userOf app} >/dev/null 2>&1 || true
-      mc -q admin user info local ${userOf app} --json | jq -e '.policyName == "${userOf app}"' >/dev/null
+      rc -q bucket create --ignore-existing local/${escapeShellArg a.bucket} >/dev/null
+      rc -q admin policy create local ${userOf app} ${policyFile app a} >/dev/null
+      add_user ${userOf app} "$app_secret"
+      rc -q admin user enable local ${userOf app} >/dev/null
+      rc -q admin policy attach local ${userOf app} --user ${userOf app} >/dev/null
+      rc admin user info local ${userOf app} --json | jq -e '.policies == ["${userOf app}"]' >/dev/null
       ${if a.corsOrigins != [ ]
-        then "mc -q cors set local/${escapeShellArg a.bucket} ${corsFile app a} >/dev/null"
-        else "mc -q cors remove local/${escapeShellArg a.bucket} >/dev/null # exits 0 when none is set"}
+        then "rc -q bucket cors set local/${escapeShellArg a.bucket} ${corsFile app a} >/dev/null"
+        else "rc -q bucket cors remove local/${escapeShellArg a.bucket} >/dev/null # exits 0 when none is set"}
       cat > ${envDir}/${app}.env.new <<EOF
       ${envLines app a}
       EOF
@@ -221,11 +237,10 @@ let
       app="$(basename "$f" .env)"
       case "$wanted" in *" $app "*) ;; *) rm -f "$f" ;; esac
     done
-    mc admin user list local --json | jq -r 'select(.userStatus == "enabled") | .accessKey | select(startswith("keisi-app-"))' |
+    rc admin user ls local --json | jq -r '.users[] | select(.status == "enabled") | .accessKey | select(startswith("keisi-app-"))' |
       while read -r user; do
-        case "$wanted" in *" ''${user#keisi-app-} "*) ;; *) mc -q admin user disable local "$user" >/dev/null ;; esac
+        case "$wanted" in *" ''${user#keisi-app-} "*) ;; *) rc -q admin user disable local "$user" >/dev/null ;; esac
       done
-    rm -rf "$MC_CONFIG_DIR"
   '';
 
   envName = types.strMatching "[A-Za-z_][A-Za-z0-9_]*";
@@ -328,7 +343,7 @@ in
         message = "services.keisi.rustfs.apps must be apps in services.keisi.apps.";
       }
       {
-        # RustFS users are keisi-app-<app>; mc and the shell see the name bare.
+        # RustFS users are keisi-app-<app>; rc and the shell see the name bare.
         assertion = lib.all (app: builtins.match "[a-z0-9]([a-z0-9-]{0,48}[a-z0-9])?" app != null) wanted;
         message = "services.keisi.rustfs.apps: app names are up to 50 lowercase letters, digits and '-', not starting or ending with '-'.";
       }

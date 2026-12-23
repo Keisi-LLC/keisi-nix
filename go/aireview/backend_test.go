@@ -191,11 +191,12 @@ func (f *fixture) connectProxy(t *testing.T) string {
 			return
 		}
 		w.WriteHeader(200)
-		c, _, err := http.NewResponseController(w).Hijack()
+		c, buf, err := http.NewResponseController(w).Hijack()
 		if err != nil {
 			return
 		}
-		go func() { io.Copy(up, c); up.Close() }()
+		// From buf: the start of the TLS handshake may already be in it.
+		go func() { io.Copy(up, buf); up.Close() }()
 		go func() { io.Copy(c, up); c.Close() }()
 	}))
 	t.Cleanup(p.Close)

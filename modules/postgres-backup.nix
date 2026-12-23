@@ -506,10 +506,18 @@ in
   };
 
   config = mkIf (cfg.enable && pg.databases != [ ] && b.enable) {
-    assertions = [{
-      assertion = b.check.pingUrl == null || b.check.pingUrlFile == null;
-      message = "services.keisi.postgres.backup.check: set pingUrl or pingUrlFile, not both.";
-    }];
+    assertions = [
+      {
+        assertion = b.check.pingUrl == null || b.check.pingUrlFile == null;
+        message = "services.keisi.postgres.backup.check: set pingUrl or pingUrlFile, not both.";
+      }
+      {
+        # Otherwise the box comes up, every archive-push fails, and WAL piles
+        # up until the disk is full.
+        assertion = lib.versionOlder postgresql.version "19" || lib.versionAtLeast pkgs.pgbackrest.version "2.59";
+        message = "services.keisi.postgres.backup: pgBackRest ${pkgs.pgbackrest.version} cannot back up PostgreSQL ${postgresql.version} (needs 2.59). Add keisi-nix's overlays.default to nixpkgs.overlays; lib.mkHost does.";
+      }
+    ];
 
     services.pgbackrest = {
       enable = true;

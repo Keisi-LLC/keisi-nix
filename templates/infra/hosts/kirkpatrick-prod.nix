@@ -19,7 +19,7 @@
     env = "prod";
     domains.kirkpatrick = "kirkpatrick.app"; # TODO(you): the app's own TLD
 
-    # PostgreSQL 17 on this box: a database and role named after the app,
+    # PostgreSQL 19 on this box: a database and role named after the app,
     # reached over /run/postgresql with peer authentication. app@kirkpatrick
     # is handed APP_DATABASE_URL, so the database needs no secret.
     postgres = {
