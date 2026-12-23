@@ -16,7 +16,7 @@
 # connects with APP_DATABASE_URL, counts its boots in a table and serves
 # /healthz and /state on its socket.
 #
-# Backups (postgres-backup.nix) go to a MinIO node over TLS, with the
+# Backups (postgres-backup.nix) go to a RustFS node over TLS, with the
 # options production uses for Cloudflare R2: path-style URIs, region "auto",
 # an aes-256-cbc repository. The test proves the first-boot path (stanza,
 # first full backup, first dump), that archived WAL lands in the bucket
@@ -28,24 +28,16 @@ let
 
   python = pkgs.python3.withPackages (ps: [ ps.psycopg ]);
 
-  # MinIO's TLS certificate, self-signed for the name `minio`, trusted by
-  # both nodes through the system bundle — the same file the module hands
-  # pgBackRest as storage-ca-file. pgBackRest speaks only HTTPS to S3.
-  tls = pkgs.runCommand "minio-tls" { nativeBuildInputs = [ pkgs.openssl ]; } ''
+  # The object store's TLS certificate, self-signed for the name `store`,
+  # trusted by both nodes through the system bundle — the same file the
+  # module hands pgBackRest as storage-ca-file. pgBackRest speaks only HTTPS
+  # to S3. The file names are the ones RustFS looks for.
+  tls = pkgs.runCommand "store-tls" { nativeBuildInputs = [ pkgs.openssl ]; } ''
     mkdir $out
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-      -days 36500 -subj /CN=minio -addext subjectAltName=DNS:minio \
-      -keyout $out/private.key -out $out/public.crt
+      -days 36500 -subj /CN=store -addext subjectAltName=DNS:store \
+      -keyout $out/rustfs_key.pem -out $out/rustfs_cert.pem
   '';
-
-  # nixpkgs marks MinIO insecure: upstream abandoned it, and its open CVEs
-  # are about exposing it to untrusted clients. Here it is a throwaway
-  # stand-in for R2 inside the test's private network, reachable by the box
-  # and nothing else — so the flag is cleared for this test only, rather
-  # than permitted anywhere a real host could pick it up.
-  minio = pkgs.minio.overrideAttrs (old: {
-    meta = old.meta // { knownVulnerabilities = [ ]; };
-  });
 
   s3User = "keisi-test";
   s3Secret = "keisi-test-secret";
@@ -97,26 +89,28 @@ in
 pkgs.testers.runNixOSTest {
   name = if perAppUsers then "keisi-postgres-per-app-users" else "keisi-postgres";
 
-  nodes.minio = { ... }: {
-    services.minio = {
-      enable = true;
-      package = minio;
-      # Signed for "auto", as R2 expects; MinIO checks the region it is given.
-      region = "auto";
-      rootCredentialsFile = pkgs.writeText "minio-root" ''
-        MINIO_ROOT_USER=${s3User}
-        MINIO_ROOT_PASSWORD=${s3Secret}
-      '';
+  # RustFS as the bucket: the store services.keisi.rustfs runs, here on a
+  # machine of its own (nixpkgs dropped MinIO, which this used to be).
+  nodes.store = { ... }: {
+    systemd.services.store = {
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" ];
+      environment = {
+        RUSTFS_ACCESS_KEY = s3User;
+        RUSTFS_SECRET_KEY = s3Secret;
+        # Signed for "auto", as R2 expects; the store checks the region.
+        RUSTFS_REGION = "auto";
+        RUSTFS_TLS_PATH = "${tls}";
+        RUSTFS_CONSOLE_ENABLE = "false";
+      };
+      serviceConfig = {
+        ExecStart = "${pkgs.rustfs}/bin/rustfs server --address :9000 /var/lib/store";
+        StateDirectory = "store";
+      };
     };
-    systemd.tmpfiles.rules = [
-      "d /var/lib/minio/certs 0700 minio minio -"
-      "L+ /var/lib/minio/certs/public.crt - - - - ${tls}/public.crt"
-      "L+ /var/lib/minio/certs/private.key - - - - ${tls}/private.key"
-    ];
-    security.pki.certificateFiles = [ "${tls}/public.crt" ];
+    security.pki.certificateFiles = [ "${tls}/rustfs_cert.pem" ];
     networking.firewall.allowedTCPPorts = [ 9000 ];
-    environment.systemPackages = [ pkgs.minio-client ];
-    environment.variables.MC_HOST_s3 = "https://${s3User}:${s3Secret}@minio:9000";
+    environment.systemPackages = [ pkgs.curl ];
     virtualisation.memorySize = 1024;
   };
 
@@ -142,7 +136,7 @@ pkgs.testers.runNixOSTest {
         backup = {
           enable = true;
           # region and uriStyle stay at their defaults: "auto" and "path".
-          s3.endpoint = "minio";
+          s3.endpoint = "store";
           s3.bucket = bucket;
           environmentFile = "/etc/keisi-test/pgbackrest.env";
           # The smallest limit there is, so the test can outrun it.
@@ -150,12 +144,12 @@ pkgs.testers.runNixOSTest {
         };
       };
     };
-    # MinIO listens on 9000, not 443.
+    # The store listens on 9000, not 443.
     services.pgbackrest.repos.s3.storage-port = 9000;
     # pgBackRest retries a refused connection for io-timeout (60 s) before
     # it gives up; the bucket-down case need not wait that long.
     services.pgbackrest.settings.io-timeout = 10;
-    security.pki.certificateFiles = [ "${tls}/public.crt" ];
+    security.pki.certificateFiles = [ "${tls}/rustfs_cert.pem" ];
     # Who each pg_dump logged in as, for the test to read back.
     services.postgresql.settings.log_connections = true;
     environment.etc."keisi-test/pgbackrest.env" = {
@@ -172,19 +166,28 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     import json
+    import re
+
+    def s3(args, path):
+        """One signed request to the store, from the store itself."""
+        return store.succeed("curl -sS --fail-with-body --max-time 20 --aws-sigv4 aws:amz:auto:s3 "
+                             f"--user '${s3User}:${s3Secret}' {args} 'https://store:9000/${bucket}{path}'")
 
     # The bucket exists before the box boots, as it does in production —
     # otherwise keisi-pg-stanza would spend its first minute retrying.
-    minio.wait_for_unit("minio.service")
-    minio.wait_for_open_port(9000)
-    minio.wait_until_succeeds("mc mb --region auto s3/${bucket}")
+    store.wait_for_unit("store.service")
+    store.wait_for_open_port(9000)
+    store.wait_until_succeeds("curl -sS --fail-with-body --max-time 20 --aws-sigv4 aws:amz:auto:s3 "
+                              "--user '${s3User}:${s3Secret}' -X PUT https://store:9000/${bucket}", timeout=60)
 
     box.wait_for_unit("multi-user.target")
     box.wait_for_unit("postgresql.target")
 
     URL = "postgres:///kirkpatrick?host=/run/postgresql&user=kirkpatrick"
     # The OS user kirkpatrick's app runs as, and another app's.
-    APP_USER, OTHER_USER = ${if perAppUsers then "\"app-kirkpatrick\", \"app-other\"" else "\"apps\", None"}
+    def users() -> tuple[str, str | None]:
+        return ${if perAppUsers then "\"app-kirkpatrick\", \"app-other\"" else "\"apps\", None"}
+    APP_USER, OTHER_USER = users()
 
     def as_user(user, cmd):
         return f"setpriv --reuid={user} --regid={user} --clear-groups {cmd}"
@@ -330,7 +333,7 @@ pkgs.testers.runNixOSTest {
         assert info["cipher"] == "aes-256-cbc", info
         assert [x["type"] for x in info["backup"]] == ["full"], info["backup"]
         # Path-style: the repository is under the bucket, on the one host.
-        minio.succeed("mc ls s3/${bucket}/pgbackrest/backup/default/backup.info")
+        s3("-o /dev/null", "/pgbackrest/backup/default/backup.info")
 
     with subtest("first boot: keisi-pg-stanza starts the first nightly dump itself"):
         box.wait_until_succeeds("test -s /var/backups/kirkpatrick/*/kirkpatrick.dump", timeout=120)
@@ -358,13 +361,14 @@ pkgs.testers.runNixOSTest {
         )
         failed = box.succeed("runuser -u postgres -- psql -XAtc 'SELECT failed_count FROM pg_stat_archiver'").strip()
         assert failed == "0", failed
-        objects = minio.succeed("mc find s3/${bucket}/pgbackrest/archive --name '" + wal + "-*'").split()
-        assert len(objects) == 1, objects
+        listing = s3("", "?list-type=2&prefix=pgbackrest/archive/")
+        assert "<IsTruncated>true" not in listing, listing
+        objects = [k for k in re.findall("<Key>([^<]+)</Key>", listing) if k.rsplit("/", 1)[1].startswith(wal + "-")]
+        assert len(objects) == 1, (objects, listing)
         # pgBackRest's cipher is OpenSSL's: the object starts "Salted__", not
         # with zstd's magic or anything readable.
-        # Copied first: `mc cat | head` can die of SIGPIPE under pipefail.
-        minio.succeed(f"mc cp {objects[0]} /tmp/wal.enc")
-        magic = minio.succeed("head -c 8 /tmp/wal.enc")
+        s3("-o /tmp/wal.enc", "/" + objects[0])
+        magic = store.succeed("head -c 8 /tmp/wal.enc")
         assert magic == "Salted__", repr(magic)
         # And pgBackRest's own end-to-end check: archive-push + find it again.
         box.succeed("keisi-pgbackrest check")
@@ -374,19 +378,19 @@ pkgs.testers.runNixOSTest {
         assert ok and not problems, problems
 
     with subtest("the check FAILS when the bucket is down"):
-        minio.systemctl("stop minio.service")
+        store.systemctl("stop store.service")
         ok, problems = run_check()
         assert not ok and any("pgBackRest" in p or "pgbackrest" in p for p in problems), problems
-        minio.systemctl("start minio.service")
-        minio.wait_for_open_port(9000)
+        store.systemctl("start store.service")
+        store.wait_for_open_port(9000)
         box.wait_until_succeeds("systemctl start keisi-pg-backup-check.service", timeout=120)
 
     with subtest("the check FAILS, for that reason alone, once the newest backup is older than its limit"):
         # No backup or dump may run while the clocks move.
         box.succeed("systemctl stop keisi-pg-backup-check.timer keisi-pg-dump.timer "
                     "pgbackrest-default-full.timer pgbackrest-default-diff.timer")
-        # Both clocks move together, or MinIO refuses the skewed signatures.
-        for m in (box, minio):
+        # Both clocks move together, or the store refuses the skewed signatures.
+        for m in (box, store):
             m.succeed("systemctl stop systemd-timesyncd.service || true")
             m.succeed("date -s @$(( $(date +%s) + 2 * 3600 + 120 ))")
         ok, problems = run_check()

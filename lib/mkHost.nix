@@ -20,6 +20,9 @@ nixpkgs.lib.nixosSystem {
     self.nixosModules.base
     self.nixosModules.apps
     sops-nix.nixosModules.sops
-    { networking.hostName = hostName; }
+    {
+      networking.hostName = hostName;
+      nixpkgs.overlays = [ self.overlays.default ];
+    }
   ] ++ modules;
 }

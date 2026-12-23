@@ -130,7 +130,7 @@ pkgs.testers.runNixOSTest {
 
       systemd.services.stub-demo = demoStub;
       systemd.tmpfiles.rules = [ "L+ /opt/apps/other/current - - - - ${otherApp}" ];
-      environment.systemPackages = [ pkgs.curl pkgs.minio-client pkgs.libxml2 ];
+      environment.systemPackages = [ pkgs.curl pkgs.rustfs-cli pkgs.libxml2 ];
     };
 
     forge = client; # 192.168.2.2
@@ -138,6 +138,7 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
+    import json
     import shlex, time, urllib.parse
 
     D = "${domain}"
@@ -194,7 +195,7 @@ pkgs.testers.runNixOSTest {
             box.succeed("cat /var/lib/keisi-rustfs/root-secret-key").strip())
     demo_key = ("keisi-app-demo", box.succeed("cat /var/lib/keisi-rustfs-apps/demo.secret").strip())
     other_key = ("keisi-app-other", box.succeed("cat /var/lib/keisi-rustfs-apps/other.secret").strip())
-    MC = f"MC_CONFIG_DIR=/tmp/mc MC_HOST_local=http://{root[0]}:{root[1]}@127.0.0.1:9000 mc"
+    RC = f"RC_CONFIG_DIR=/tmp/rc RC_HOST_local=http://{root[0]}:{root[1]}@127.0.0.1:9000 rc"
 
     with subtest("RustFS: loopback only, keys made on the box and private"):
         box.succeed("ss -ltn | grep -q '127.0.0.1:9000 '")
@@ -382,16 +383,16 @@ pkgs.testers.runNixOSTest {
         assert "app=demo" in body
 
     with subtest("an app dropped from the list: env file removed, user disabled"):
-        box.succeed(f"printf 'stalesecret0000000000000000000000000000x' | {MC} -q admin user add local keisi-app-stale")
-        box.succeed(f"{MC} -q admin policy attach local keisi-app-demo --user keisi-app-stale")
+        box.succeed(f"{RC} -q admin user add local keisi-app-stale stalesecret0000000000000000000000000000x")
+        box.succeed(f"{RC} -q admin policy attach local keisi-app-demo --user keisi-app-stale")
         box.succeed("install -m 0400 /dev/null /run/keisi-rustfs/stale.env")
         stale = ("keisi-app-stale", "stalesecret0000000000000000000000000000x")
         expect(200, s3(laptop, "GET", "/demo/hello.txt", stale), "the stale user, before")
         box.succeed("systemctl restart keisi-rustfs-apps.service")
         box.fail("test -e /run/keisi-rustfs/stale.env")
         box.succeed("test -e /run/keisi-rustfs/demo.env -a -e /run/keisi-rustfs/other.env")
-        assert '"userStatus":"disabled"' in box.succeed(f"{MC} admin user info local keisi-app-stale --json")
-        assert '"userStatus":"enabled"' in box.succeed(f"{MC} admin user info local keisi-app-demo --json")
+        assert json.loads(box.succeed(f"{RC} admin user info local keisi-app-stale --json"))["status"] == "disabled"
+        assert json.loads(box.succeed(f"{RC} admin user info local keisi-app-demo --json"))["status"] == "enabled"
         expect(403, s3(laptop, "GET", "/demo/hello.txt", stale), "the stale user, after")
 
     with subtest("restarts keep the keys, the app secrets and the data"):

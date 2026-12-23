@@ -48,8 +48,8 @@ in
 
     package = mkOption {
       type = types.package;
-      default = pkgs.postgresql_17;
-      defaultText = literalExpression "pkgs.postgresql_17";
+      default = pkgs.postgresql_19;
+      defaultText = literalExpression "pkgs.postgresql_19";
       description = ''
         The PostgreSQL package. Pinned here rather than left to the nixpkgs
         default, which follows `system.stateVersion` — a host still declaring
@@ -57,8 +57,9 @@ in
 
         A major-version bump is not a rebuild: the data directory is
         per-major (`/var/lib/postgresql/<major>`), so the new version starts
-        EMPTY beside the old one. Upgrade with pg_upgrade or dump/restore,
-        then change this.
+        EMPTY beside the old one. A box that already has a cluster pins its
+        major here BEFORE taking a keisi-nix whose default moved, and changes
+        the pin as one step of README "Moving to a new PostgreSQL major".
       '';
     };
 
